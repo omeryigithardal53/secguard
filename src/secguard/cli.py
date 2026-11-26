@@ -1,0 +1,190 @@
+from pathlib import Path
+import typer
+from rich.console import Console
+from rich.panel import Panel
+from rich.syntax import Syntax
+from secguard.scanner import scan_directory
+from secguard.web_scanner import scan_url
+from secguard.patcher import apply_patch
+from secguard.config import detect_provider_from_key, save_config, load_config
+from secguard.ai_engine import analyze_finding, analyze_url_report
+
+app = typer.Typer(help="SecGuard - Yapay Zeka Destekli Güvenlik Tarayıcı")
+console = Console()
+
+
+@app.command()
+def config(
+    model: str | None = typer.Option(None, "--model", "-m", help="İsteğe bağlı özel model adı")
+):
+    """API anahtarını girerek yapay zeka sağlayıcısını otomatik yapılandırır."""
+    console.print("\n[bold cyan]SecGuard Hızlı Kurulum[/bold cyan]")
+    api_key = typer.prompt(
+        "Groq, Gemini veya OpenRouter API Key yapıştırın (Yerel Ollama için boş bırakıp Enter'a basın)",
+        default="",
+        hide_input=True,
+        show_default=False,
+    )
+
+    try:
+        detected = detect_provider_from_key(api_key)
+    except ValueError as e:
+        console.print(f"[bold red]Hata:[/bold red] {e}")
+        raise typer.Exit(code=1)
+
+    selected_model = model if model else detected["model"]
+    save_config(detected["provider"], detected["base_url"], detected["api_key"], selected_model)
+
+    console.print(
+        f"\n[bold green]Ayarlar kaydedildi![/bold green] "
+        f"Algılanan Sağlayıcı: [bold]{detected['provider'].upper()}[/bold] | Model: [cyan]{selected_model}[/cyan]"
+    )
+
+
+@app.command()
+def scan(
+    target: str = typer.Argument(".", help="Taranacak dosya veya klasör yolu"),
+    ai: bool = typer.Option(True, "--ai/--no-ai", help="Yapay zeka doğrulamasını aç/kapat"),
+    fix: bool = typer.Option(False, "--fix", help="Tespit edilen zafiyetleri dosyada otomatik düzelt"),
+):
+    """Kaynak kod klasöründe, metin, binary veya APK dosyalarda güvenlik taraması başlatır."""
+    console.print(f"[bold cyan]Tarama başlatılıyor:[/bold cyan] {target}\n")
+
+    try:
+        candidates = scan_directory(target)
+    except FileNotFoundError as e:
+        console.print(f"[bold red]Hata:[/bold red] {e}")
+        raise typer.Exit(code=1)
+
+    if not candidates:
+        console.print("[bold green]Temiz! Şüpheli bir bulguya rastlanmadı.[/bold green]")
+        return
+
+    if not ai:
+        for item in candidates:
+            console.print(f"[yellow][Ön Bulgu][/yellow] {item['file']}:{item['line']} - {item['issue']}")
+        return
+
+    if not load_config():
+        console.print("[bold yellow]Uyarı:[/bold yellow] AI ayarları yapılmamış. Önce [bold]secguard config[/bold] çalıştırın.")
+        raise typer.Exit(code=1)
+
+    console.print(f"[dim]{len(candidates)} ön bulgu yapay zeka ile analiz ediliyor...[/dim]\n")
+
+    verified_count = 0
+    patched_files: set[str] = set()
+
+    for item in candidates:
+        if fix and not item.get("is_binary") and item["abs_path"] in patched_files and item["code"]:
+            current_text = Path(item["abs_path"]).read_text(encoding="utf-8", errors="ignore")
+            if item["code"] not in current_text:
+                console.print(f"[dim]Atlandı (önceki yama ile çözüldü): {item['file']}:{item['line']}[/dim]\n")
+                continue
+
+        with console.status(f"Analiz ediliyor: {item['file']}:{item['line']}..."):
+            try:
+                verdict = analyze_finding(item)
+            except Exception as e:
+                console.print(f"[bold red]AI Bağlantı Hatası:[/bold red] {e}")
+                raise typer.Exit(code=1)
+
+        if verdict and verdict.get("is_vulnerable"):
+            verified_count += 1
+            ext = Path(item["file"]).suffix.lstrip(".")
+            lexer = ext if ext in {"py", "js", "php", "json"} else "python"
+
+            header = f"[{verdict['severity']}] {item['issue']} — {item['file']}:{item['line']}"
+            console.print(Panel(f"[bold]Açıklama:[/bold] {verdict['explanation']}", title=header, border_style="red"))
+
+            if not item.get("is_binary") and verdict.get("fixed_code"):
+                console.print("[bold green]Önerilen Güvenli Kod:[/bold green]")
+                console.print(Syntax(verdict["fixed_code"], lexer, theme="monokai", line_numbers=False, word_wrap=True))
+
+            if fix:
+                if item.get("is_binary"):
+                    console.print("[dim]Binary/APK dosyalar için otomatik kaynak kod yaması uygulanamaz.[/dim]")
+                elif typer.confirm(f"\nBu düzeltme {item['file']} dosyasına uygulansın mı?"):
+                    target_file = Path(item["abs_path"])
+                    snapshot_before = target_file.read_text(encoding="utf-8")
+
+                    patched, status_msg = apply_patch(
+                        item["abs_path"],
+                        verdict.get("vulnerable_code", ""),
+                        verdict["fixed_code"],
+                    )
+
+                    if patched:
+                        # Yama sonrası doğrulama: aynı bulgu dosyada hâlâ duruyor mu?
+                        recheck = scan_directory(item["abs_path"])
+                        still_vulnerable = any(
+                            r["issue"] == item["issue"] and r["code"] == item["code"]
+                            for r in recheck
+                        )
+                        if still_vulnerable:
+                            target_file.write_text(snapshot_before, encoding="utf-8")
+                            console.print(
+                                "[bold yellow]Doğrulama başarısız (zafiyet kapanmadı); yama geri alındı (rollback).[/bold yellow]"
+                            )
+                        else:
+                            patched_files.add(item["abs_path"])
+                            console.print(f"[bold green]{status_msg}[/bold green]")
+                    else:
+                        console.print(f"[bold yellow]{status_msg}[/bold yellow]")
+            console.print()
+
+    if verified_count == 0:
+        console.print("[bold green]Yapay zeka incelemesi tamamlandı: Gerçek bir zafiyet bulunmadı (yanlış alarmlar elendi).[/bold green]")
+
+
+@app.command()
+def url(target_url: str = typer.Argument(..., help="Taranacak web sitesi veya link (örn: https://example.com)")):
+    """Canlı bir web sitesini veya linki güvenlik açıklarına karşı denetler."""
+    console.print(f"[bold cyan]Web güvenlik taraması başlatılıyor:[/bold cyan] {target_url}\n")
+
+    with console.status("HTTP başlıkları, SSL ve hassas dizinler kontrol ediliyor..."):
+        try:
+            report = scan_url(target_url)
+        except ConnectionError as e:
+            console.print(f"[bold red]Bağlantı Hatası:[/bold red] {e}")
+            raise typer.Exit(code=1)
+
+    console.print(f"[bold]Hedef URL:[/bold] {report['final_url']} (Durum Kodu: {report['status_code']})")
+    console.print(f"[bold]SSL/HTTPS Durumu:[/bold] {'[green]Geçerli[/green]' if report['ssl_valid'] else '[bold red]GÜVENSİZ / GEÇERSİZ[/bold red]'}")
+
+    if report["redirects"]:
+        console.print(f"[yellow]Yönlendirme Zinciri:[/yellow] {' -> '.join(report['redirects'])}")
+
+    if report["exposed_files"]:
+        console.print(f"[bold red]KRİTİK SIZINTI (Açık Dosyalar):[/bold red] {', '.join(report['exposed_files'])}")
+
+    if report["info_leaks"]:
+        console.print(f"[yellow]Bilgi İfşası Başlıkları:[/yellow] {', '.join(report['info_leaks'])}")
+
+    if report["missing_headers"]:
+        console.print("\n[bold yellow]Eksik Güvenlik Başlıkları:[/bold yellow]")
+        for h in report["missing_headers"]:
+            console.print(f"  • {h}")
+
+    if load_config():
+        with console.status("Yapay zeka risk değerlendirmesi hazırlıyor..."):
+            try:
+                ai_verdict = analyze_url_report(report)
+            except Exception as e:
+                console.print(f"\n[bold red]AI Bağlantı Hatası:[/bold red] {e}")
+                raise typer.Exit(code=1)
+
+        if ai_verdict:
+            console.print()
+            console.print(
+                Panel(
+                    f"[bold]Risk Seviyesi:[/bold] {ai_verdict['risk_level']}\n\n"
+                    f"[bold]Özet:[/bold] {ai_verdict['summary']}\n\n"
+                    f"[bold green]Çözüm Önerileri:[/bold green]\n{ai_verdict['recommendations']}",
+                    title="SecGuard AI Web Güvenlik Raporu",
+                    border_style="cyan",
+                )
+            )
+
+
+if __name__ == "__main__":
+    app()

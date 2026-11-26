@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "secguard"
+version = "0.1.0"
+description = "Yapay zeka destekli statik kod ve web guvenlik denetim araci"
+requires-python = ">=3.10"
+dependencies = [
+    "typer>=0.12.0",
+    "rich>=13.7.0",
+    "openai>=1.30.0",
+    "httpx>=0.27.0"
+]
+
+[project.scripts]
+secguard = "secguard.cli:app"
