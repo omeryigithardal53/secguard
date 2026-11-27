@@ -10,10 +10,14 @@ OSV_QUERY_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_TIMEOUT_SECONDS = 10.0
 IGNORED_DIRECTORIES = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 REQUIREMENT_PATTERN = re.compile(
-    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*==\s*([^\s;#]+)"
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*"
+    r"(?:(==|>=|~=|>)\s*([^\s,;#]+))?\s*$"
 )
 NPM_VERSION_PATTERN = re.compile(
     r"^[~^]?v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$"
+)
+NPM_LOCK_VERSION_PATTERN = re.compile(
+    r"^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$"
 )
 CVE_OR_GHSA_PATTERN = re.compile(
     r"^(?:CVE-\d{4}-\d+|GHSA-[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2})$",
@@ -26,13 +30,21 @@ def _warn(message: str) -> None:
 
 
 def _manifest_paths(target: Path) -> list[Path]:
+    def supported(name: str) -> bool:
+        normalized = name.lower()
+        return (
+            normalized == "package.json"
+            or normalized == "package-lock.json"
+            or normalized.startswith("requirements") and normalized.endswith(".txt")
+        )
+
     if target.is_file():
-        return [target] if target.name in {"requirements.txt", "package.json"} else []
+        return [target] if supported(target.name) else []
     return sorted(
         path
         for path in target.rglob("*")
         if path.is_file()
-        and path.name in {"requirements.txt", "package.json"}
+        and supported(path.name)
         and not any(part in IGNORED_DIRECTORIES for part in path.relative_to(target).parts)
     )
 
@@ -42,7 +54,12 @@ def _pypi_name(name: str) -> str:
 
 
 def _append_record(records: list[dict], index: dict, record: dict) -> None:
-    key = (record["ecosystem"], record["name"].casefold(), record["version"])
+    key = (
+        record["ecosystem"],
+        record["name"].casefold(),
+        record["version"],
+        record["version_spec"],
+    )
     if key not in index:
         index[key] = len(records)
         records.append({**record, "locations": [record["location"]]})
@@ -56,30 +73,43 @@ def _append_record(records: list[dict], index: dict, record: dict) -> None:
 def _requirements_records(path: Path, root: Path, records: list[dict], index: dict) -> None:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         _warn(f"{path} okunamadı: {error}")
         return
 
     relative_path = path.name if root.is_file() else path.relative_to(root).as_posix()
     for line_number, raw_line in enumerate(lines, start=1):
-        requirement = raw_line.split("#", 1)[0].strip()
-        match = REQUIREMENT_PATTERN.match(requirement)
+        requirement = raw_line.split("#", 1)[0].split(";", 1)[0].strip()
+        match = REQUIREMENT_PATTERN.fullmatch(requirement)
         if not match:
             continue
-        name, version = match.groups()
-        if version.startswith("=") or "*" in version:
+        name, operator, requested_version = match.groups()
+        if operator == "==" and (
+            not requested_version
+            or requested_version.startswith("=")
+            or "*" in requested_version
+        ):
             continue
 
-        vulnerable_code = f"{name}=={version}"
+        is_pinned = operator == "=="
+        version = requested_version if operator else None
+        version_spec = (
+            requested_version
+            if is_pinned
+            else f"{operator}{requested_version}"
+            if operator
+            else "belirtilmemiş"
+        )
         _append_record(records, index, {
             "ecosystem": "PyPI",
             "name": _pypi_name(name),
             "version": version,
-            "version_spec": version,
+            "version_spec": version_spec,
+            "version_pinned": is_pinned,
             "location": {
                 "file": relative_path,
                 "line": line_number,
-                "vulnerable_code": vulnerable_code,
+                "vulnerable_code": requirement,
                 "fixed_code_prefix": f"{name}==",
                 "fixed_code_suffix": "",
             },
@@ -90,7 +120,7 @@ def _package_json_records(path: Path, root: Path, records: list[dict], index: di
     try:
         source = path.read_text(encoding="utf-8")
         manifest = json.loads(source)
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         _warn(f"{path} okunamadı: {error}")
         return
     except json.JSONDecodeError as error:
@@ -109,11 +139,15 @@ def _package_json_records(path: Path, root: Path, records: list[dict], index: di
         for name, version_spec in dependencies.items():
             if not isinstance(name, str) or not isinstance(version_spec, str):
                 continue
-            match = NPM_VERSION_PATTERN.fullmatch(version_spec.strip())
-            if not match:
+            version_spec = version_spec.strip()
+            match = NPM_VERSION_PATTERN.fullmatch(version_spec)
+            if match:
+                version = match.group(1)
+            elif version_spec.lower() in {"*", "latest"}:
+                version = None
+            else:
                 continue
 
-            version = match.group(1)
             property_pattern = re.compile(rf'"{re.escape(name)}"\s*:')
             line_number = next(
                 (number for number, line in enumerate(lines, start=1) if property_pattern.search(line)),
@@ -125,6 +159,7 @@ def _package_json_records(path: Path, root: Path, records: list[dict], index: di
                 "name": name,
                 "version": version,
                 "version_spec": version_spec,
+                "version_pinned": version is not None and version_spec == version,
                 "location": {
                     "file": relative_path,
                     "line": line_number,
@@ -135,8 +170,114 @@ def _package_json_records(path: Path, root: Path, records: list[dict], index: di
             })
 
 
+def _lock_package_name(package_path: str) -> str:
+    if "node_modules/" not in package_path:
+        return ""
+    remainder = package_path.rsplit("node_modules/", 1)[1].strip("/")
+    parts = remainder.split("/")
+    if not parts or not parts[0]:
+        return ""
+    if parts[0].startswith("@"):
+        return "/".join(parts[:2]) if len(parts) > 1 else ""
+    return parts[0]
+
+
+def _lock_entry_line(lines: list[str], key: str, version: str) -> int:
+    property_pattern = re.compile(rf'^\s*"{re.escape(key)}"\s*:')
+    version_pattern = re.compile(
+        rf'^\s*"version"\s*:\s*"{re.escape(version)}"\s*,?\s*$'
+    )
+    for index, line in enumerate(lines):
+        if not property_pattern.search(line):
+            continue
+        if any(version_pattern.search(candidate) for candidate in lines[index + 1:index + 24]):
+            return index + 1
+    return next(
+        (index for index, line in enumerate(lines, start=1) if property_pattern.search(line)),
+        1,
+    )
+
+
+def _append_npm_lock_record(
+    name: str,
+    version: str,
+    package_path: str,
+    relative_path: str,
+    lines: list[str],
+    records: list[dict],
+    index: dict,
+):
+    normalized_version = NPM_LOCK_VERSION_PATTERN.fullmatch(version)
+    if not normalized_version:
+        return
+    resolved_version = normalized_version.group(1)
+    _append_record(records, index, {
+        "ecosystem": "npm",
+        "name": name,
+        "version": resolved_version,
+        "version_spec": resolved_version,
+        "version_pinned": True,
+        "location": {
+            "file": relative_path,
+            "line": _lock_entry_line(lines, package_path, version),
+            "vulnerable_code": f"{name}@{resolved_version}",
+            "fixed_code_prefix": f"{name}@",
+            "fixed_code_suffix": "",
+        },
+    })
+
+
+def _package_lock_records(path: Path, root: Path, records: list[dict], index: dict) -> None:
+    try:
+        source = path.read_text(encoding="utf-8")
+        manifest = json.loads(source)
+    except (OSError, UnicodeError) as error:
+        _warn(f"{path} okunamadı: {error}")
+        return
+    except json.JSONDecodeError as error:
+        _warn(f"{path} geçerli JSON değil; kilitli bağımlılıklar atlandı ({error.msg}).")
+        return
+
+    if not isinstance(manifest, dict):
+        _warn(f"{path} geçerli bir package-lock nesnesi değil; bağımlılıklar atlandı.")
+        return
+
+    relative_path = path.name if root.is_file() else path.relative_to(root).as_posix()
+    lines = source.splitlines()
+    packages = manifest.get("packages")
+    if isinstance(packages, dict) and packages:
+        for package_path, package in packages.items():
+            if not isinstance(package_path, str) or not isinstance(package, dict):
+                continue
+            name = _lock_package_name(package_path)
+            version = package.get("version")
+            if name and isinstance(version, str):
+                _append_npm_lock_record(
+                    name, version, package_path, relative_path, lines, records, index
+                )
+        return
+
+    def visit_dependencies(dependencies: object):
+        if not isinstance(dependencies, dict):
+            return
+        for name, dependency in dependencies.items():
+            if not isinstance(name, str) or not isinstance(dependency, dict):
+                continue
+            version = dependency.get("version")
+            if isinstance(version, str):
+                _append_npm_lock_record(
+                    name, version, name, relative_path, lines, records, index
+                )
+            visit_dependencies(dependency.get("dependencies"))
+
+    visit_dependencies(manifest.get("dependencies"))
+
+
 def _fixed_version(vulnerability: dict, package: dict) -> str | None:
-    for affected in vulnerability.get("affected") or []:
+    affected_packages = vulnerability.get("affected")
+    if not isinstance(affected_packages, list):
+        return None
+    for affected in affected_packages:
         if not isinstance(affected, dict):
             continue
         affected_package = affected.get("package") or {}
@@ -147,10 +288,16 @@ def _fixed_version(vulnerability: dict, package: dict) -> str | None:
             or str(affected_package.get("name", "")).casefold() != package["name"].casefold()
         ):
             continue
-        for version_range in affected.get("ranges") or []:
+        ranges = affected.get("ranges")
+        if not isinstance(ranges, list):
+            continue
+        for version_range in ranges:
             if not isinstance(version_range, dict):
                 continue
-            for event in version_range.get("events") or []:
+            events = version_range.get("events")
+            if not isinstance(events, list):
+                continue
+            for event in events:
                 if not isinstance(event, dict):
                     continue
                 fixed = event.get("fixed")
@@ -161,33 +308,58 @@ def _fixed_version(vulnerability: dict, package: dict) -> str | None:
 
 def _severity(vulnerability: dict) -> str:
     database_specific = vulnerability.get("database_specific") or {}
-    database_severity = database_specific.get("severity")
-    if isinstance(database_severity, str):
-        normalized = database_severity.strip().upper()
+    candidates = []
+
+    def add_name(value):
+        if not isinstance(value, str):
+            return
+        normalized = value.strip().upper()
         if normalized == "MODERATE":
             normalized = "MEDIUM"
         if normalized in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
-            return normalized
+            candidates.append(normalized)
 
-    for severity in vulnerability.get("severity") or []:
+    def add_score(value):
         try:
-            score = float(severity.get("score"))
-        except (AttributeError, TypeError, ValueError):
-            continue
+            score = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return
         if score >= 9:
-            return "CRITICAL"
-        if score >= 7:
-            return "HIGH"
-        if score >= 4:
-            return "MEDIUM"
-        if score > 0:
-            return "LOW"
-    return "UNKNOWN"
+            candidates.append("CRITICAL")
+        elif score >= 7:
+            candidates.append("HIGH")
+        elif score >= 4:
+            candidates.append("MEDIUM")
+        elif score > 0:
+            candidates.append("LOW")
+
+    if isinstance(database_specific, dict):
+        add_name(database_specific.get("severity"))
+    for key in ("severity", "severities"):
+        entries = vulnerability.get(key)
+        if isinstance(entries, str):
+            add_name(entries)
+        elif isinstance(entries, dict):
+            entries = list(entries.values())
+        if isinstance(entries, list):
+            for entry in entries:
+                if isinstance(entry, str):
+                    add_name(entry)
+                elif isinstance(entry, dict):
+                    add_name(entry.get("severity") or entry.get("level"))
+                    add_score(entry.get("score"))
+
+    if not candidates:
+        return "UNKNOWN"
+    rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+    return max(candidates, key=rank.__getitem__)
 
 
 def _cwe(vulnerability: dict) -> str | None:
     database_specific = vulnerability.get("database_specific") or {}
-    cwe_ids = database_specific.get("cwe_ids") or []
+    cwe_ids = database_specific.get("cwe_ids") if isinstance(database_specific, dict) else []
+    if not isinstance(cwe_ids, list):
+        return None
     for cwe in cwe_ids:
         if isinstance(cwe, str) and re.fullmatch(r"CWE-\d+", cwe, re.IGNORECASE):
             return cwe.upper()
@@ -219,10 +391,20 @@ def _findings_for_vulnerability(vulnerability: dict, package: dict) -> list[dict
     ids_text = ", ".join(identifiers)
     issue = f"Bağımlılık zafiyeti: {ids_text}"
     fixed_code = ""
-    if package["version_spec"] != package["version"]:
+    if package["version"] is None:
         summary = (
-            f"{summary} Manifest sürüm aralığı {package['version_spec']}; "
-            f"OSV sorgusu alt sınır sürümü {package['version']} üzerinden yapıldı."
+            f"{summary} Manifestte sürüm sabitlenmemiş ({package['version_spec']}); "
+            f"OSV sorgusu yalnızca {package['name']} paketi ve "
+            f"{package['ecosystem']} ekosistemiyle yapıldı."
+        )
+    elif not package.get(
+        "version_pinned",
+        package["version_spec"] == package["version"],
+    ):
+        summary = (
+            f"{summary} Manifest sürümü tam sabitlenmemiş "
+            f"({package['version_spec']}); OSV sorgusu alt sınır sürümü "
+            f"{package['version']} üzerinden yapıldı."
         )
     if fixed_version:
         fixed_code = (
@@ -242,7 +424,7 @@ def _findings_for_vulnerability(vulnerability: dict, package: dict) -> list[dict
             "is_dependency": True,
             "package": package["name"],
             "ecosystem": package["ecosystem"],
-            "version": package["version"],
+            "version": package["version"] or "belirtilmemiş",
             "version_spec": package["version_spec"],
             "vulnerability_ids": identifiers,
             "fixed_version": fixed_version,
@@ -259,29 +441,33 @@ def _findings_for_vulnerability(vulnerability: dict, package: dict) -> list[dict
 
 
 def scan_dependencies(target_path: str | Path) -> list[dict]:
-    """Scan supported manifests and query OSV.dev once for all pinned dependencies."""
+    """Scan supported manifests and query OSV.dev for resolved or ranged packages."""
     root = Path(target_path).resolve()
     if not root.exists():
         raise FileNotFoundError(f"Hedef yol bulunamadı: {root}")
 
     records: list[dict] = []
-    record_indexes: dict[tuple[str, str, str], int] = {}
+    record_indexes: dict[tuple[str, str, str | None, str], int] = {}
     for path in _manifest_paths(root):
-        if path.name == "requirements.txt":
+        name = path.name.lower()
+        if name.startswith("requirements") and name.endswith(".txt"):
             _requirements_records(path, root, records, record_indexes)
-        elif path.name == "package.json":
+        elif name == "package.json":
             _package_json_records(path, root, records, record_indexes)
+        elif name == "package-lock.json":
+            _package_lock_records(path, root, records, record_indexes)
 
     if not records:
         return []
 
-    queries = [
-        {
+    queries = []
+    for record in records:
+        query = {
             "package": {"name": record["name"], "ecosystem": record["ecosystem"]},
-            "version": record["version"],
         }
-        for record in records
-    ]
+        if record["version"] is not None:
+            query["version"] = record["version"]
+        queries.append(query)
     try:
         response = httpx.post(
             OSV_QUERY_BATCH_URL,
@@ -298,18 +484,28 @@ def scan_dependencies(target_path: str | Path) -> list[dict]:
         _warn(f"OSV.dev yanıtı okunamadı; bağımlılık taraması atlandı ({error}).")
         return []
 
-    if (
-        not isinstance(results, list)
-        or len(results) != len(records)
-        or any(not isinstance(result, dict) for result in results)
-    ):
+    if not isinstance(results, list) or len(results) != len(records):
         _warn("OSV.dev yanıtı beklenen toplu sonuç biçiminde değil; bağımlılık taraması atlandı.")
         return []
 
     findings = []
     for record, result in zip(records, results):
-        for vulnerability in result.get("vulns") or []:
+        if not isinstance(result, dict):
+            _warn("OSV.dev toplu yanıtında bozuk bir paket sonucu atlandı.")
+            continue
+        vulnerabilities = result.get("vulns")
+        if vulnerabilities is None:
+            vulnerabilities = []
+        if not isinstance(vulnerabilities, list):
+            _warn(f"OSV.dev {record['name']} paketi için bozuk vuln listesi atlandı.")
+            continue
+        for vulnerability in vulnerabilities:
             if not isinstance(vulnerability, dict):
+                continue
+            if (
+                record["version"] is None
+                and _severity(vulnerability) not in {"CRITICAL", "HIGH"}
+            ):
                 continue
             findings.extend(_findings_for_vulnerability(vulnerability, record))
     return findings

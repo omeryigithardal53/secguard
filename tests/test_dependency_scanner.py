@@ -16,6 +16,7 @@ def _osv_vulnerability(
     fixed_version,
     *,
     aliases=None,
+    severity="HIGH",
 ):
     return {
         "id": vulnerability_id,
@@ -29,7 +30,7 @@ def _osv_vulnerability(
             }],
         }],
         "database_specific": {
-            "severity": "HIGH",
+            "severity": severity,
             "cwe_ids": ["CWE-79"],
         },
     }
@@ -82,7 +83,7 @@ def test_dependency_scan_batches_pinned_pypi_and_npm_queries(tmp_path, monkeypat
                         if (key := (
                             query["package"]["ecosystem"],
                             query["package"]["name"],
-                            query["version"],
+                            query.get("version"),
                         )) in responses
                         else []
                     }
@@ -102,12 +103,18 @@ def test_dependency_scan_batches_pinned_pypi_and_npm_queries(tmp_path, monkeypat
     assert calls[0][0] == dependency_scanner.OSV_QUERY_BATCH_URL
     assert calls[0][2] == dependency_scanner.OSV_TIMEOUT_SECONDS
     assert {
-        (query["package"]["ecosystem"], query["package"]["name"], query["version"])
+        (
+            query["package"]["ecosystem"],
+            query["package"]["name"],
+            query.get("version"),
+        )
         for query in calls[0][1]["queries"]
     } == {
         ("npm", "lodash", "4.17.15"),
         ("npm", "jest", "29.0.0"),
         ("PyPI", "requests", "2.31.0"),
+        ("PyPI", "unbounded", "1.0.0"),
+        ("npm", "floating", None),
     }
     assert len(findings) == 2
 
@@ -125,6 +132,198 @@ def test_dependency_scan_batches_pinned_pypi_and_npm_queries(tmp_path, monkeypat
     assert requests["fixed_code"] == "requests==2.32.0"
     assert requests["severity"] == "HIGH"
     assert requests["cwe"] == "CWE-79"
+
+
+def test_requirements_lower_bounds_are_queried_and_reported_as_unpinned(
+    tmp_path,
+    monkeypatch,
+):
+    (tmp_path / "requirements-dev.txt").write_text(
+        "alpha>=1.2.0\nbeta~=2.3.4\n",
+        encoding="utf-8",
+    )
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, queries):
+            self.queries = queries
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "results": [
+                    {
+                        "vulns": [_osv_vulnerability(
+                            f"GHSA-1111-2222-{index:04}",
+                            query["package"]["name"],
+                            "PyPI",
+                            "3.0.0",
+                        )],
+                    }
+                    for index, query in enumerate(self.queries, start=1)
+                ],
+            }
+
+    def fake_post(_url, *, json, timeout):
+        calls.append(json)
+        return FakeResponse(json["queries"])
+
+    monkeypatch.setattr(dependency_scanner.httpx, "post", fake_post)
+
+    findings = dependency_scanner.scan_dependencies(tmp_path)
+
+    assert {
+        (query["package"]["name"], query["version"])
+        for query in calls[0]["queries"]
+    } == {("alpha", "1.2.0"), ("beta", "2.3.4")}
+    assert len(findings) == 2
+    assert "tam sabitlenmemiş (>=1.2.0)" in findings[0]["explanation"]
+    assert "alt sınır sürümü 1.2.0" in findings[0]["explanation"]
+    assert "tam sabitlenmemiş (~=2.3.4)" in findings[1]["explanation"]
+
+
+def test_unversioned_requirements_query_only_reports_high_or_critical(
+    tmp_path,
+    monkeypatch,
+):
+    (tmp_path / "requirements.txt").write_text("floating-package\n", encoding="utf-8")
+    critical = _osv_vulnerability(
+        "GHSA-1111-2222-3333",
+        "floating-package",
+        "PyPI",
+        "2.0.0",
+        severity="CRITICAL",
+    )
+    medium = _osv_vulnerability(
+        "GHSA-4444-5555-6666",
+        "floating-package",
+        "PyPI",
+        "2.0.0",
+        severity="MEDIUM",
+    )
+    calls = []
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"results": [{"vulns": [critical, medium]}]}
+
+    def fake_post(_url, *, json, timeout):
+        calls.append(json)
+        return FakeResponse()
+
+    monkeypatch.setattr(dependency_scanner.httpx, "post", fake_post)
+
+    findings = dependency_scanner.scan_dependencies(tmp_path)
+
+    assert calls[0]["queries"] == [
+        {"package": {"name": "floating-package", "ecosystem": "PyPI"}}
+    ]
+    assert len(findings) == 1
+    assert findings[0]["severity"] == "CRITICAL"
+    assert findings[0]["version"] == "belirtilmemiş"
+    assert "sürüm sabitlenmemiş (belirtilmemiş)" in findings[0]["explanation"]
+
+
+def test_package_lock_v1_and_v2_resolved_versions_use_npm_ecosystem(
+    tmp_path,
+    monkeypatch,
+):
+    modern_dir = tmp_path / "modern"
+    modern_dir.mkdir()
+    (modern_dir / "package-lock.json").write_text(
+        json.dumps({
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "app"},
+                "node_modules/lodash": {"version": "4.17.20"},
+                "node_modules/@scope/pkg": {"version": "1.0.2"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "package-lock.json").write_text(
+        json.dumps({
+            "lockfileVersion": 1,
+            "dependencies": {
+                "express": {
+                    "version": "4.18.2",
+                    "dependencies": {"cookie": {"version": "0.5.0"}},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    calls = []
+
+    class FakeResponse:
+        def __init__(self, queries):
+            self.queries = queries
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"results": [{"vulns": []} for _ in self.queries]}
+
+    def fake_post(_url, *, json, timeout):
+        calls.append(json)
+        return FakeResponse(json["queries"])
+
+    monkeypatch.setattr(dependency_scanner.httpx, "post", fake_post)
+
+    findings = dependency_scanner.scan_dependencies(tmp_path)
+
+    queries = calls[0]["queries"]
+    assert {
+        (query["package"]["name"], query["package"]["ecosystem"], query["version"])
+        for query in queries
+    } == {
+        ("lodash", "npm", "4.17.20"),
+        ("@scope/pkg", "npm", "1.0.2"),
+        ("express", "npm", "4.18.2"),
+        ("cookie", "npm", "0.5.0"),
+    }
+    assert findings == []
+
+
+def test_malformed_manifest_does_not_prevent_other_dependency_scans(
+    tmp_path,
+    monkeypatch,
+    capsys,
+):
+    (tmp_path / "package.json").write_text("{ invalid json", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text(
+        "valid-package==1.0.0\nnot a valid requirement !!!\n",
+        encoding="utf-8",
+    )
+
+    class FakeResponse:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"results": [{"vulns": []}]}
+
+    calls = []
+
+    def fake_post(_url, *, json, timeout):
+        calls.append(json)
+        return FakeResponse()
+
+    monkeypatch.setattr(dependency_scanner.httpx, "post", fake_post)
+
+    assert dependency_scanner.scan_dependencies(tmp_path) == []
+    assert len(calls) == 1
+    assert len(calls[0]["queries"]) == 1
+    assert calls[0]["queries"][0]["package"]["name"] == "valid-package"
+    assert "geçerli JSON değil" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
