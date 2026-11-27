@@ -185,6 +185,56 @@ def test_ai_validator_accepts_path_fix_with_basename_guard():
     assert result is not None
 
 
+def test_ai_validator_rejects_relative_check_before_resolving_paths():
+    raw = json.dumps({
+        "is_vulnerable": True,
+        "severity": "HIGH",
+        "explanation": "Validate the path",
+        "vulnerable_code": "open(user_path)",
+        "fixed_code": (
+            "base_dir = Path(base)\n"
+            "resolved = (base_dir / Path(user_path)).resolve()\n"
+            "if not resolved.is_relative_to(base_dir):\n"
+            "    raise ValueError('outside base')"
+        ),
+    })
+
+    result, feedback = ai_engine._validate_with_feedback(
+        raw,
+        "open(user_path)",
+        lang="Python",
+        issue="Path Traversal",
+    )
+
+    assert result is None
+    assert ".resolve()" in feedback
+
+
+def test_ai_validator_accepts_resolved_path_containment_check():
+    raw = json.dumps({
+        "is_vulnerable": True,
+        "severity": "HIGH",
+        "explanation": "Validate the path",
+        "vulnerable_code": "open(user_path)",
+        "fixed_code": (
+            "base_dir = Path(base).resolve()\n"
+            "resolved = (base_dir / Path(user_path)).resolve()\n"
+            "if not resolved.is_relative_to(base_dir):\n"
+            "    raise ValueError('outside base')"
+        ),
+    })
+
+    result, feedback = ai_engine._validate_with_feedback(
+        raw,
+        "open(user_path)",
+        lang="Python",
+        issue="Path Traversal",
+    )
+
+    assert feedback == ""
+    assert result is not None
+
+
 @pytest.mark.parametrize("no_deps", [False, True])
 def test_scan_dependency_scan_runs_unless_disabled(tmp_path, monkeypatch, no_deps):
     dependency_scan = []

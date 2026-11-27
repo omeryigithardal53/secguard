@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import textwrap
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import httpx
@@ -34,7 +35,8 @@ vulnerable_code ve işlevi koruyan fixed_code alanlarını kullan. Açıklama T�
 ve kısa olsun; vulnerable_code kaynakla birebir eşleşsin.
 SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
 Yama üretirken kullanıcı girdisini Path(base) / Path(user) ile doğrudan birleştirme;
-basename kullan veya çözülmüş yolun güvenli kök altında kaldığını is_relative_to ile doğrula.
+basename kullan veya önce hem temel dizini hem hedef yolu .resolve() ile çöz, sonra
+resolved.is_relative_to(base_dir) ile güvenli kökün altında kaldığını doğrula.
 PHP kabuk argümanlarında escapeshellarg kullan. eval/exec için sandbox önermeyip
 ast.literal_eval gibi güvenli ayrıştırıcılar kullan. Yamaya ikinci bir tehlikeli komut,
 eval/exec veya RCE satırı ekleme; komutları mümkünse shell=False ile argüman listesi olarak çalıştır.
@@ -61,7 +63,8 @@ Zafiyet için {"index": 0, "is_vulnerable": true, "severity": "HIGH",
 "title": "...", "description": "...", "fix": "..."} alanlarını üret.
 description Türkçe ve tek cümle olsun. fix yalnızca değişmesi gereken satırları
 içersin. SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
-Path(base) / Path(user) kullanma; basename veya is_relative_to ile yolu doğrula.
+Path(base) / Path(user) kullanma; basename kullan veya hem base_dir hem hedefi
+.resolve() ile çözmeden is_relative_to() kontrolü yapma.
 PHP kabuk argümanlarında escapeshellarg kullan; eval/exec sandbox önermeyip güvenli
 ayrıştırıcı seç. Yamaya ikinci bir tehlikeli komut/RCE satırı ekleme.
 Index'i koru; JSON dışında açıklama ekleme.
@@ -394,6 +397,8 @@ def _unsafe_patch_feedback(fixed_code: str, lang: str) -> str:
         fixed_code,
     ) and not re.search(r"\bis_relative_to\s*\(|\bbasename\s*\(|\.name\b", fixed_code):
         return "Yama kullanıcı yolunu Path(base) ile doğrudan birleştirmemeli; basename veya is_relative_to ile doğrula."
+    if re.search(r"\bis_relative_to\s*\(", fixed_code) and not _path_containment_is_resolved(fixed_code):
+        return "is_relative_to() öncesinde hem temel dizini hem hedef yolu .resolve() ile çöz."
 
     php_shell_call = re.search(
         r"\b(?:shell_exec|exec|system|passthru|popen|proc_open|pcntl_exec)\s*\(",
@@ -406,6 +411,65 @@ def _unsafe_patch_feedback(fixed_code: str, lang: str) -> str:
     ):
         return "PHP yamasında kabuk argümanlarını escapeshellarg() ile kaçır."
     return ""
+
+
+def _path_containment_is_resolved(fixed_code: str) -> bool:
+    try:
+        tree = ast.parse(textwrap.dedent(fixed_code))
+    except SyntaxError:
+        return False
+
+    def contains_resolve(node: ast.AST) -> bool:
+        return any(
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == "resolve"
+            for child in ast.walk(node)
+        )
+
+    assignments = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            assignments.extend(
+                (target.id, node.end_lineno, contains_resolve(node.value))
+                for target in node.targets
+                if isinstance(target, ast.Name)
+            )
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            if isinstance(node.target, ast.Name):
+                assignments.append(
+                    (node.target.id, node.end_lineno, contains_resolve(node.value))
+                )
+
+    containment_checks = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "is_relative_to"
+        and node.args
+    ]
+    if not containment_checks:
+        return False
+
+    for check in containment_checks:
+        latest_assignments = {}
+        for name, line_number, resolved in sorted(assignments, key=lambda item: item[1]):
+            if line_number < check.lineno:
+                latest_assignments[name] = resolved
+        resolved_variables = {
+            name for name, resolved in latest_assignments.items() if resolved
+        }
+        target = check.func.value
+        base = check.args[0]
+        target_resolved = contains_resolve(target) or (
+            isinstance(target, ast.Name) and target.id in resolved_variables
+        )
+        base_resolved = contains_resolve(base) or (
+            isinstance(base, ast.Name) and base.id in resolved_variables
+        )
+        if not target_resolved or not base_resolved:
+            return False
+    return True
 
 
 def _requires_critical_severity(issue: str) -> bool:
