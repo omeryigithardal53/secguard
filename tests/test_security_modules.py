@@ -114,14 +114,213 @@ def test_scan_local_option_routes_analysis_to_local_mode(monkeypatch):
     monkeypatch.setattr(cli, "load_config", lambda: None)
     monkeypatch.setattr(
         cli,
-        "analyze_finding",
-        lambda item, local=False: calls.append((item, local)) or {"is_vulnerable": False},
+        "analyze_findings",
+        lambda items, local=False: calls.append((items, local)) or [
+            {"is_vulnerable": False}
+        ],
     )
 
     result = CliRunner().invoke(cli.app, ["scan", "target", "--local"])
 
     assert result.exit_code == 0, result.output
-    assert calls == [(finding, True)]
+    assert calls == [([finding], True)]
+
+
+@pytest.mark.parametrize(
+    ("model_choice", "expected_model"),
+    [
+        ("", "llama-3.1-8b-instant"),
+        ("2", "llama-3.3-70b-versatile"),
+    ],
+)
+def test_groq_config_prompt_selects_fast_default_or_deep_model(
+    monkeypatch,
+    model_choice,
+    expected_model,
+):
+    saved = []
+    monkeypatch.setattr(cli, "save_config", lambda *args: saved.append(args))
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["config"],
+        input=f"gsk_example_key\n{model_choice}\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert saved[0][0] == "groq"
+    assert saved[0][3] == expected_model
+
+
+def test_groq_api_key_uses_fast_model_by_default(monkeypatch):
+    monkeypatch.setattr(config, "fetch_active_model", lambda *_args: pytest.fail("No model lookup expected"))
+
+    detected = config.detect_provider_from_key("gsk_example_key")
+
+    assert detected["model"] == "llama-3.1-8b-instant"
+
+
+def test_analyze_findings_batches_by_file_in_groups_of_eight_and_preserves_order(
+    monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor as RealThreadPoolExecutor
+
+    worker_counts = []
+    requests = []
+    monkeypatch.setattr(
+        ai_engine,
+        "ThreadPoolExecutor",
+        lambda max_workers: (
+            worker_counts.append(max_workers)
+            or RealThreadPoolExecutor(max_workers=max_workers)
+        ),
+    )
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "base_url": "https://cloud.example/v1",
+            "api_key": "cloud-key",
+            "model": "cloud-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+
+    def complete(_client, _model, messages, **_kwargs):
+        user_content = messages[-1]["content"]
+        requests.append(user_content)
+        items = json.loads(user_content.split("İndeksli bulgular:\n", 1)[1])
+        return json.dumps([
+            {
+                "index": item["index"],
+                "is_vulnerable": False,
+                "severity": "LOW",
+                "title": item["code"],
+                "description": "safe",
+                "fix": "",
+            }
+            for item in items
+        ])
+
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+
+    findings = [
+        {
+            "file": "a.py",
+            "line": index + 1,
+            "issue": "test",
+            "code": f"a-{index}",
+            "context": "SHARED_CONTEXT",
+        }
+        for index in range(9)
+    ] + [{
+        "file": "b.py",
+        "line": 1,
+        "issue": "test",
+        "code": "b-0",
+        "context": "SHARED_CONTEXT",
+    }]
+
+    results = ai_engine.analyze_findings(findings)
+
+    assert worker_counts == [3]
+    assert len(requests) == 3
+    for request in requests:
+        batch_items = json.loads(request.split("İndeksli bulgular:\n", 1)[1])
+        assert 1 <= len(batch_items) <= 8
+        assert request.count("SHARED_CONTEXT") == 1
+    assert [result["title"] for result in results] == [
+        finding["code"] for finding in findings
+    ]
+
+
+def test_analyze_findings_uses_one_worker_for_local_ollama(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor as RealThreadPoolExecutor
+
+    worker_counts = []
+    monkeypatch.setattr(
+        ai_engine,
+        "ThreadPoolExecutor",
+        lambda max_workers: (
+            worker_counts.append(max_workers)
+            or RealThreadPoolExecutor(max_workers=max_workers)
+        ),
+    )
+    monkeypatch.setattr(
+        ai_engine,
+        "_local_config",
+        lambda: {
+            "base_url": "http://localhost:11434/v1",
+            "api_key": "ollama",
+            "model": "local-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        ai_engine,
+        "_call_chat_completion",
+        lambda *_args, **_kwargs: json.dumps({
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "explanation": "",
+            "vulnerable_code": "",
+            "fixed_code": "",
+        }),
+    )
+
+    findings = [
+        {"file": "same.py", "line": line, "issue": "test", "code": ""}
+        for line in (1, 2)
+    ]
+
+    results = ai_engine.analyze_findings(findings, local=True)
+
+    assert worker_counts == [1]
+    assert len(results) == 2
+    assert all(result["is_vulnerable"] is False for result in results)
+
+
+def test_missing_batch_index_falls_back_only_for_that_finding(monkeypatch):
+    fallbacks = []
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "base_url": "https://cloud.example/v1",
+            "api_key": "cloud-key",
+            "model": "cloud-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        ai_engine,
+        "_call_chat_completion",
+        lambda *_args, **_kwargs: json.dumps([{
+            "index": 0,
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "title": "first",
+            "description": "safe",
+            "fix": "",
+        }]),
+    )
+    monkeypatch.setattr(
+        ai_engine,
+        "analyze_finding",
+        lambda finding, local=False: fallbacks.append(finding) or {
+            "is_vulnerable": False,
+            "severity": "LOW",
+        },
+    )
+    findings = [
+        {"file": "same.py", "line": line, "issue": "test", "code": str(line)}
+        for line in (1, 2)
+    ]
+
+    results = ai_engine.analyze_findings(findings)
+
+    assert len(results) == 2
+    assert fallbacks == [findings[1]]
 
 
 def test_analyze_finding_local_uses_ollama_configuration(monkeypatch):

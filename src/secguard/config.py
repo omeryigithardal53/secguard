@@ -54,7 +54,7 @@ def detect_provider_from_key(raw_key: str) -> dict:
             "provider": "groq",
             "base_url": base_url,
             "api_key": key,
-            "model": fetch_active_model(base_url, key, "llama-3.1-8b-instant"),
+            "model": "llama-3.1-8b-instant",
         }
 
     if key.startswith("AIza"):

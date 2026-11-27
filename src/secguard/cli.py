@@ -9,7 +9,7 @@ from secguard.scanner import scan_directory
 from secguard.web_scanner import scan_url
 from secguard.patcher import apply_patch
 from secguard.config import detect_provider_from_key, save_config, load_config
-from secguard.ai_engine import analyze_finding, analyze_url_report
+from secguard.ai_engine import analyze_finding, analyze_findings, analyze_url_report
 from secguard.reporter import render_markdown_report, render_sarif_report, render_text_report
 from secguard.dependency_scanner import scan_dependencies
 
@@ -38,6 +38,22 @@ def config(
         raise typer.Exit(code=1)
 
     selected_model = model if model else detected["model"]
+    if not model and detected["provider"] == "groq":
+        model_choice = typer.prompt(
+            "Groq modeli seçin: 1) Hızlı analiz "
+            "(llama-3.1-8b-instant), 2) Derin analiz "
+            "(llama-3.3-70b-versatile)",
+            default="1",
+            show_default=True,
+        )
+        groq_models = {
+            "1": "llama-3.1-8b-instant",
+            "2": "llama-3.3-70b-versatile",
+        }
+        if model_choice not in groq_models:
+            console.print("[bold red]Hata:[/bold red] Model seçimi 1 veya 2 olmalı.")
+            raise typer.Exit(code=1)
+        selected_model = groq_models[model_choice]
     save_config(detected["provider"], detected["base_url"], detected["api_key"], selected_model)
 
     console.print(
@@ -152,6 +168,23 @@ def scan(
     verified_count = 0
     verified_findings = []
     patched_files: set[str] = set()
+    ai_verdicts = {}
+
+    if code_candidates:
+        try:
+            if show_progress:
+                with console.status("Dosya bazlı yapay zeka analizi yürütülüyor..."):
+                    batch_verdicts = analyze_findings(code_candidates, local=local)
+            else:
+                with redirect_stdout(sys.stderr):
+                    batch_verdicts = analyze_findings(code_candidates, local=local)
+            ai_verdicts = {
+                id(item): verdict
+                for item, verdict in zip(code_candidates, batch_verdicts)
+            }
+        except Exception as e:
+            console.print(f"[bold red]AI Bağlantı Hatası:[/bold red] {e}")
+            raise typer.Exit(code=1)
 
     for item in candidates:
         is_dependency = item.get("is_dependency", False)
@@ -170,16 +203,7 @@ def scan(
         if is_dependency:
             verdict = item
         else:
-            try:
-                if show_progress:
-                    with console.status(f"Analiz ediliyor: {item['file']}:{item['line']}..."):
-                        verdict = analyze_finding(item, local=local)
-                else:
-                    with redirect_stdout(sys.stderr):
-                        verdict = analyze_finding(item, local=local)
-            except Exception as e:
-                console.print(f"[bold red]AI Bağlantı Hatası:[/bold red] {e}")
-                raise typer.Exit(code=1)
+            verdict = ai_verdicts.get(id(item))
 
         if verdict and verdict.get("is_vulnerable"):
             verified_count += 1

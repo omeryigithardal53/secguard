@@ -76,15 +76,15 @@ def test_scan_writes_utf8_markdown_report_to_output_path(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "load_config", lambda: {"configured": True})
     monkeypatch.setattr(
         cli,
-        "analyze_finding",
-        lambda *_args, **_kwargs: {
+        "analyze_findings",
+        lambda *_args, **_kwargs: [{
             "is_vulnerable": True,
             "severity": "HIGH",
             "cwe": "CWE-89",
             "explanation": "Doğrulanmış SQL enjeksiyonu.",
             "vulnerable_code": "unsafe()",
             "fixed_code": "safe()",
-        },
+        }],
     )
 
     result = CliRunner().invoke(
@@ -104,15 +104,15 @@ def test_scan_prints_clean_sarif_json_without_progress_noise(monkeypatch):
     monkeypatch.setattr(cli, "load_config", lambda: {"configured": True})
     monkeypatch.setattr(
         cli,
-        "analyze_finding",
-        lambda *_args, **_kwargs: {
+        "analyze_findings",
+        lambda *_args, **_kwargs: [{
             "is_vulnerable": True,
             "severity": "HIGH",
             "cwe": "CWE-89",
             "explanation": "Doğrulanmış SQL enjeksiyonu.",
             "vulnerable_code": "unsafe()",
             "fixed_code": "safe()",
-        },
+        }],
     )
 
     result = CliRunner().invoke(cli.app, ["scan", "target", "--format", "sarif"])
