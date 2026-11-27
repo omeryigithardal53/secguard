@@ -1,12 +1,13 @@
 import json
 import shutil
+import stat
 import textwrap
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from secguard import ai_engine, cli, patcher, scanner
+from secguard import ai_engine, cli, config, patcher, scanner
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -227,6 +228,103 @@ def test_local_completion_uses_long_timeout_and_limited_tokens():
     }]
 
 
+def test_full_source_excerpt_is_bounded_and_keeps_imports_and_finding(tmp_path):
+    source_path = tmp_path / "large.py"
+    lines = ["import os"]
+    lines.extend(
+        f"value_{line} = '{'x' * 180}'  # row {line}"
+        for line in range(1, 241)
+    )
+    source_path.write_text("\n".join(lines), encoding="utf-8")
+    finding_line = 220
+
+    excerpt = ai_engine._read_source_excerpt({
+        "abs_path": str(source_path),
+        "line": finding_line,
+        "is_binary": False,
+    })
+
+    assert "import os" in excerpt
+    assert "# row 219" in excerpt
+    assert "# row 1" not in excerpt
+    assert len(excerpt) <= 3500
+    assert len(excerpt.splitlines()) <= 123
+
+
+def test_analyze_finding_retries_429_using_retry_after(monkeypatch):
+    class RateLimitError(Exception):
+        status_code = 429
+        response = type("Response", (), {"headers": {"Retry-After": "7"}})()
+
+    attempts = []
+    delays = []
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "base_url": "https://cloud.example/v1",
+            "api_key": "cloud-key",
+            "model": "cloud-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+
+    def complete(*_args, **_kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            raise RateLimitError()
+        return json.dumps({
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "explanation": "",
+            "vulnerable_code": "",
+            "fixed_code": "",
+        })
+
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+    monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: pytest.fail("No fallback expected"))
+    monkeypatch.setattr(ai_engine.time, "sleep", delays.append)
+
+    result = ai_engine.analyze_finding(
+        {"file": "example.py", "context": "", "issue": "test", "line": 1, "code": ""}
+    )
+
+    assert result is not None
+    assert len(attempts) == 2
+    assert delays == [7.0]
+
+
+def test_save_config_sets_private_file_permissions(tmp_path, monkeypatch):
+    config_dir = tmp_path / ".secguard"
+    config_file = config_dir / "config.json"
+    monkeypatch.setattr(config, "CONFIG_DIR", config_dir)
+    monkeypatch.setattr(config, "CONFIG_FILE", config_file)
+
+    config.save_config("groq", "https://api.example/v1", "key", "model")
+
+    assert stat.S_IMODE(config_file.stat().st_mode) == 0o600
+
+
+def test_save_config_warns_but_succeeds_when_chmod_fails(
+    tmp_path,
+    monkeypatch,
+):
+    config_dir = tmp_path / ".secguard"
+    config_file = config_dir / "config.json"
+    monkeypatch.setattr(config, "CONFIG_DIR", config_dir)
+    monkeypatch.setattr(config, "CONFIG_FILE", config_file)
+
+    def fail_chmod(*_args, **_kwargs):
+        raise OSError("permission change denied")
+
+    monkeypatch.setattr(config.os, "chmod", fail_chmod)
+
+    with pytest.warns(RuntimeWarning, match="izinleri 0o600 yapılamadı"):
+        config.save_config("groq", "https://api.example/v1", "key", "model")
+
+    assert config_file.is_file()
+
+
 def test_cloud_success_does_not_probe_ollama(monkeypatch):
     monkeypatch.setattr(
         ai_engine,
@@ -278,11 +376,16 @@ def test_cloud_429_without_ollama_shows_optional_local_command(monkeypatch, caps
     )
     monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
 
+    attempts = []
+    delays = []
+
     def fail_with_rate_limit(*_args, **_kwargs):
+        attempts.append(True)
         raise RateLimitError()
 
     monkeypatch.setattr(ai_engine, "_call_chat_completion", fail_with_rate_limit)
     monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: False)
+    monkeypatch.setattr(ai_engine.time, "sleep", delays.append)
 
     with pytest.raises(RuntimeError) as error:
         ai_engine.analyze_finding(
@@ -291,6 +394,8 @@ def test_cloud_429_without_ollama_shows_optional_local_command(monkeypatch, caps
 
     assert "Bulut AI isteği başarısız oldu (HTTP 429)" in str(error.value)
     assert "`secguard scan . --local`" in str(error.value)
+    assert len(attempts) == 4
+    assert delays == [2, 4, 8]
     assert "Ollama" not in capsys.readouterr().out
 
 
@@ -300,6 +405,7 @@ def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
 
     client_options = []
     requested_models = []
+    delays = []
 
     class FakeClient:
         def __init__(self, base_url):
@@ -337,6 +443,7 @@ def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
         lambda client, model, messages, **_kwargs: complete(client, model, messages),
     )
     monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: True)
+    monkeypatch.setattr(ai_engine.time, "sleep", delays.append)
     monkeypatch.setattr(
         ai_engine.httpx,
         "get",
@@ -356,5 +463,8 @@ def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
         {"base_url": "https://cloud.example/v1", "api_key": "cloud-key"},
         {"base_url": "http://localhost:11434/v1", "api_key": "ollama"},
     ]
-    assert requested_models == ["cloud-model", "qwen2.5-coder:3b"]
-    assert "yerel Ollama modeline aktarılıyor" in capsys.readouterr().out
+    assert requested_models == ["cloud-model"] * 4 + ["qwen2.5-coder:3b"]
+    assert delays == [2, 4, 8]
+    output = capsys.readouterr().out
+    assert "HTTP 429" in output
+    assert "yerel Ollama modeline aktarılıyor" in output

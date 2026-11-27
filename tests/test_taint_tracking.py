@@ -201,3 +201,26 @@ def handler():
         "code",
         "context",
     } <= report_ssrf[0].keys()
+
+
+def test_static_rule_definitions_are_not_reported_as_vulnerabilities():
+    source = '''
+import re
+
+STATIC_PATTERNS = {
+    "secret": re.compile("password=secretvalue"),
+}
+KNOWN_SECRET_RULES = [
+    ("example", re.compile("password=secretvalue")),
+]
+
+def inspect_rules():
+    dangerous_funcs = {"eval("}
+
+password = "secretvalue"
+'''
+
+    line_issues, parse_ok = scanner._scan_text_content(source, ".py")
+
+    assert parse_ok
+    assert line_issues == {len(source.splitlines()): "Hardcoded Secret / API Key"}

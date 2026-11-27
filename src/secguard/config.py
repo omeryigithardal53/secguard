@@ -1,5 +1,7 @@
 from pathlib import Path
 import json
+import os
+import warnings
 import httpx
 
 CONFIG_DIR = Path.home() / ".secguard"
@@ -88,6 +90,14 @@ def save_config(provider_name: str, base_url: str, api_key: str, model: str) -> 
         "model": model,
     }
     CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    try:
+        os.chmod(CONFIG_FILE, 0o600)
+    except OSError as error:
+        warnings.warn(
+            f"Yapılandırma dosyası izinleri 0o600 yapılamadı: {error}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 def load_config() -> dict | None:

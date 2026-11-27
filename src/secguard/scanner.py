@@ -643,6 +643,50 @@ def _uri_issue(line: str) -> str | None:
     return None
 
 
+def _python_rule_definition_lines(content: str) -> set[int]:
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        return set()
+
+    def assigned_names(target: ast.AST) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return [name for item in target.elts for name in assigned_names(item)]
+        return []
+
+    ignored_lines = set()
+    module_assignments = set(tree.body)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            value = node.value
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            value = node.value
+            targets = [node.target]
+        else:
+            continue
+
+        if not isinstance(value, (ast.Dict, ast.List, ast.Set, ast.Tuple)):
+            continue
+        names = [name for target in targets for name in assigned_names(target)]
+        is_declaration = any(
+            "PATTERN" in name.upper()
+            or "RULE" in name.upper()
+            or name.upper().endswith("_KEYWORDS")
+            for name in names
+        )
+        is_dangerous_function_set = any(
+            name.lower() == "dangerous_funcs" for name in names
+        )
+        if (node in module_assignments and is_declaration) or is_dangerous_function_set:
+            ignored_lines.update(
+                range(node.lineno, getattr(node, "end_lineno", node.lineno) + 1)
+            )
+    return ignored_lines
+
+
 def _apply_known_secrets(lines: list[str], line_issues: dict[int, str]) -> None:
     for idx, line in enumerate(lines):
         lineno = idx + 1
@@ -1791,8 +1835,16 @@ def _scan_text_content(
     lines = content.splitlines()
     line_issues: dict[int, str] = {}
     parse_ok = True
+    rule_scan_lines = lines
+    if ext == ".py":
+        ignored_rule_lines = _python_rule_definition_lines(content)
+        if ignored_rule_lines:
+            rule_scan_lines = [
+                "" if line_number in ignored_rule_lines else line
+                for line_number, line in enumerate(lines, start=1)
+            ]
 
-    _apply_known_secrets(lines, line_issues)
+    _apply_known_secrets(rule_scan_lines, line_issues)
 
     if ext == ".dockerfile":
         _scan_dockerfile(lines, line_issues)
@@ -1804,7 +1856,7 @@ def _scan_text_content(
             r for r in PY_FALLBACK_RULES
             if not (parse_ok and "SQL Injection" in r[0])
         ]
-        _apply_rules(lines, py_rules, ext, line_issues)
+        _apply_rules(rule_scan_lines, py_rules, ext, line_issues)
     elif ext in JS_EXTENSIONS:
         _scan_javascript_into(lines, line_issues)
     elif ext in C_EXTENSIONS:
@@ -1822,7 +1874,7 @@ def _scan_text_content(
     ):
         _scan_docker_compose(lines, line_issues)
 
-    _apply_generic_secrets(lines, ext, line_issues)
+    _apply_generic_secrets(rule_scan_lines, ext, line_issues)
     return line_issues, parse_ok
 
 

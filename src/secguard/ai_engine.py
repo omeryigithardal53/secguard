@@ -2,6 +2,8 @@ import ast
 import json
 import os
 import re
+import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import httpx
 from openai import APIConnectionError, OpenAI
@@ -112,6 +114,100 @@ def _read_full_source(finding: dict, max_chars: int = 12000) -> str:
     except OSError:
         pass
     return ""
+
+
+def _read_source_excerpt(
+    finding: dict,
+    max_lines: int = 120,
+    max_chars: int = 3500,
+) -> str:
+    """Read leading imports and a bounded window around the finding."""
+    if finding.get("is_binary") or not finding.get("abs_path"):
+        return ""
+    try:
+        target_line = max(1, int(finding.get("line", 1)))
+        start_line = max(1, target_line - 50)
+        end_line = target_line + 50
+        imports = []
+        window = {}
+        leading_imports = True
+        multiline_import = False
+
+        with Path(finding["abs_path"]).open(
+            "r", encoding="utf-8", errors="ignore"
+        ) as source_file:
+            for line_number, raw_line in enumerate(source_file, start=1):
+                line = raw_line.rstrip("\r\n")
+                stripped = line.strip()
+                if leading_imports and line_number <= 200:
+                    if multiline_import:
+                        imports.append(line)
+                        multiline_import = "(" in stripped and ")" not in stripped
+                    elif not stripped or stripped.startswith("#"):
+                        pass
+                    elif re.match(r"^(?:from\s+\S+\s+import\b|import\s+)", stripped):
+                        imports.append(line)
+                        multiline_import = "(" in stripped and ")" not in stripped
+                    else:
+                        leading_imports = False
+
+                if start_line <= line_number <= end_line:
+                    window[line_number] = line
+                if line_number >= end_line:
+                    break
+
+        import_lines = []
+        import_chars = 0
+        import_budget = min(900, max_chars // 3)
+        for line in imports:
+            if len(import_lines) >= 20 or import_chars + len(line) + 1 > import_budget:
+                break
+            import_lines.append(line)
+            import_chars += len(line) + 1
+
+        overhead = len("Initial imports:\n") + len("Finding context:\n") + 2
+        if not import_lines:
+            overhead -= len("Initial imports:\n") + 1
+        available_chars = max(0, max_chars - import_chars - overhead)
+        available_lines = max_lines - len(import_lines)
+
+        prioritized_lines = [target_line]
+        for distance in range(1, 51):
+            prioritized_lines.extend((target_line - distance, target_line + distance))
+
+        selected_window = {}
+        used_chars = 0
+        for line_number in prioritized_lines:
+            if line_number not in window or line_number in selected_window:
+                continue
+            if len(selected_window) >= available_lines:
+                break
+            line = window[line_number]
+            remaining = available_chars - used_chars
+            if remaining <= 0:
+                break
+            if len(line) + 1 > remaining:
+                if line_number == target_line:
+                    selected_window[line_number] = line[:remaining]
+                    used_chars += remaining
+                continue
+            selected_window[line_number] = line
+            used_chars += len(line) + 1
+
+        sections = []
+        if import_lines:
+            sections.append("Initial imports:\n" + "\n".join(import_lines))
+        if selected_window:
+            sections.append(
+                "Finding context:\n"
+                + "\n".join(
+                    selected_window[line_number]
+                    for line_number in sorted(selected_window)
+                )
+            )
+        return "\n\n".join(sections)[:max_chars]
+    except (OSError, TypeError, ValueError):
+        return ""
 
 
 def _align_vulnerable_code(snippet: str, *sources: str) -> str | None:
@@ -259,9 +355,24 @@ def _call_chat_completion(
 
 
 def _is_local_fallback_error(error: Exception) -> bool:
-    if getattr(error, "status_code", None) in {429, 503}:
+    if getattr(error, "status_code", None) in {401, 403, 429, 503}:
         return True
     return isinstance(error, (APIConnectionError, httpx.TransportError, ConnectionError, TimeoutError))
+
+
+def _retry_after_seconds(error: Exception) -> float | None:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None)
+    retry_after = headers.get("Retry-After") if headers else None
+    if retry_after is None:
+        return None
+    try:
+        return max(0.0, float(retry_after))
+    except (TypeError, ValueError, OverflowError):
+        try:
+            return max(0.0, parsedate_to_datetime(retry_after).timestamp() - time.time())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 def _local_config() -> dict:
@@ -368,43 +479,69 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
 
     def request_completion(request_messages: list[dict]) -> str:
         nonlocal client, model, using_local
-        try:
-            return _call_chat_completion(client, model, request_messages, local=using_local)
-        except Exception as error:
-            if using_local:
-                local_error = _local_request_error(error)
-                if local_error:
-                    raise local_error from error
-                raise
-            if not _is_local_fallback_error(error):
-                raise
-            if not _ollama_is_available():
-                raise _cloud_failure_with_local_option(error) from error
-
+        for attempt in range(4):
             try:
-                local_cfg = _local_config()
-            except RuntimeError as local_error:
-                raise _cloud_failure_with_local_option(error, local_error) from error
+                return _call_chat_completion(
+                    client, model, request_messages, local=using_local
+                )
+            except Exception as error:
+                if using_local:
+                    local_error = _local_request_error(error)
+                    if local_error:
+                        raise local_error from error
+                    raise
+                if getattr(error, "status_code", None) == 429 and attempt < 3:
+                    delay = _retry_after_seconds(error)
+                    if delay is None:
+                        delay = 2 ** (attempt + 1)
+                    print(
+                        f"Bulut AI rate limit (HTTP 429); "
+                        f"{delay:g} saniye sonra yeniden denenecek."
+                    )
+                    time.sleep(delay)
+                    continue
 
-            print("Bulut AI hizmetine erişilemiyor; analiz yerel Ollama modeline aktarılıyor.")
-            client = OpenAI(base_url=local_cfg["base_url"], api_key=local_cfg["api_key"])
-            model = local_cfg["model"]
-            using_local = True
-            try:
-                return _call_chat_completion(client, model, request_messages, local=True)
-            except Exception as local_error:
-                parsed_error = _local_request_error(local_error)
-                if parsed_error:
-                    raise parsed_error from local_error
-                raise
+                if not _is_local_fallback_error(error):
+                    raise
+                if not _ollama_is_available():
+                    raise _cloud_failure_with_local_option(error) from error
+
+                try:
+                    local_cfg = _local_config()
+                except RuntimeError as local_error:
+                    raise _cloud_failure_with_local_option(error, local_error) from error
+
+                status_code = getattr(error, "status_code", None)
+                detail = f"HTTP {status_code}" if status_code is not None else "bağlantı hatası"
+                print(
+                    f"Bulut AI isteği başarısız oldu ({detail}); "
+                    "analiz yerel Ollama modeline aktarılıyor."
+                )
+                client = OpenAI(base_url=local_cfg["base_url"], api_key=local_cfg["api_key"])
+                model = local_cfg["model"]
+                using_local = True
+                try:
+                    return _call_chat_completion(
+                        client, model, request_messages, local=True
+                    )
+                except Exception as local_error:
+                    parsed_error = _local_request_error(local_error)
+                    if parsed_error:
+                        raise parsed_error from local_error
+                    raise
+        raise RuntimeError("Bulut AI isteği başarısız oldu; yeniden deneme sınırı aşıldı.")
 
     lang = _detect_language(finding["file"])
     context = finding.get("context", "")
     full_source = _read_full_source(finding)
 
+    source_excerpt = _read_source_excerpt(finding)
     full_file_section = ""
-    if full_source and full_source.strip() != context.strip():
-        full_file_section = f"\nTam Dosya Bağlamı (Import ve Doğrulama Kontrolü İçin):\n```\n{full_source}\n```"
+    if source_excerpt and source_excerpt.strip() != context.strip():
+        full_file_section = (
+            "\nSeçilmiş Dosya Bağlamı (Başlangıç importları ve bulgu penceresi):\n"
+            f"```\n{source_excerpt}\n```"
+        )
 
     user_content = (
         f"Dosya: {finding['file']}\n"
