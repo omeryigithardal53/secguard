@@ -1,6 +1,7 @@
 import difflib
 import json
 import re
+from datetime import datetime, timezone
 
 
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -194,3 +195,51 @@ def render_text_report(findings: list[dict]) -> str:
             _patch_diff(finding),
         ])
     return "\n".join(lines) + "\n"
+
+
+def render_table_report(findings: list[dict]) -> str:
+    return render_text_report(findings)
+
+
+def _json_finding(finding: dict) -> dict:
+    line = finding.get("line")
+    try:
+        line = int(line)
+    except (TypeError, ValueError):
+        line = None
+
+    fix = finding.get("fix") or finding.get("fixed_code")
+    if not fix and finding.get("fixed_version"):
+        fix = f"Upgrade to version {finding['fixed_version']}"
+
+    return {
+        "file": str(finding.get("file", "unknown")),
+        "line": line,
+        "severity": str(finding.get("severity", "UNKNOWN")).upper(),
+        "title": str(finding.get("title") or finding.get("issue", "Security finding")),
+        "cwe": finding.get("cwe"),
+        "description": str(
+            finding.get("description") or finding.get("explanation", "")
+        ),
+        "fix": str(fix or ""),
+    }
+
+
+def render_json_report(
+    findings: list[dict],
+    target: str,
+    scan_time: datetime | None = None,
+) -> str:
+    timestamp = scan_time or datetime.now(timezone.utc)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    report = {
+        "target": str(target),
+        "scan_time": timestamp.isoformat(),
+        "summary": {
+            "total_findings": len(findings),
+            "severity_distribution": _severity_counts(findings),
+        },
+        "findings": [_json_finding(finding) for finding in findings],
+    }
+    return json.dumps(report, ensure_ascii=False, indent=2) + "\n"

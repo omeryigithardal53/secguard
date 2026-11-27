@@ -663,7 +663,7 @@ def test_local_completion_uses_long_timeout_and_limited_tokens():
     ("model", "reasoning_option"),
     [
         ("openai/gpt-oss-20b", {"reasoning_effort": "low"}),
-        ("qwen/qwen3-32b", {"reasoning_format": "hidden"}),
+        ("qwen/qwen3-32b", {"extra_body": {"reasoning_format": "hidden"}}),
     ],
 )
 def test_reasoning_models_use_bounded_low_cost_options(model, reasoning_option):
@@ -692,6 +692,99 @@ def test_reasoning_models_use_bounded_low_cost_options(model, reasoning_option):
     assert requests[0]["max_tokens"] == 500
     for key, value in reasoning_option.items():
         assert requests[0][key] == value
+
+
+def test_qwen3_extra_body_type_error_retries_without_extra_body():
+    requests = []
+
+    class Completions:
+        @staticmethod
+        def create(**kwargs):
+            requests.append(kwargs)
+            if "extra_body" in kwargs:
+                raise TypeError("unexpected keyword argument 'extra_body'")
+            return type("Response", (), {
+                "choices": [type("Choice", (), {
+                    "message": type("Message", (), {"content": "ok"})()
+                })()]
+            })()
+
+    client = type("Client", (), {
+        "chat": type("Chat", (), {"completions": Completions()})()
+    })()
+
+    result = ai_engine._call_chat_completion(
+        client,
+        "qwen/qwen3-32b",
+        [],
+    )
+
+    assert result == "ok"
+    assert requests[0]["extra_body"] == {"reasoning_format": "hidden"}
+    assert "reasoning_format" not in requests[0]
+    assert "extra_body" not in requests[1]
+
+
+def test_short_429_retry_runs_after_all_live_models_are_tried(monkeypatch):
+    class RateLimitError(Exception):
+        status_code = 429
+        response = type("Response", (), {"headers": {"Retry-After": "3"}})()
+
+    active_models = [
+        "provider/model-a",
+        "provider/model-b",
+        "provider/model-c",
+        "provider/model-d",
+    ]
+    requested_models = []
+    delays = []
+    monkeypatch.setattr(ai_engine, "rate_limit_until", 0.0)
+    monkeypatch.setattr(ai_engine, "_rate_limit_notice_until", 0.0)
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
+    monkeypatch.setattr(ai_engine, "fetch_active_models", lambda *_args: active_models)
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "provider": "groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": "cloud-key",
+            "model": active_models[0],
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+
+    def complete(_client, model, _messages, **_kwargs):
+        requested_models.append(model)
+        if len(requested_models) < 5:
+            raise RateLimitError()
+        return json.dumps({
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "explanation": "",
+            "vulnerable_code": "",
+            "fixed_code": "",
+        })
+
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+    monkeypatch.setattr(ai_engine.time, "sleep", delays.append)
+    monkeypatch.setattr(
+        ai_engine,
+        "_ollama_is_available",
+        lambda: pytest.fail("Short Retry-After should be retried before Ollama"),
+    )
+
+    result = ai_engine.analyze_finding({
+        "file": "example.py",
+        "context": "",
+        "issue": "test",
+        "line": 1,
+        "code": "",
+    })
+
+    assert result is not None
+    assert requested_models == [*active_models, active_models[-1]]
+    assert delays == pytest.approx([3.0], abs=1e-4)
 
 
 def test_full_source_excerpt_is_bounded_and_keeps_imports_and_finding(tmp_path):

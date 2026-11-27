@@ -12,12 +12,22 @@ from secguard.web_scanner import scan_url
 from secguard.patcher import apply_patch
 from secguard.config import detect_provider_from_key, save_config, load_config
 from secguard.ai_engine import analyze_finding, analyze_findings, analyze_url_report
-from secguard.reporter import render_markdown_report, render_sarif_report, render_text_report
+from secguard.reporter import (
+    render_json_report,
+    render_markdown_report,
+    render_sarif_report,
+    render_table_report,
+    render_text_report,
+)
 from secguard.dependency_scanner import scan_dependencies
 
 app = typer.Typer(help="SecGuard - Yapay Zeka Destekli Güvenlik Tarayıcı")
 console = Console()
 diagnostic_console = Console(stderr=True)
+
+
+def _normalize_fix_text(value: str) -> str:
+    return value.replace("\\n", "\n")
 
 
 @app.command()
@@ -78,15 +88,28 @@ def scan(
     ai: bool = typer.Option(True, "--ai/--no-ai", help="Yapay zeka doğrulamasını aç/kapat"),
     fix: bool = typer.Option(False, "--fix", help="Tespit edilen zafiyetleri dosyada otomatik düzelt"),
     local: bool = typer.Option(False, "--local", help="Analiz için yerel Ollama kullan"),
-    report_format: str = typer.Option("text", "--format", help="Rapor biçimi: text, md veya sarif"),
-    output: Path | None = typer.Option(None, "--output", help="Raporun yazılacağı dosya yolu"),
+    report_format: str = typer.Option(
+        "table",
+        "--format",
+        help="Rapor biçimi: table, json veya sarif",
+    ),
+    output: Path | None = typer.Option(
+        None,
+        "--output",
+        "-o",
+        help="Raporun yazılacağı dosya yolu",
+    ),
     no_deps: bool = typer.Option(False, "--no-deps", help="Üçüncü parti bağımlılık taramasını kapat"),
 ):
     """Kaynak kodu ve PyPI/npm bağımlılıklarını güvenlik açıklarına karşı tarar."""
-    if report_format not in {"text", "md", "sarif"}:
-        raise typer.BadParameter("text, md veya sarif değerlerinden biri olmalı.", param_hint="'--format'")
+    if report_format not in {"table", "json", "sarif", "text", "md"}:
+        raise typer.BadParameter(
+            "table, json veya sarif değerlerinden biri olmalı.",
+            param_hint="'--format'",
+        )
 
-    show_progress = report_format == "text" or output is not None
+    table_mode = report_format in {"table", "text"}
+    show_progress = table_mode or output is not None
     if show_progress:
         console.print(f"[bold cyan]Tarama başlatılıyor:[/bold cyan] {target}\n")
 
@@ -105,10 +128,14 @@ def scan(
             destination.print(f"Önerilen güvenli sürüm: {finding['fixed_version']}")
 
     def emit_report(findings: list[dict]) -> None:
-        if report_format == "md":
-            report = render_markdown_report(findings)
+        if report_format == "json":
+            report = render_json_report(findings, target)
         elif report_format == "sarif":
             report = render_sarif_report(findings)
+        elif report_format == "md":
+            report = render_markdown_report(findings)
+        elif report_format == "table":
+            report = render_table_report(findings)
         else:
             report = render_text_report(findings)
 
@@ -119,6 +146,8 @@ def scan(
                 console.print(f"[bold red]Rapor yazılamadı:[/bold red] {e}")
                 raise typer.Exit(code=1)
             console.print(f"[bold green]Rapor UTF-8 olarak kaydedildi:[/bold green] {output}")
+        elif report_format in {"json", "sarif"}:
+            sys.stdout.write(report)
         elif report_format != "text":
             console.print(report, markup=False, highlight=False)
 
@@ -146,7 +175,7 @@ def scan(
     def print_timing_summary(ai_elapsed: float = 0.0) -> None:
         destination = (
             console
-            if report_format == "text" or output is not None
+            if table_mode or output is not None
             else diagnostic_console
         )
         destination.print(
@@ -156,7 +185,7 @@ def scan(
         )
 
     if not candidates:
-        if output is not None or report_format != "text":
+        if output is not None or report_format in {"json", "sarif", "md"}:
             emit_report([])
         else:
             console.print("[bold green]Temiz! Şüpheli bir bulguya rastlanmadı.[/bold green]")
@@ -172,7 +201,7 @@ def scan(
                 destination.print(
                     f"[yellow][Ön Bulgu][/yellow] {item['file']}:{item['line']} - {item['issue']}"
                 )
-        if output is not None or report_format != "text":
+        if output is not None or report_format in {"json", "sarif", "md"}:
             if code_candidates and output is not None:
                 console.print(
                     "[yellow]AI doğrulaması kapalı; rapor yalnızca doğrulanmış bağımlılık bulgularını içerir.[/yellow]"
@@ -243,6 +272,13 @@ def scan(
         else:
             verdict = ai_verdicts.get(id(item))
 
+        if verdict and not is_dependency:
+            verdict = dict(verdict)
+            for code_key in ("fix", "fixed_code"):
+                code = verdict.get(code_key)
+                if isinstance(code, str):
+                    verdict[code_key] = _normalize_fix_text(code)
+
         if verdict and verdict.get("is_vulnerable"):
             verified_count += 1
             verified_findings.append({
@@ -256,11 +292,11 @@ def scan(
             header = f"[{verdict['severity']}] {item['issue']} — {item['file']}:{item['line']}"
             if is_dependency:
                 display_dependency_finding(item, destination)
-            elif report_format == "text":
+            elif table_mode:
                 console.print(Panel(f"[bold]Açıklama:[/bold] {verdict['explanation']}", title=header, border_style="red"))
 
             if (
-                report_format == "text"
+                table_mode
                 and not is_dependency
                 and not item.get("is_binary")
                 and verdict.get("fixed_code")
@@ -302,13 +338,13 @@ def scan(
                             console.print(f"[bold green]{status_msg}[/bold green]")
                     else:
                         console.print(f"[bold yellow]{status_msg}[/bold yellow]")
-            if report_format == "text":
+            if table_mode:
                 console.print()
 
-    if verified_count == 0 and report_format == "text":
+    if verified_count == 0 and table_mode:
         console.print("[bold green]Yapay zeka incelemesi tamamlandı: Gerçek bir zafiyet bulunmadı (yanlış alarmlar elendi).[/bold green]")
 
-    if output is not None or report_format != "text":
+    if output is not None or report_format in {"json", "sarif", "md"}:
         emit_report(verified_findings)
     print_timing_summary(ai_elapsed)
 

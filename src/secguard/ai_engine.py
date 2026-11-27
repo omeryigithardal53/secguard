@@ -379,7 +379,10 @@ def _call_chat_completion(
         if "gpt-oss" in normalized_model:
             options.update({"reasoning_effort": "low", "max_tokens": 500})
         elif "qwen3" in normalized_model:
-            options.update({"reasoning_format": "hidden", "max_tokens": 500})
+            options.update({
+                "extra_body": {"reasoning_format": "hidden"},
+                "max_tokens": 500,
+            })
         elif max_tokens is not None:
             options["max_tokens"] = max_tokens
 
@@ -388,6 +391,22 @@ def _call_chat_completion(
             **options,
             response_format={"type": "json_object"},
         )
+    except TypeError:
+        retry_options = options
+        if "extra_body" in options:
+            retry_options = {**options}
+            retry_options.pop("extra_body")
+        try:
+            response = client.chat.completions.create(
+                **retry_options,
+                response_format={"type": "json_object"},
+            )
+        except Exception as error:
+            if _is_local_fallback_error(error) or (
+                local and getattr(error, "status_code", None) in {404, 500}
+            ):
+                raise
+            response = client.chat.completions.create(**retry_options)
     except Exception as error:
         if _is_local_fallback_error(error) or (
             local and getattr(error, "status_code", None) in {404, 500}
@@ -584,7 +603,9 @@ def _completion_requester(cfg: dict, local: bool):
         *,
         max_tokens: int | None = None,
     ) -> str:
-        for attempt in range(4):
+        short_rate_retry_used = False
+        model_switches = 0
+        for attempt in range(5):
             try:
                 if not state["using_local"]:
                     _wait_for_shared_rate_limit()
@@ -611,7 +632,7 @@ def _completion_requester(cfg: dict, local: bool):
                 )
                 if (
                     should_recover_model
-                    and attempt < 3
+                    and model_switches < 3
                     and _uses_groq(cfg)
                 ):
                     next_model = _next_live_groq_model(cfg, state["tried_models"])
@@ -619,6 +640,7 @@ def _completion_requester(cfg: dict, local: bool):
                         previous_model = state["model"]
                         state["model"] = next_model
                         state["tried_models"].add(next_model)
+                        model_switches += 1
                         if _claim_rate_limit_notice():
                             print(
                                 f"Groq HTTP {status_code}; {previous_model} yerine "
@@ -627,10 +649,19 @@ def _completion_requester(cfg: dict, local: bool):
                         continue
 
                 if status_code == 429:
-                    delay = retry_after
-                    if delay is None:
+                    if retry_after is not None and retry_after <= 10 and not short_rate_retry_used:
+                        short_rate_retry_used = True
+                        delay = retry_after
+                        wait_seconds, scheduled = _schedule_shared_rate_limit(delay)
+                        if scheduled and _claim_rate_limit_notice():
+                            print(
+                                f"Bulut AI rate limit (HTTP 429); "
+                                f"{wait_seconds:g} saniye ortak bekleme uygulanıyor."
+                            )
+                        _wait_for_shared_rate_limit()
+                        continue
+                    if retry_after is None and attempt < 3:
                         delay = 2 ** (attempt + 1)
-                    if attempt < 3:
                         wait_seconds, scheduled = _schedule_shared_rate_limit(delay)
                         if scheduled and _claim_rate_limit_notice():
                             print(
