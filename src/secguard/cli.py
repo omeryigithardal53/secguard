@@ -1,4 +1,6 @@
+from contextlib import redirect_stdout
 from pathlib import Path
+import sys
 import typer
 from rich.console import Console
 from rich.panel import Panel
@@ -8,6 +10,7 @@ from secguard.web_scanner import scan_url
 from secguard.patcher import apply_patch
 from secguard.config import detect_provider_from_key, save_config, load_config
 from secguard.ai_engine import analyze_finding, analyze_url_report
+from secguard.reporter import render_markdown_report, render_sarif_report, render_text_report
 
 app = typer.Typer(help="SecGuard - Yapay Zeka Destekli Güvenlik Tarayıcı")
 console = Console()
@@ -47,9 +50,34 @@ def scan(
     ai: bool = typer.Option(True, "--ai/--no-ai", help="Yapay zeka doğrulamasını aç/kapat"),
     fix: bool = typer.Option(False, "--fix", help="Tespit edilen zafiyetleri dosyada otomatik düzelt"),
     local: bool = typer.Option(False, "--local", help="Analiz için yerel Ollama kullan"),
+    report_format: str = typer.Option("text", "--format", help="Rapor biçimi: text, md veya sarif"),
+    output: Path | None = typer.Option(None, "--output", help="Raporun yazılacağı dosya yolu"),
 ):
     """Kaynak kod klasöründe, metin, binary veya APK dosyalarda güvenlik taraması başlatır."""
-    console.print(f"[bold cyan]Tarama başlatılıyor:[/bold cyan] {target}\n")
+    if report_format not in {"text", "md", "sarif"}:
+        raise typer.BadParameter("text, md veya sarif değerlerinden biri olmalı.", param_hint="'--format'")
+
+    show_progress = report_format == "text" or output is not None
+    if show_progress:
+        console.print(f"[bold cyan]Tarama başlatılıyor:[/bold cyan] {target}\n")
+
+    def emit_report(findings: list[dict]) -> None:
+        if report_format == "md":
+            report = render_markdown_report(findings)
+        elif report_format == "sarif":
+            report = render_sarif_report(findings)
+        else:
+            report = render_text_report(findings)
+
+        if output is not None:
+            try:
+                output.write_text(report, encoding="utf-8")
+            except OSError as e:
+                console.print(f"[bold red]Rapor yazılamadı:[/bold red] {e}")
+                raise typer.Exit(code=1)
+            console.print(f"[bold green]Rapor UTF-8 olarak kaydedildi:[/bold green] {output}")
+        elif report_format != "text":
+            console.print(report, markup=False, highlight=False)
 
     try:
         candidates = scan_directory(target)
@@ -58,21 +86,33 @@ def scan(
         raise typer.Exit(code=1)
 
     if not candidates:
-        console.print("[bold green]Temiz! Şüpheli bir bulguya rastlanmadı.[/bold green]")
+        if output is not None or report_format != "text":
+            emit_report([])
+        else:
+            console.print("[bold green]Temiz! Şüpheli bir bulguya rastlanmadı.[/bold green]")
         return
 
     if not ai:
-        for item in candidates:
-            console.print(f"[yellow][Ön Bulgu][/yellow] {item['file']}:{item['line']} - {item['issue']}")
+        if output is not None or report_format != "text":
+            if output is not None:
+                console.print(
+                    "[yellow]AI doğrulaması kapalı; raporda yalnızca doğrulanmış bulgular yer alır.[/yellow]"
+                )
+            emit_report([])
+        else:
+            for item in candidates:
+                console.print(f"[yellow][Ön Bulgu][/yellow] {item['file']}:{item['line']} - {item['issue']}")
         return
 
     if not local and not load_config():
         console.print("[bold yellow]Uyarı:[/bold yellow] AI ayarları yapılmamış. Önce [bold]secguard config[/bold] çalıştırın.")
         raise typer.Exit(code=1)
 
-    console.print(f"[dim]{len(candidates)} ön bulgu yapay zeka ile analiz ediliyor...[/dim]\n")
+    if show_progress:
+        console.print(f"[dim]{len(candidates)} ön bulgu yapay zeka ile analiz ediliyor...[/dim]\n")
 
     verified_count = 0
+    verified_findings = []
     patched_files: set[str] = set()
 
     for item in candidates:
@@ -82,22 +122,31 @@ def scan(
                 console.print(f"[dim]Atlandı (önceki yama ile çözüldü): {item['file']}:{item['line']}[/dim]\n")
                 continue
 
-        with console.status(f"Analiz ediliyor: {item['file']}:{item['line']}..."):
-            try:
-                verdict = analyze_finding(item, local=local)
-            except Exception as e:
-                console.print(f"[bold red]AI Bağlantı Hatası:[/bold red] {e}")
-                raise typer.Exit(code=1)
+        try:
+            if show_progress:
+                with console.status(f"Analiz ediliyor: {item['file']}:{item['line']}..."):
+                    verdict = analyze_finding(item, local=local)
+            else:
+                with redirect_stdout(sys.stderr):
+                    verdict = analyze_finding(item, local=local)
+        except Exception as e:
+            console.print(f"[bold red]AI Bağlantı Hatası:[/bold red] {e}")
+            raise typer.Exit(code=1)
 
         if verdict and verdict.get("is_vulnerable"):
             verified_count += 1
+            verified_findings.append({
+                **item,
+                **verdict,
+            })
             ext = Path(item["file"]).suffix.lstrip(".")
             lexer = ext if ext in {"py", "js", "php", "json"} else "python"
 
             header = f"[{verdict['severity']}] {item['issue']} — {item['file']}:{item['line']}"
-            console.print(Panel(f"[bold]Açıklama:[/bold] {verdict['explanation']}", title=header, border_style="red"))
+            if report_format == "text":
+                console.print(Panel(f"[bold]Açıklama:[/bold] {verdict['explanation']}", title=header, border_style="red"))
 
-            if not item.get("is_binary") and verdict.get("fixed_code"):
+            if report_format == "text" and not item.get("is_binary") and verdict.get("fixed_code"):
                 console.print("[bold green]Önerilen Güvenli Kod:[/bold green]")
                 console.print(Syntax(verdict["fixed_code"], lexer, theme="monokai", line_numbers=False, word_wrap=True))
 
@@ -131,10 +180,14 @@ def scan(
                             console.print(f"[bold green]{status_msg}[/bold green]")
                     else:
                         console.print(f"[bold yellow]{status_msg}[/bold yellow]")
-            console.print()
+            if report_format == "text":
+                console.print()
 
-    if verified_count == 0:
+    if verified_count == 0 and report_format == "text":
         console.print("[bold green]Yapay zeka incelemesi tamamlandı: Gerçek bir zafiyet bulunmadı (yanlış alarmlar elendi).[/bold green]")
+
+    if output is not None or report_format != "text":
+        emit_report(verified_findings)
 
 
 @app.command()
