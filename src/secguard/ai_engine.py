@@ -1,13 +1,19 @@
+import ast
 import json
+import re
 from pathlib import Path
 from openai import OpenAI
 from secguard.config import load_config
 
 SYSTEM_PROMPT = """
-Sen kıdemli bir Uygulama Güvenliği (AppSec) uzmanısın. Sana verilen şüpheli kod bloğunu analiz et.
-Görevin:
-1. YALNIZCA belirtilen 'Hedef Satır' üzerindeki bulgunun gerçekten istismar edilebilir bir güvenlik açığı olup olmadığını belirlemek (bağlamdaki komşu satırları kendi bulguları için bırak, tekrar açıklama; zararsız test/örnek verilerini ele).
-2. Gerçek bir zafiyet ise; risk seviyesini, kısa Türkçe açıklamasını, verilen kod bağlamından BİREBİR kesilmiş zafiyetli satır/bloğu ve onun yerine geçecek güvenli kod bloğunu üretmek.
+Sen kıdemli bir Uygulama Güvenliği (AppSec) uzmanısın. Sana verilen şüpheli kod bloğunu ve dosya bağlamını analiz et.
+
+TEMEL KARAR KURALLARI:
+1. YALNIZCA belirtilen 'Hedef Satır' üzerindeki bulgunun gerçekten istismar edilebilir bir güvenlik açığı olup olmadığını belirle (komşu satırları kendi bulgularına bırak, tekrar açıklama).
+2. DOSYA ADI VE YORUM BAĞIŞIKLIĞI (KRİTİK): Dosya yolunda 'test', 'patch_tests', 'vulnerable', 'sample' geçmesi veya kodda '# Disposable patch test', '# Intentionally unsafe', '# TODO' gibi yorumlar bulunması zafiyeti GEÇERSİZ KILMAZ. Koddaki çalıştırılabilir mantık zafiyetliyse KESİNLİKLE "is_vulnerable": true döndür.
+3. Yalnızca kod gerçekten güvenli yazılmışsa (parametreli SQL sorgusu, .resolve().is_relative_to() / .parents ile yol doğrulaması, os.getenv() ile ortam değişkeni okuma veya yorum/string içi pasif metin) "is_vulnerable": false döndür.
+4. JSON/yapılandırma dosyalarında debug=true, devre dışı TLS doğrulaması ve wildcard CORS ('*') ayarlarını raporla; güvenli karşılıklarını (debug=false vb.) temiz say.
+5. Yetkilendirme politikası belirsiz OR tabanlı erişim kontrollerinde kesin istismar yerine "MEDIUM" seviyesinde bağlama bağlı inceleme bulgusu bildir.
 
 DİL UYUMLULUĞU (KRİTİK):
 - Sana bildirilen 'Programlama Dili'ne %100 sadık kal.
@@ -18,14 +24,14 @@ Yama (fixed_code) üretirken şu kurallara KESİNLİKLE uy:
 - BAĞLANTILI SATIRLARI BİRLİKTE GÜNCELLE: Bir sorgu veya değişken değiştiğinde onu kullanan alt satırı da aynı bloğa dahil et; yarım yama bırakma.
 - İŞLEVSELLİĞİ KORU VE DOS'U ÖNLE: Fonksiyonun görevini silip sabit hata (örn. 400 Invalid request) döndürme.
   * Python 'eval' için: 'ast.parse(..., mode="eval")' ile yalnızca 'int'/'float' ve (+, -, *, /) operatörlerine izin ver ('**' ve 'str' YASAK).
-  * JavaScript 'eval' için: Girdi uzunluğunu sınırla (<= 100), yalnızca rakamlar, boşluk, parantezler ve (+, -, *, /, %) operatörlerine izin veren (üs alma '**' ve harfleri reddeden) güvenli bir matematiksel ifade değerlendiricisi yaz.
+  * JavaScript 'eval' için: Girdi uzunluğunu sınırla (<= 100), yalnızca rakamlar, boşluk, parantezler ve (+, -, *, /, %) operatörlerine izin veren güvenli bir matematiksel ifade değerlendiricisi yaz.
 - GİZLİ ANAHTARLAR: Python'da 'os.environ["DEGISKEN"]'; Node.js'te 'process.env.DEGISKEN' (yoksa hata fırlatacak şekilde) kullan.
 - KOMUT ENJEKSİYONU:
-  * Python'da 'subprocess' liste formu ('shell=False') ve 'ipaddress.ip_address(...)' doğrulaması kullan.
+  * Python'da 'subprocess' liste formu ('shell=False') ve girdi doğrulaması (IP bekleniyorsa 'ipaddress.ip_address(...)', dosya/argüman ise güvenli karakter kontrolü) kullan.
   * Node.js'te 'execFile' (argüman dizisiyle) ve domain/girdi için '/^(?!-)[A-Za-z0-9.-]{1,253}$/.test(...)' doğrulaması kullan.
-- WEB ZAFİYETLERİ:
-  * XSS: Kullanıcı girdisini HTML'e basmadan önce HTML karakterlerini (&, <, >, ", ') kaçış karakterlerine çevir (escape).
-  * Path Traversal: Python'da 'send_from_directory' + 'secure_filename'; Node.js'te 'path.resolve' ile hedef yolun izin verilen klasör içinde kaldığını doğrula.
+- WEB VE DOSYA ZAFİYETLERİ:
+  * XSS: Kullanıcı girdisini HTML'e basmadan önce HTML karakterlerini (&, <, >, ", ') kaçış karakterlerine çevir.
+  * Path Traversal: Flask rotalarında 'send_from_directory' + 'secure_filename'; standart Python 'pathlib.Path' kodlarında 'Path(name).name' ve '(base / safe_name).resolve().is_relative_to(base.resolve())' kullan; Node.js'te 'path.resolve' ile hedef yolun izin verilen klasör içinde kaldığını doğrula.
   * Prototype Pollution (JS): '__proto__', 'constructor', 'prototype' anahtarlarını reddet ve 'Object.prototype.hasOwnProperty.call(source, key)' kontrolü ekle.
   * JWT (JS): 'jwt.decode' yerine 'jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] })' kullan; herkese açık token endpoint'inde sabit 'admin: true' yetkisini kaldır.
   * SSRF: Python'da 'urlparse' + 'socket.gethostbyname' + 'ipaddress' özel IP kontrolü + 'allow_redirects=False'.
@@ -37,6 +43,7 @@ Yanıtını SADECE aşağıdaki JSON formatında ver, başka hiçbir metin eklem
 {
   "is_vulnerable": true veya false,
   "severity": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+  "cwe": "CWE-89 gibi ilgili CWE kodu",
   "explanation": "Zafiyetin neden tehlikeli olduğunun kısa Türkçe açıklaması",
   "vulnerable_code": "Verilen kod bağlamından birebir aynı boşluk/girintilerle alınan zafiyetli satır veya blok",
   "fixed_code": "vulnerable_code yerine doğrudan yazılacak güvenli ve işlevi koruyan kod (aynı girinti seviyesinde)"
@@ -51,9 +58,9 @@ Görevin:
 
 Yanıtını SADECE aşağıdaki JSON formatında ver:
 {
-  "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
-  "summary": "Hedef linkin güvenlik durumunun net Türkçe özeti",
-  "recommendations": "Yapılması gereken somut düzeltme adımları"
+    "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+    "summary": "Hedef linkin güvenlik durumunun net Türkçe özeti",
+    "recommendations": "Yapılması gereken somut düzeltme adımları"
 }
 """
 
@@ -67,6 +74,13 @@ def _detect_language(file_label: str) -> str:
         ".cjs": "JavaScript (Node.js CommonJS)",
         ".mjs": "JavaScript (Node.js ES Module)",
         ".ts": "TypeScript (Node.js)",
+        ".json": "JSON yapılandırma",
+        ".yaml": "YAML yapılandırma",
+        ".yml": "YAML yapılandırma",
+        ".ini": "INI yapılandırma",
+        ".conf": "Genel yapılandırma",
+        ".cfg": "Genel yapılandırma",
+        ".env": "Environment yapılandırması",
         ".php": "PHP",
         ".sql": "SQL",
         ".sh": "Bash / Shell",
@@ -76,14 +90,167 @@ def _detect_language(file_label: str) -> str:
     return mapping.get(suffix, "Genel Kaynak Kod / Yapılandırma")
 
 
+def _read_full_source(finding: dict, max_chars: int = 12000) -> str:
+    """Metin dosyalarında tüm dosya içeriğini okuyarak AI'a tam import/doğrulama görünürlüğü sağlar."""
+    if finding.get("is_binary"):
+        return ""
+    abs_path = finding.get("abs_path")
+    if not abs_path:
+        return ""
+    try:
+        p = Path(abs_path)
+        if p.is_file() and p.stat().st_size <= max_chars * 2:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            return text[:max_chars]
+    except OSError:
+        pass
+    return ""
+
+
+def _align_vulnerable_code(snippet: str, *sources: str) -> str | None:
+    """Modelin döndürdüğü zafiyetli bloğu kaynak metindeki birebir girintili haliyle hizalar."""
+    if not snippet or not snippet.strip():
+        return None
+
+    for src in sources:
+        if src and snippet in src:
+            return snippet
+
+    target_lines = [line.strip() for line in snippet.strip().splitlines() if line.strip()]
+    if not target_lines:
+        return None
+
+    for src in sources:
+        if not src:
+            continue
+        src_lines = src.splitlines()
+        for i in range(len(src_lines)):
+            if src_lines[i].strip() != target_lines[0]:
+                continue
+            t_idx = 0
+            s_idx = i
+            while s_idx < len(src_lines) and t_idx < len(target_lines):
+                if not src_lines[s_idx].strip():
+                    s_idx += 1
+                    continue
+                if src_lines[s_idx].strip() == target_lines[t_idx]:
+                    t_idx += 1
+                    s_idx += 1
+                else:
+                    break
+            if t_idx == len(target_lines):
+                return "\n".join(src_lines[i:s_idx])
+
+    return None
+
+
+def _extract_json_dict(raw_text: str) -> dict | None:
+    candidate = raw_text.strip()
+    if candidate.startswith("```"):
+        candidate = candidate.split("\n", 1)[-1]
+        if candidate.rstrip().endswith("```"):
+            candidate = candidate.rstrip()[:-3]
+        candidate = candidate.strip()
+        if candidate.startswith("json"):
+            candidate = candidate[4:].strip()
+
+    try:
+        parsed = json.loads(candidate)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", candidate, re.DOTALL)
+        if not match:
+            return None
+        try:
+            parsed = json.loads(match.group(0))
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+
+
+def _validate_with_feedback(
+    raw_text: str,
+    context: str,
+    full_source: str = "",
+    lang: str = "",
+) -> tuple[dict | None, str]:
+    """Yanıtı doğrular; hata varsa ikinci deneme için geri bildirim döndürür."""
+    result = _extract_json_dict(raw_text)
+    if result is None:
+        return None, "Yanıt geçerli bir JSON nesnesi değil; yalnızca saf JSON döndür."
+
+    if type(result.get("is_vulnerable")) is not bool:
+        return None, "'is_vulnerable' alanı boolean (true/false) olmalı."
+
+    severity = result.get("severity")
+    if not isinstance(severity, str) or severity.upper() not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
+        return None, "'severity' alanı CRITICAL, HIGH, MEDIUM veya LOW olmalı."
+    result["severity"] = severity.upper()
+
+    if not all(isinstance(result.get(key), str) for key in ("explanation", "vulnerable_code", "fixed_code")):
+        return None, "'explanation', 'vulnerable_code' ve 'fixed_code' alanları string olmalı."
+
+    result.setdefault("cwe", "")
+
+    if result["is_vulnerable"]:
+        aligned = _align_vulnerable_code(result["vulnerable_code"], context, full_source)
+        if not aligned:
+            return None, (
+                "'vulnerable_code' verilen kod bağlamındaki satırlarla birebir eşleşmedi. "
+                "Hedef satırı ve varsa ilgili satırları kod bağlamından aynen kopyala."
+            )
+        result["vulnerable_code"] = aligned
+
+        if lang == "Python" and result["fixed_code"].strip():
+            try:
+                ast.parse(result["fixed_code"].lstrip())
+            except SyntaxError:
+                if full_source and aligned in full_source:
+                    patched_preview = full_source.replace(aligned, result["fixed_code"], 1)
+                    try:
+                        ast.parse(patched_preview)
+                    except SyntaxError as e:
+                        return None, f"Üretilen 'fixed_code' Python SyntaxError içeriyor ({e.msg}); sözdizimini düzelt."
+
+    return result, ""
+
+
+def _validate_finding_response(raw_text: str, context: str) -> dict | None:
+    result, _ = _validate_with_feedback(raw_text, context)
+    return result
+
+
+def _call_chat_completion(client: OpenAI, model: str, messages: list[dict]) -> str:
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.1,
+            response_format={"type": "json_object"},
+        )
+    except Exception:
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.1,
+        )
+    return (response.choices[0].message.content or "").strip()
+
+
 def analyze_finding(finding: dict) -> dict | None:
-    """Şüpheli bulguyu seçilen yapay zeka motoruna gönderip doğrular."""
+    """Şüpheli bulguyu seçilen yapay zeka motoruna gönderip doğrular (gerekirse 1 kez otomatik onarır)."""
     cfg = load_config()
     if not cfg:
         raise RuntimeError("Yapay zeka ayarları bulunamadı. Önce 'secguard config' komutunu çalıştırın.")
 
     client = OpenAI(base_url=cfg["base_url"], api_key=cfg["api_key"])
     lang = _detect_language(finding["file"])
+    context = finding.get("context", "")
+    full_source = _read_full_source(finding)
+
+    full_file_section = ""
+    if full_source and full_source.strip() != context.strip():
+        full_file_section = f"\nTam Dosya Bağlamı (Import ve Doğrulama Kontrolü İçin):\n```\n{full_source}\n```"
 
     user_content = (
         f"Dosya: {finding['file']}\n"
@@ -91,26 +258,28 @@ def analyze_finding(finding: dict) -> dict | None:
         f"Şüpheli Bulgu Türü: {finding['issue']}\n"
         f"Satır No: {finding['line']}\n"
         f"Hedef Satır (Sadece bu bulguya odaklan): {finding['code']}\n"
-        f"Kod Bağlamı:\n```\n{finding['context']}\n```"
+        f"Yakın Kod Bağlamı:\n```\n{context}\n```"
+        f"{full_file_section}"
     )
 
-    response = client.chat.completions.create(
-        model=cfg["model"],
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
-        temperature=0.1,
-    )
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
 
-    raw_text = response.choices[0].message.content.strip()
-    if raw_text.startswith("```"):
-        raw_text = raw_text.strip("`").removeprefix("json").strip()
+    raw_text = _call_chat_completion(client, cfg["model"], messages)
+    result, feedback = _validate_with_feedback(raw_text, context, full_source, lang)
+    if result is not None:
+        return result
 
-    try:
-        return json.loads(raw_text)
-    except json.JSONDecodeError:
-        return None
+    messages.append({"role": "assistant", "content": raw_text})
+    messages.append({
+        "role": "user",
+        "content": f"Önceki yanıtın şu nedenle reddedildi: {feedback}\nLütfen düzeltip SADECE geçerli JSON döndür.",
+    })
+    retry_text = _call_chat_completion(client, cfg["model"], messages)
+    retry_result, _ = _validate_with_feedback(retry_text, context, full_source, lang)
+    return retry_result
 
 
 def analyze_url_report(report: dict) -> dict | None:
@@ -122,20 +291,12 @@ def analyze_url_report(report: dict) -> dict | None:
     client = OpenAI(base_url=cfg["base_url"], api_key=cfg["api_key"])
     user_content = f"Web Güvenlik Tarama Verileri:\n{json.dumps(report, indent=2, ensure_ascii=False)}"
 
-    response = client.chat.completions.create(
-        model=cfg["model"],
-        messages=[
+    raw_text = _call_chat_completion(
+        client,
+        cfg["model"],
+        [
             {"role": "system", "content": WEB_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
         ],
-        temperature=0.1,
     )
-
-    raw_text = response.choices[0].message.content.strip()
-    if raw_text.startswith("```"):
-        raw_text = raw_text.strip("`").removeprefix("json").strip()
-
-    try:
-        return json.loads(raw_text)
-    except json.JSONDecodeError:
-        return None
+    return _extract_json_dict(raw_text)

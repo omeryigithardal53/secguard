@@ -172,6 +172,12 @@ def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: b
     # 3. Aşama: Python dosyaları için AST sözdizimi + otomatik import + NameError kontrolü
     if target.suffix == ".py":
         try:
+            orig_tree = ast.parse(original_content)
+            original_undefined = _find_undefined_names(orig_tree)
+        except SyntaxError:
+            original_undefined = set()
+
+        try:
             tree = ast.parse(updated_content)
         except SyntaxError as e:
             return False, f"Yama sözdizimi hatası (SyntaxError: {e.msg}) ürettiği için geri alındı."
@@ -185,8 +191,9 @@ def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: b
                 return False, f"Import ekleme sonrası sözdizimi hatası oluştu, geri alındı ({e.msg})."
 
             remaining_undefined = _find_undefined_names(tree)
-            if remaining_undefined:
-                missing_str = ", ".join(sorted(remaining_undefined))
+            newly_undefined = remaining_undefined - original_undefined
+            if newly_undefined:
+                missing_str = ", ".join(sorted(newly_undefined))
                 return False, f"Yama tanımsız isim/eksik import ({missing_str}) içerdiği için geri alındı."
 
     if backup:

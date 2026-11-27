@@ -36,6 +36,8 @@ IGNORED_NON_CODE = {
 
 MAX_TEXT_BYTES = 20 * 1024 * 1024
 MAX_BINARY_BYTES = 100 * 1024 * 1024
+MAX_APK_ENTRY_BYTES = 32 * 1024 * 1024
+MAX_APK_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 MAX_LINE_LEN = 2000
 MAX_FINDINGS_PER_RULE = 25
 
@@ -48,6 +50,7 @@ def get_scan_stats() -> dict:
 
 
 SQL_KEYWORDS = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\b", re.IGNORECASE)
+SENSITIVE_LOG_NAME = re.compile(r"(?i)(?:pass(?:word|wd)?|pwd|secret|token|credential|api[_-]?key)")
 
 
 def R(name: str, pattern: str, exclude: str | None = None):
@@ -125,6 +128,11 @@ PY_FALLBACK_RULES = [
     R("Güvensiz Sunucu Yapılandırması (debug=True)", r"\bdebug\s*=\s*True"),
     R("Olası SSTI / XSS (Dinamik render_template_string)", r"\brender_template_string\s*\(\s*[^\s\"')]"),
     R("Olası SQL Injection (String Birleştirme)", r"(?:f['\"].*(?:SELECT|INSERT|UPDATE|DELETE)|(?:SELECT|INSERT|UPDATE|DELETE).*(?:\+|%s|\{))"),
+        R("Olası Path Traversal (Dinamik Path Birleştirme)",
+            r"\bPath\s*\([^)]*\)\s*/\s*[A-Za-z_]\w*",
+            r"\b(?:resolve|relative_to|is_relative_to|secure_filename)\s*\("),
+        R("Yetkilendirme Mantığı İncelemesi (OR Tabanlı Erişim Kontrolü)",
+            r"\breturn\b[^#\n]*\b(?:is_owner|is_admin|role|admin|permission|authorized)\b[^#\n]*\bor\b"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -355,7 +363,7 @@ CONFIG_RULES = [
     R("TLS / Sertifika Doğrulaması Kapalı",
       r"""(?:verify[_-]?(?:ssl|tls|certs?|peer|host)|ssl[_-]?verify|tls[_-]?verify|sslverify|reject[_-]?unauthorized|check[_-]?hostname)["']?\s*[:=]\s*["']?(?:false|0|off|no|none)\b|\binsecure(?:[_-]?skip[_-]?(?:tls[_-]?)?verify)?["']?\s*[:=]\s*["']?(?:true|1|yes|on)\b|\bsslmode\s*[:=]\s*["']?(?:disable|allow)\b"""),
     R("Aşırı Geniş CORS (*)",
-      r"""(?:access[-_]control[-_]allow[-_]origin|cors[_-]?(?:allowed[_-]?)?origins?|allowed[_-]?origins?)["']?\s*[:=]\s*[\["']*\s*\*"""),
+    r"""(?:access[-_]control[-_]allow[-_]origin|cors[_-]?(?:allowed[_-]?)?origins?|allowed[_-]?origins?|allow[_-]?origins?)["']?\s*[:=]\s*[\["']*\s*\*"""),
     R("Zayıf / Eski TLS-SSL Protokolü",
       r"\b(?:ssl_protocols|SSLProtocol|MinProtocol|tls[_-]?min[_-]?version|ssl[_-]?version)\b[^\n]*\b(?:SSLv2|SSLv3|TLSv1(?![\d.])|TLSv1\.[01]\b|TLS1\.[01]\b)"),
     R("Zayıf Şifre Takımı (RC4/DES/NULL/EXPORT/MD5)",
@@ -705,6 +713,44 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.ast_findings: list[tuple[int, str]] = []
         self.aliases: dict[str, str] = {}
         self.sql_vars: set[str] = set()
+        self.sql_reported_lines: set[int] = set()
+        self.path_vars: set[str] = set()
+        self.tainted_paths: dict[str, int] = {}
+        self.validated_paths: set[str] = set()
+        self.reported_path_lines: set[int] = set()
+
+    def _add_sql_finding(self, lineno: int, msg: str):
+        if lineno not in self.sql_reported_lines:
+            self.sql_reported_lines.add(lineno)
+            self.ast_findings.append((lineno, msg))
+
+    def _add_path_finding(self, lineno: int, msg: str = "Olası Path Traversal (Doğrulanmamış Path Birleştirme)"):
+        if lineno not in self.reported_path_lines:
+            self.reported_path_lines.add(lineno)
+            self.ast_findings.append((lineno, msg))
+
+    def _is_path_expr(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name) and node.id in self.path_vars:
+            return True
+        if isinstance(node, ast.Call):
+            fn = self._resolve_name(node.func)
+            if fn in {"Path", "pathlib.Path", "PurePath", "pathlib.PurePath", "PosixPath", "WindowsPath"}:
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"resolve", "expanduser", "absolute"}:
+                return self._is_path_expr(node.func.value)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            return self._is_path_expr(node.left)
+        return False
+
+    def _has_dynamic_path_join(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"resolve", "expanduser", "absolute"}:
+                return self._has_dynamic_path_join(node.func.value)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            if self._is_path_expr(node.left) and not isinstance(node.right, ast.Constant):
+                return True
+            return self._has_dynamic_path_join(node.left)
+        return False
 
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
@@ -739,21 +785,46 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign):
         if self._contains_sql(node.value):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self.sql_vars.add(target.id)
+            for target_node in node.targets:
+                if isinstance(target_node, ast.Name):
+                    self.sql_vars.add(target_node.id)
+
+        if self._has_dynamic_path_join(node.value):
+            for target_node in node.targets:
+                if isinstance(target_node, ast.Name):
+                    self.path_vars.add(target_node.id)
+                    self.tainted_paths[target_node.id] = node.lineno
+        elif self._is_path_expr(node.value):
+            for target_node in node.targets:
+                if isinstance(target_node, ast.Name):
+                    self.path_vars.add(target_node.id)
 
         if isinstance(node.value, ast.Constant) and node.value.value is True:
-            for target in node.targets:
-                if self._resolve_name(target).endswith(".debug"):
+            for target_node in node.targets:
+                if self._resolve_name(target_node).endswith(".debug"):
                     self.ast_findings.append((node.lineno, "Güvensiz Sunucu Yapılandırması (debug=True)"))
 
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             val = node.value.value
-            if len(val) >= 16 and " " not in val and "/" not in val and not val.startswith("http"):
-                if _shannon_entropy(val) >= 3.6:
+            target_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            is_sensitive_var = any(
+                re.search(r"(?i)" + SECRET_NAME, name)
+                and not any(name.lower().endswith("_" + suf) for suf in SECRET_SUFFIX_IGNORE)
+                for name in target_names
+            )
+            if is_sensitive_var and len(val.strip()) >= 8 and not _is_placeholder(val):
+                self.ast_findings.append((node.lineno, "Hardcoded Secret / API Key"))
+            elif len(val) >= 16 and " " not in val and "/" not in val and not val.startswith("http"):
+                if _shannon_entropy(val) >= 3.6 and not _is_placeholder(val):
                     self.ast_findings.append((node.lineno, "Yüksek Entropili Gizli Anahtar / Token"))
 
+        self.generic_visit(node)
+
+    def visit_Compare(self, node: ast.Compare):
+        for comp in node.comparators:
+            if isinstance(comp, ast.Attribute) and comp.attr == "parents":
+                if isinstance(comp.value, ast.Name):
+                    self.validated_paths.add(comp.value.id)
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute):
@@ -766,6 +837,40 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call):
         func_name = self._resolve_name(node.func)
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"is_relative_to", "relative_to", "startswith"}:
+            if isinstance(node.func.value, ast.Name):
+                self.validated_paths.add(node.func.value.id)
+        if func_name in {"os.path.commonpath", "os.path.commonprefix"}:
+            for arg in node.args:
+                if isinstance(arg, (ast.List, ast.Tuple)):
+                    for elt in arg.elts:
+                        if isinstance(elt, ast.Name):
+                            self.validated_paths.add(elt.id)
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {
+            "read_text", "read_bytes", "write_text", "write_bytes", "open", "unlink", "rmdir"
+        }:
+            recv = node.func.value
+            if isinstance(recv, ast.Name) and recv.id in self.tainted_paths and recv.id not in self.validated_paths:
+                self._add_path_finding(self.tainted_paths[recv.id])
+            elif self._has_dynamic_path_join(recv):
+                self._add_path_finding(node.lineno)
+
+        log_methods = {"debug", "info", "warning", "error", "exception", "critical", "log"}
+        if isinstance(node.func, ast.Attribute) and node.func.attr in log_methods:
+            log_values = list(node.args) + [keyword.value for keyword in node.keywords]
+            sensitive_keyword = any(
+                keyword.arg and SENSITIVE_LOG_NAME.search(keyword.arg)
+                for keyword in node.keywords
+            )
+            if sensitive_keyword or any(
+                isinstance(part, ast.Name) and SENSITIVE_LOG_NAME.search(part.id)
+                or isinstance(part, ast.Attribute) and SENSITIVE_LOG_NAME.search(part.attr)
+                for value in log_values
+                for part in ast.walk(value)
+            ):
+                self.ast_findings.append((node.lineno, "Hassas Veri Log'a Yazılıyor"))
 
         dangerous_funcs = {
             "eval", "exec", "__import__", "os.system", "os.popen",
@@ -791,10 +896,15 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
         if func_name in {"send_file", "flask.send_file"} and node.args:
             if not isinstance(node.args[0], ast.Constant):
-                self.ast_findings.append((node.lineno, "Olası Path Traversal (send_file Dinamik Dosya Yolu)"))
+                self._add_path_finding(node.lineno, "Olası Path Traversal (send_file Dinamik Dosya Yolu)")
         elif func_name in {"open", "io.open"} and node.args:
-            if isinstance(node.args[0], (ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript)):
-                self.ast_findings.append((node.lineno, "Olası Path Traversal (Dinamik Dosya Yolu)"))
+            arg0 = node.args[0]
+            if isinstance(arg0, ast.Name) and arg0.id in self.tainted_paths and arg0.id not in self.validated_paths:
+                self._add_path_finding(self.tainted_paths[arg0.id])
+            elif self._has_dynamic_path_join(arg0):
+                self._add_path_finding(node.lineno)
+            elif isinstance(arg0, (ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript)):
+                self._add_path_finding(node.lineno, "Olası Path Traversal (Dinamik Dosya Yolu)")
 
         http_methods = {"get", "post", "put", "delete", "patch", "head", "request"}
         is_http_call = (
@@ -888,18 +998,18 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
         if isinstance(node.func, ast.Attribute) and node.func.attr == "format":
             if self._contains_sql(node.func.value):
-                self.ast_findings.append((node.lineno, "Çok Satırlı SQL Injection (.format)"))
+                self._add_sql_finding(node.lineno, "Çok Satırlı SQL Injection (.format)")
 
         self.generic_visit(node)
 
     def visit_JoinedStr(self, node: ast.JoinedStr):
         if self._contains_sql(node):
-            self.ast_findings.append((node.lineno, "SQL Injection Riski (f-string Sorgu)"))
+            self._add_sql_finding(node.lineno, "SQL Injection Riski (f-string Sorgu)")
         self.generic_visit(node)
 
     def visit_BinOp(self, node: ast.BinOp):
         if isinstance(node.op, (ast.Add, ast.Mod)) and self._contains_sql(node):
-            self.ast_findings.append((node.lineno, "SQL Injection Riski (Dinamik String Birleştirme)"))
+            self._add_sql_finding(node.lineno, "SQL Injection Riski (Dinamik String Birleştirme)")
         self.generic_visit(node)
 
 
@@ -910,6 +1020,9 @@ def _parse_python(content: str) -> tuple[list[tuple[int, str]], bool]:
         return [], False
     visitor = PythonSecurityASTVisitor()
     visitor.visit(tree)
+    for var_name, lineno in visitor.tainted_paths.items():
+        if var_name not in visitor.validated_paths:
+            visitor._add_path_finding(lineno)
     return visitor.ast_findings, True
 
 
@@ -930,7 +1043,6 @@ def _scan_javascript_into(lines: list[str], line_issues: dict[int, str]) -> None
             continue
         text = line[:MAX_LINE_LEN]
 
-        # Prototype Pollution sezgisel kontrolü (for ... in döngüsünde anahtar filtrelemesiz atama)
         if re.search(r"\bfor\s*\(\s*(?:let|const|var)?\s*\w+\s+in\s+", text):
             block = "\n".join(lines[idx : min(len(lines), idx + 12)])
             if (
@@ -1000,8 +1112,11 @@ def _scan_text_content(content: str, ext: str) -> tuple[dict[int, str], bool]:
         findings, parse_ok = _parse_python(content)
         for lineno, issue in findings:
             line_issues.setdefault(lineno, issue)
-        if not parse_ok:
-            _apply_rules(lines, PY_FALLBACK_RULES, ext, line_issues)
+        py_rules = [
+            r for r in PY_FALLBACK_RULES
+            if not (parse_ok and "SQL Injection" in r[0])
+        ]
+        _apply_rules(lines, py_rules, ext, line_issues)
     elif ext in JS_EXTENSIONS:
         _scan_javascript_into(lines, line_issues)
     elif ext in C_EXTENSIONS:
@@ -1169,15 +1284,35 @@ def _scan_binary_file(file_path: Path, rel_path: str) -> list[dict]:
 
 def _scan_apk_file(file_path: Path, rel_path: str) -> list[dict]:
     findings = []
+    try:
+        if file_path.stat().st_size > MAX_BINARY_BYTES:
+            SCAN_STATS["skipped_large"].append(rel_path)
+            return findings
+    except OSError:
+        return findings
+
     if not zipfile.is_zipfile(file_path):
         return findings
 
     try:
         with zipfile.ZipFile(file_path, "r") as zf:
-            names = zf.namelist()
+            entries = {info.filename: info for info in zf.infolist()}
+            manifest = entries.get("AndroidManifest.xml")
+            dex_entries = [
+                info for name, info in entries.items()
+                if name.startswith("classes") and name.endswith(".dex")
+            ]
+            relevant_entries = ([manifest] if manifest else []) + dex_entries
+            expanded_size = sum(info.file_size for info in relevant_entries)
+            if (
+                any(info.file_size > MAX_APK_ENTRY_BYTES for info in relevant_entries)
+                or expanded_size > MAX_APK_UNCOMPRESSED_BYTES
+            ):
+                SCAN_STATS["skipped_large"].append(f"{rel_path} (APK açılmış içerik limiti)")
+                return findings
 
-            if "AndroidManifest.xml" in names:
-                manifest_strings = _extract_binary_strings(zf.read("AndroidManifest.xml"), min_len=4)
+            if manifest:
+                manifest_strings = _extract_binary_strings(zf.read(manifest), min_len=4)
                 found_perms = set()
                 for s in manifest_strings:
                     for match in ANDROID_DANGEROUS_PERMISSIONS.findall(s):
@@ -1199,7 +1334,6 @@ def _scan_apk_file(file_path: Path, rel_path: str) -> list[dict]:
                         ),
                     })
 
-            dex_files = [n for n in names if n.startswith("classes") and n.endswith(".dex")]
             seen_rules = set()
             all_apk_rules = {
                 **ANDROID_MALWARE_PATTERNS,
@@ -1207,8 +1341,9 @@ def _scan_apk_file(file_path: Path, rel_path: str) -> list[dict]:
                 **STATIC_PATTERNS,
             }
 
-            for dex_name in dex_files:
-                dex_strings = _extract_binary_strings(zf.read(dex_name), min_len=4)
+            for dex_info in dex_entries:
+                dex_name = dex_info.filename
+                dex_strings = _extract_binary_strings(zf.read(dex_info), min_len=4)
                 for idx, s in enumerate(dex_strings):
                     hit = None
                     for name, pat in KNOWN_SECRET_RULES:
@@ -1282,6 +1417,12 @@ def scan_directory(target_path: str) -> list[dict]:
             SCAN_STATS["scanned_by_ext"][ext] = SCAN_STATS["scanned_by_ext"].get(ext, 0) + 1
 
         if ext in APK_EXTENSIONS:
+            try:
+                if file_path.stat().st_size > MAX_BINARY_BYTES:
+                    SCAN_STATS["skipped_large"].append(rel_path)
+                    continue
+            except OSError:
+                continue
             count_scanned()
             findings.extend(_scan_apk_file(file_path, rel_path))
             continue
