@@ -13,6 +13,7 @@ TEXT_EXTENSIONS = {
     ".txt", ".log", ".md", ".env", ".json",
     ".yml", ".yaml", ".ini", ".conf", ".cfg",
     ".sh", ".ps1", ".bat", ".sql",
+    ".dockerfile",
     ".c", ".h", ".cpp", ".cc", ".hpp",
 }
 BINARY_EXTENSIONS = {".exe", ".dll", ".bin", ".elf", ".so"}
@@ -573,6 +574,8 @@ def _extract_binary_strings(data: bytes, min_len: int = 6) -> list[str]:
 def _effective_ext(path: Path) -> str:
     """'.env' gibi uzantısız dotfile'ları da doğru sınıflandırır."""
     name = path.name.lower()
+    if name == "dockerfile" or name.startswith("dockerfile."):
+        return ".dockerfile"
     if name == ".env" or name.startswith(".env.") or name.endswith(".env"):
         return ".env"
     suffix = path.suffix.lower()
@@ -709,9 +712,19 @@ def _apply_card_numbers(lines: list[str], line_issues: dict[int, str]) -> None:
 class PythonSecurityASTVisitor(ast.NodeVisitor):
     """Python kaynak kodunu sembol tablosu ve sözdizimi ağacı (AST) ile analiz eder."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        vulnerable_params: dict[str, dict[str, set[str]]] | None = None,
+        function_parameters: dict[str, list[str]] | None = None,
+        collect_summaries: bool = False,
+    ):
         self.ast_findings: list[tuple[int, str]] = []
         self.aliases: dict[str, str] = {}
+        self.vulnerable_params = vulnerable_params if vulnerable_params is not None else {}
+        self.function_parameters = function_parameters if function_parameters is not None else {}
+        self.collect_summaries = collect_summaries
+        self.current_function: str | None = None
+        self.current_parameters: set[str] = set()
         self.sql_vars: set[str] = set()
         self.dynamic_sql_vars: set[str] = set()
         self.sql_var_lines: dict[str, int] = {}
@@ -721,7 +734,100 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.validated_paths: set[str] = set()
         self.reported_path_lines: set[int] = set()
         self.tainted_vars: dict[str, tuple[int, str]] = {}
+        self.tainted_origins: dict[str, set[tuple[int, str]]] = {}
         self.sanitized_vars: set[str] = set()
+
+    def _record_vulnerable_param(self, taint: tuple[int, str] | None, sink: str):
+        if not self.collect_summaries or not taint or not self.current_function:
+            return
+        source = taint[1]
+        for parameter in self.current_parameters:
+            if source == f"parametre {parameter}":
+                self.vulnerable_params.setdefault(self.current_function, {}).setdefault(
+                    parameter, set()
+                ).add(sink)
+
+    def _taint_infos(self, node: ast.AST | None) -> set[tuple[int, str]]:
+        if node is None or self._is_sanitizer(node):
+            return set()
+        if self._is_source(node):
+            taint = self._taint_info(node)
+            return {taint} if taint else set()
+        if isinstance(node, ast.Name):
+            if node.id in self.tainted_origins and node.id not in self.sanitized_vars:
+                return self.tainted_origins[node.id]
+            taint = self._taint_info(node)
+            return {taint} if taint else set()
+        return {
+            taint
+            for child in ast.iter_child_nodes(node)
+            for taint in self._taint_infos(child)
+        }
+
+    def _record_vulnerable_params(self, node: ast.AST | None, sink: str):
+        for taint in self._taint_infos(node):
+            self._record_vulnerable_param(taint, sink)
+
+    def _summary_for_call(self, func_name: str) -> tuple[str, dict[str, set[str]]]:
+        for candidate in (func_name, func_name.rsplit(".", 1)[-1]):
+            summary = self.vulnerable_params.get(candidate)
+            if summary:
+                return candidate, summary
+        return "", {}
+
+    def _visit_summarized_call(self, node: ast.Call, func_name: str):
+        callee_name, summary = self._summary_for_call(func_name)
+        if not summary:
+            return
+        positional_parameters = self.function_parameters.get(
+            callee_name,
+            self.function_parameters.get(callee_name.rsplit(".", 1)[-1], []),
+        )
+        bound_offset = (
+            1
+            if isinstance(node.func, ast.Attribute)
+            and positional_parameters
+            and positional_parameters[0] in {"self", "cls"}
+            else 0
+        )
+        for parameter, sinks in summary.items():
+            tainted_argument = next(
+                (
+                    argument
+                    for keyword in node.keywords
+                    if keyword.arg == parameter
+                    for argument in [keyword.value]
+                ),
+                None,
+            )
+            if tainted_argument is None and parameter in positional_parameters:
+                argument_index = positional_parameters.index(parameter) - bound_offset
+                if 0 <= argument_index < len(node.args):
+                    tainted_argument = node.args[argument_index]
+            taints = self._taint_infos(tainted_argument)
+            if not taints:
+                continue
+            for sink in sinks:
+                if self.collect_summaries:
+                    for taint in taints:
+                        self._record_vulnerable_param(taint, sink)
+                else:
+                    self._report_interprocedural_sink(node, sink, callee_name)
+
+    def _report_interprocedural_sink(self, node: ast.Call, sink: str, callee: str):
+        messages = {
+            "sql": f"SQL Injection Riski (Fonksiyonlar Arası Taint Akışı: {callee})",
+            "command": f"Command Injection Riski (Fonksiyonlar Arası Taint Akışı: {callee})",
+            "path": f"Olası Path Traversal (Fonksiyonlar Arası Taint Akışı: {callee})",
+            "ssrf": f"Olası SSRF (Fonksiyonlar Arası Taint Akışı: {callee})",
+        }
+        message = messages[sink]
+        if sink == "sql":
+            self._add_sql_finding(node.lineno, message)
+        elif sink == "path":
+            self._add_path_finding(node.lineno, message)
+        else:
+            self.ast_findings.append((node.lineno, message))
 
     def _is_sanitizer(self, node: ast.AST) -> bool:
         if not isinstance(node, ast.Call):
@@ -735,6 +841,12 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if isinstance(node, ast.Call):
             func_name = self._resolve_name(node.func)
             if func_name in {"input", "builtins.input"}:
+                return True
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get_json"
+                and self._is_request_object(node.func.value)
+            ):
                 return True
             if (
                 isinstance(node.func, ast.Attribute)
@@ -801,17 +913,22 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def _update_taint(self, target: ast.AST, value: ast.AST):
         taint = self._taint_info(value)
+        taints = self._taint_infos(value)
         is_clean_value = (
             isinstance(value, ast.Constant)
             or self._is_sanitizer(value)
             or isinstance(value, ast.Name) and value.id in self.sanitized_vars
         )
         for name in self._target_names(target):
-            if taint:
+            if taints:
+                if taint is None:
+                    taint = next(iter(taints))
                 self.tainted_vars[name] = taint
+                self.tainted_origins[name] = taints
                 self.sanitized_vars.discard(name)
             else:
                 self.tainted_vars.pop(name, None)
+                self.tainted_origins.pop(name, None)
                 if is_clean_value:
                     self.sanitized_vars.add(name)
                 else:
@@ -844,6 +961,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.visit(default)
 
         old_tainted_vars = self.tainted_vars
+        old_tainted_origins = self.tainted_origins
         old_sanitized_vars = self.sanitized_vars
         old_dynamic_sql_vars = self.dynamic_sql_vars
         old_sql_var_lines = self.sql_var_lines
@@ -851,7 +969,10 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         old_path_vars = self.path_vars
         old_tainted_paths = self.tainted_paths
         old_validated_paths = self.validated_paths
+        old_current_function = self.current_function
+        old_current_parameters = self.current_parameters
         self.tainted_vars = {}
+        self.tainted_origins = {}
         self.sanitized_vars = set()
         self.dynamic_sql_vars = set()
         self.sql_var_lines = {}
@@ -869,11 +990,14 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             parameters.append(node.args.vararg)
         if node.args.kwarg:
             parameters.append(node.args.kwarg)
+        self.current_function = node.name
+        self.current_parameters = {argument.arg for argument in parameters}
         for argument in parameters:
             self.tainted_vars[argument.arg] = (
                 getattr(argument, "lineno", node.lineno),
                 f"parametre {argument.arg}",
             )
+            self.tainted_origins[argument.arg] = {self.tainted_vars[argument.arg]}
 
         try:
             for statement in node.body:
@@ -883,6 +1007,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 if name not in self.validated_paths:
                     self._add_path_finding(lineno)
             self.tainted_vars = old_tainted_vars
+            self.tainted_origins = old_tainted_origins
             self.sanitized_vars = old_sanitized_vars
             self.dynamic_sql_vars = old_dynamic_sql_vars
             self.sql_var_lines = old_sql_var_lines
@@ -890,6 +1015,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.path_vars = old_path_vars
             self.tainted_paths = old_tainted_paths
             self.validated_paths = old_validated_paths
+            self.current_function = old_current_function
+            self.current_parameters = old_current_parameters
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         self._visit_function_scope(node)
@@ -1032,9 +1159,13 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_AugAssign(self, node: ast.AugAssign):
         if isinstance(node.target, ast.Name):
-            taint = self._taint_info(node.target) or self._taint_info(node.value)
-            if taint:
+            taints = self._taint_infos(node.target) | self._taint_infos(node.value)
+            if taints:
+                taint = self._taint_info(node.target) or self._taint_info(node.value)
+                if taint is None:
+                    taint = next(iter(taints))
                 self.tainted_vars[node.target.id] = taint
+                self.tainted_origins[node.target.id] = taints
                 self.sanitized_vars.discard(node.target.id)
         self.generic_visit(node)
 
@@ -1055,6 +1186,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call):
         func_name = self._resolve_name(node.func)
+        self._visit_summarized_call(node, func_name)
 
         if (
             isinstance(node.func, ast.Attribute)
@@ -1064,10 +1196,10 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 (kw.value for kw in node.keywords if kw.arg in {"sql", "query"}),
                 None,
             )
-            if sql_arg is not None and (
-                self._taint_info(sql_arg) or self._is_dynamic_sql(sql_arg)
-            ):
-                if self._taint_info(sql_arg) or self._contains_sql(sql_arg):
+            sql_taints = self._taint_infos(sql_arg)
+            if sql_arg is not None and (sql_taints or self._is_dynamic_sql(sql_arg)):
+                self._record_vulnerable_params(sql_arg, "sql")
+                if sql_taints or self._contains_sql(sql_arg):
                     finding_line = (
                         self.sql_var_lines.get(sql_arg.id, node.lineno)
                         if isinstance(sql_arg, ast.Name)
@@ -1120,6 +1252,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if func_name in dangerous_funcs:
             command_arg = node.args[0] if node.args else None
             command_taint = self._taint_info(command_arg) if func_name == "os.system" else None
+            if func_name == "os.system":
+                self._record_vulnerable_params(command_arg, "command")
             if command_taint:
                 self.ast_findings.append((
                     node.lineno,
@@ -1149,6 +1283,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             )
             path_taint = self._taint_info(path_arg)
             if path_taint:
+                self._record_vulnerable_params(path_arg, "path")
                 self._add_path_finding(
                     path_taint[0],
                     f"Olası Path Traversal (send_file; kaynak satır {path_taint[0]})",
@@ -1162,6 +1297,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             )
             path_taint = self._taint_info(arg0)
             if path_taint:
+                self._record_vulnerable_params(arg0, "path")
                 self._add_path_finding(
                     path_taint[0],
                     f"Olası Path Traversal (open; kaynak satır {path_taint[0]})",
@@ -1190,7 +1326,9 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 method = func_name.split(".")[-1]
                 url_index = 1 if method == "request" and len(node.args) > 1 else 0
                 url_arg = node.args[url_index] if len(node.args) > url_index else None
-            dynamic_url = self._taint_info(url_arg) is not None
+            url_taint = self._taint_info(url_arg)
+            dynamic_url = url_taint is not None
+            self._record_vulnerable_params(url_arg, "ssrf")
 
             if verify_disabled and dynamic_url:
                 self.ast_findings.append((node.lineno, "Olası SSRF ve Devre Dışı SSL Doğrulaması (verify=False)"))
@@ -1273,6 +1411,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                         None,
                     )
                     command_taint = self._taint_info(command_arg)
+                    self._record_vulnerable_params(command_arg, "command")
                     source_suffix = f"; kaynak satır {command_taint[0]}" if command_taint else ""
                     self.ast_findings.append((
                         node.lineno,
@@ -1288,17 +1427,95 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _function_parameter_map(tree: ast.AST) -> dict[str, list[str]]:
+    parameters = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            parameters[node.name] = [
+                argument.arg for argument in [*node.args.posonlyargs, *node.args.args]
+            ]
+    return parameters
+
+
+def _summary_snapshot(summaries: dict[str, dict[str, set[str]]]) -> tuple:
+    return tuple(
+        (function, parameter, tuple(sorted(sinks)))
+        for function, params in sorted(summaries.items())
+        for parameter, sinks in sorted(params.items())
+    )
+
+
+def _collect_vulnerable_param_summaries(
+    tree: ast.AST,
+    function_parameters: dict[str, list[str]],
+) -> dict[str, dict[str, set[str]]]:
+    summaries: dict[str, dict[str, set[str]]] = {}
+    for _ in range(len(function_parameters) + 1):
+        before = _summary_snapshot(summaries)
+        collector = PythonSecurityASTVisitor(
+            vulnerable_params=summaries,
+            function_parameters=function_parameters,
+            collect_summaries=True,
+        )
+        collector.visit(tree)
+        if _summary_snapshot(summaries) == before:
+            break
+    return summaries
+
+
 def _parse_python(content: str) -> tuple[list[tuple[int, str]], bool]:
     try:
         tree = ast.parse(content)
     except (SyntaxError, ValueError, RecursionError):
         return [], False
-    visitor = PythonSecurityASTVisitor()
+    function_parameters = _function_parameter_map(tree)
+    summaries = _collect_vulnerable_param_summaries(tree, function_parameters)
+    visitor = PythonSecurityASTVisitor(
+        vulnerable_params=summaries,
+        function_parameters=function_parameters,
+    )
     visitor.visit(tree)
     for var_name, lineno in visitor.tainted_paths.items():
         if var_name not in visitor.validated_paths:
             visitor._add_path_finding(lineno)
-    return visitor.ast_findings, True
+    return _deduplicate_ast_findings(visitor.ast_findings), True
+
+
+def _finding_category(issue: str) -> str:
+    for category in ("SQL Injection", "Command Injection", "Path Traversal", "SSRF"):
+        if category.casefold() in issue.casefold():
+            return category
+    return issue
+
+
+def _deduplicate_ast_findings(
+    findings: list[tuple[int, str]],
+) -> list[tuple[int, str]]:
+    unique = []
+    seen = set()
+    for lineno, issue in findings:
+        key = (lineno, _finding_category(issue))
+        if key not in seen:
+            seen.add(key)
+            unique.append((lineno, issue))
+    return unique
+
+
+def _deduplicate_findings(findings: list[dict]) -> list[dict]:
+    unique = []
+    seen = set()
+    for finding in findings:
+        key = (
+            finding.get("file"),
+            finding.get("abs_path"),
+            finding.get("line"),
+            finding.get("is_binary"),
+            _finding_category(str(finding.get("issue", ""))),
+        )
+        if key not in seen:
+            seen.add(key)
+            unique.append(finding)
+    return unique
 
 
 def _scan_python_ast(content: str) -> list[tuple[int, str]]:
@@ -1372,10 +1589,204 @@ def _scan_c_memory(lines: list[str], line_issues: dict[int, str]) -> None:
                 break
 
 
+def _is_hardcoded_iac_value(value: str) -> bool:
+    value = value.strip().strip("\"'").strip()
+    if not value or value.lower() in {"null", "none", "~"}:
+        return False
+    if re.fullmatch(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|<[^>]+>", value):
+        return False
+    return True
+
+
+def _docker_secret_assignments(text: str) -> bool:
+    sensitive_name = re.compile(
+        r"(?i)(?:PASS(?:WORD|WD)?|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)"
+    )
+    assignments = re.finditer(
+        r"""(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(?P<value>"[^"]*"|'[^']*'|[^\s]+)""",
+        text,
+    )
+    for assignment in assignments:
+        if sensitive_name.search(assignment.group("name")) and _is_hardcoded_iac_value(
+            assignment.group("value")
+        ):
+            return True
+
+    legacy = re.match(r"""(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)\s+(?P<value>.+)$""", text.strip())
+    return bool(
+        legacy
+        and sensitive_name.search(legacy.group("name"))
+        and _is_hardcoded_iac_value(legacy.group("value"))
+    )
+
+
+def _add_iac_finding(line_issues: dict[int, str], lineno: int, issue: str):
+    existing = line_issues.get(lineno)
+    if existing is None:
+        line_issues[lineno] = issue
+    elif issue not in existing:
+        line_issues[lineno] = f"{existing}; {issue}"
+
+
+def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
+    user_seen = False
+    logical_run = ""
+    run_start = 0
+    first_instruction_line = 0
+
+    def inspect_run(command: str, lineno: int):
+        if re.search(r"\b(?:curl|wget)\b[^|]*\|\s*(?:bash|sh)\b", command, re.IGNORECASE):
+            _add_iac_finding(
+                line_issues,
+                lineno,
+                "Dockerfile: curl/wget çıktısı doğrudan shell'e aktarılıyor",
+            )
+
+    for lineno, line in enumerate(lines, start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not first_instruction_line:
+            first_instruction_line = lineno
+
+        user_match = re.match(r"(?i)^USER\s+([^\s#]+)", stripped)
+        if user_match:
+            user_seen = True
+            user = user_match.group(1).lower()
+            if user.split(":", 1)[0] in {"root", "0"}:
+                _add_iac_finding(line_issues, lineno, "Dockerfile: root kullanıcısıyla çalıştırılıyor")
+
+        from_match = re.match(
+            r"(?i)^FROM\s+(?:--platform=\S+\s+)?(\S+)",
+            stripped,
+        )
+        if from_match:
+            image = from_match.group(1)
+            if image.lower().endswith(":latest"):
+                _add_iac_finding(
+                    line_issues,
+                    lineno,
+                    "Dockerfile: kontrolsüz :latest temel imajı kullanılıyor",
+                )
+
+        secret_directive = re.match(r"(?i)^(?:ENV|ARG)\s+(.+)$", stripped)
+        if secret_directive and _docker_secret_assignments(secret_directive.group(1)):
+            _add_iac_finding(
+                line_issues,
+                lineno,
+                "Dockerfile: ENV/ARG içinde sabit gizli bilgi",
+            )
+
+        if logical_run:
+            logical_run += " " + stripped.rstrip("\\").strip()
+        elif re.match(r"(?i)^RUN\b", stripped):
+            run_start = lineno
+            logical_run = stripped
+        if logical_run and not stripped.endswith("\\"):
+            inspect_run(logical_run, run_start)
+            logical_run = ""
+
+    if logical_run:
+        inspect_run(logical_run, run_start)
+    if not user_seen:
+        _add_iac_finding(
+            line_issues,
+            first_instruction_line or 1,
+            "Dockerfile: USER yönergesi yok; varsayılan kullanıcı root",
+        )
+
+
+def _compose_secret_assignment(text: str) -> bool:
+    sensitive_name = re.compile(
+        r"(?i)(?:PASS(?:WORD|WD)?|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)"
+    )
+    assignment = re.compile(
+        r"""["']?(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)["']?\s*[:=]\s*"""
+        r"""(?P<value>\$\{[^}]+\}|"[^"]*"|'[^']*'|[^,\s}\]]+)"""
+    )
+    return any(
+        sensitive_name.search(match.group("name"))
+        and _is_hardcoded_iac_value(match.group("value"))
+        for match in assignment.finditer(text)
+    )
+
+
+def _is_sensitive_host_path(path: str) -> bool:
+    path = path.strip().strip("\"'")
+    return (
+        path == "/"
+        or path == "/etc"
+        or path.startswith("/etc/")
+        or path == "/var/run/docker.sock"
+    )
+
+
+def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
+    volumes_indent: int | None = None
+    environment_indent: int | None = None
+
+    for lineno, line in enumerate(lines, start=1):
+        raw = line.split("#", 1)[0].rstrip()
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        content = raw.strip()
+        item = content[2:].strip() if content.startswith("- ") else content
+        key_match = re.match(r"(?i)^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", item)
+
+        if volumes_indent is not None and indent <= volumes_indent:
+            volumes_indent = None
+        if environment_indent is not None and indent <= environment_indent:
+            environment_indent = None
+
+        if re.match(r"(?i)^privileged\s*:\s*['\"]?true\b", item):
+            _add_iac_finding(line_issues, lineno, "Docker Compose: privileged: true")
+        if re.match(r"(?i)^network_mode\s*:\s*['\"]?host\b", item):
+            _add_iac_finding(line_issues, lineno, "Docker Compose: network_mode: host")
+
+        if key_match and key_match.group(1).lower() == "volumes":
+            volumes_indent = indent
+        elif key_match and key_match.group(1).lower() == "environment":
+            environment_indent = indent
+            if key_match.group(2) and _compose_secret_assignment(key_match.group(2)):
+                _add_iac_finding(
+                    line_issues,
+                    lineno,
+                    "Docker Compose: environment içinde düz metin gizli bilgi",
+                )
+
+        in_volumes = volumes_indent is not None and indent > volumes_indent
+        if in_volumes:
+            if key_match and key_match.group(1).lower() in {"source", "device"}:
+                volume_source = key_match.group(2).strip().strip("\"'")
+            elif item.strip("\"'").startswith("/"):
+                volume_source = item.strip("\"'").split(":", 1)[0].strip().strip("\"'")
+            else:
+                volume_source = ""
+            if _is_sensitive_host_path(volume_source):
+                _add_iac_finding(
+                    line_issues,
+                    lineno,
+                    "Docker Compose: hassas host dizini veya Docker socket'i bağlanmış",
+                )
+
+        in_environment = environment_indent is not None and indent > environment_indent
+        if in_environment and _compose_secret_assignment(item):
+            _add_iac_finding(
+                line_issues,
+                lineno,
+                "Docker Compose: environment içinde düz metin gizli bilgi",
+            )
+
+
 # ---------------------------------------------------------------------------
 # Metin dosyaları için birleşik tarayıcı
 # ---------------------------------------------------------------------------
-def _scan_text_content(content: str, ext: str) -> tuple[dict[int, str], bool]:
+def _scan_text_content(
+    content: str,
+    ext: str,
+    filename: str | None = None,
+) -> tuple[dict[int, str], bool]:
     """Dönüş: (satır -> bulgu adı, ayrıştırma başarılı mı)."""
     lines = content.splitlines()
     line_issues: dict[int, str] = {}
@@ -1383,7 +1794,9 @@ def _scan_text_content(content: str, ext: str) -> tuple[dict[int, str], bool]:
 
     _apply_known_secrets(lines, line_issues)
 
-    if ext == ".py":
+    if ext == ".dockerfile":
+        _scan_dockerfile(lines, line_issues)
+    elif ext == ".py":
         findings, parse_ok = _parse_python(content)
         for lineno, issue in findings:
             line_issues.setdefault(lineno, issue)
@@ -1401,6 +1814,13 @@ def _scan_text_content(content: str, ext: str) -> tuple[dict[int, str], bool]:
         _apply_rules(lines, RULES_BY_EXT[ext], ext, line_issues, skip_comments=ext not in {".html", ".log"})
         if ext == ".log":
             _apply_card_numbers(lines, line_issues)
+
+    if (
+        ext in {".yml", ".yaml"}
+        and filename
+        and filename.lower().startswith("docker-compose")
+    ):
+        _scan_docker_compose(lines, line_issues)
 
     _apply_generic_secrets(lines, ext, line_issues)
     return line_issues, parse_ok
@@ -1724,7 +2144,7 @@ def scan_directory(target_path: str) -> list[dict]:
 
             count_scanned()
             lines = content.splitlines()
-            line_issues, parse_ok = _scan_text_content(content, ext)
+            line_issues, parse_ok = _scan_text_content(content, ext, file_path.name)
             if not parse_ok:
                 SCAN_STATS["parse_errors"].append(rel_path)
 
@@ -1755,4 +2175,4 @@ def scan_directory(target_path: str) -> list[dict]:
             key = ext or "(uzantısız)"
             SCAN_STATS["unsupported"][key] = SCAN_STATS["unsupported"].get(key, 0) + 1
 
-    return findings
+    return _deduplicate_findings(findings)

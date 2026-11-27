@@ -102,6 +102,29 @@ def handler():
 
 
 @pytest.mark.parametrize(
+    ("expression", "sink"),
+    [
+        ('request.get_json().get("url", "")', "requests.get"),
+        (
+            '(request.get_json(silent=True) or {}).get("url", "")',
+            "httpx.get",
+        ),
+        ('request.get_json()["url"]', "urllib.request.urlopen"),
+    ],
+)
+def test_request_get_json_values_taint_http_urls(expression, sink):
+    findings = _findings(
+        f"""
+def handler():
+    target_url = {expression}
+    {sink}(target_url)
+"""
+    )
+
+    assert any("SSRF" in issue for _, issue in findings)
+
+
+@pytest.mark.parametrize(
     "sanitizer",
     [
         "os.path.basename",
@@ -150,3 +173,31 @@ def handler(uid):
     )
 
     assert not any("SQL Injection" in issue for _, issue in findings)
+
+
+def test_duplicate_same_line_ssrf_findings_are_collapsed(tmp_path):
+    source = """
+def handler():
+    target_url = request.args.get("url")
+    requests.get(target_url); httpx.get(target_url)
+"""
+    findings = _findings(source)
+
+    ssrf_findings = [(line, issue) for line, issue in findings if "SSRF" in issue]
+    assert len(ssrf_findings) == 1
+
+    (tmp_path / "duplicate.py").write_text(source, encoding="utf-8")
+    report_findings = scanner.scan_directory(str(tmp_path))
+    report_ssrf = [
+        finding for finding in report_findings if "SSRF" in finding["issue"]
+    ]
+    assert len(report_ssrf) == 1
+    assert {
+        "file",
+        "abs_path",
+        "line",
+        "is_binary",
+        "issue",
+        "code",
+        "context",
+    } <= report_ssrf[0].keys()
