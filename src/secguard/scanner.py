@@ -693,7 +693,10 @@ def _python_rule_definition_lines_from_tree(tree: ast.AST) -> set[int]:
     return ignored_lines
 
 
-def _python_rule_scan_lines(content: str) -> list[str]:
+def _python_rule_scan_lines(
+    content: str,
+    mask_string_literals: bool = False,
+) -> list[str]:
     lines = content.splitlines()
     masked = list(lines)
 
@@ -711,7 +714,9 @@ def _python_rule_scan_lines(content: str) -> list[str]:
 
     try:
         for token in tokenize.generate_tokens(io.StringIO(content).readline):
-            if token.type == tokenize.COMMENT:
+            if token.type == tokenize.COMMENT or (
+                mask_string_literals and token.type == tokenize.STRING
+            ):
                 blank_span(token.start, token.end)
     except (IndentationError, tokenize.TokenError):
         pass
@@ -721,6 +726,23 @@ def _python_rule_scan_lines(content: str) -> list[str]:
     except (SyntaxError, ValueError, RecursionError):
         tree = None
     if tree is not None:
+        parents = {
+            child: parent
+            for parent in ast.walk(tree)
+            for child in ast.iter_child_nodes(parent)
+        }
+
+        def assigned_names(target: ast.AST) -> list[str]:
+            if isinstance(target, ast.Name):
+                return [target.id]
+            if isinstance(target, (ast.Tuple, ast.List)):
+                return [
+                    name
+                    for item in target.elts
+                    for name in assigned_names(item)
+                ]
+            return []
+
         for node in ast.walk(tree):
             if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
@@ -736,6 +758,39 @@ def _python_rule_scan_lines(content: str) -> list[str]:
                 blank_span(
                     (value.lineno, value.col_offset),
                     (value.end_lineno, value.end_col_offset),
+                )
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            parent = parents.get(node)
+            is_regex_call_argument = (
+                isinstance(parent, ast.Call)
+                and isinstance(parent.func, ast.Attribute)
+                and parent.func.attr == "compile"
+            )
+            parent_assignment = (
+                parent
+                if isinstance(parent, (ast.Assign, ast.AnnAssign))
+                and parent.value is node
+                else None
+            )
+            assignment_targets = (
+                parent_assignment.targets
+                if isinstance(parent_assignment, ast.Assign)
+                else [parent_assignment.target]
+                if isinstance(parent_assignment, ast.AnnAssign)
+                else []
+            )
+            is_pattern_assignment = any(
+                re.search(r"(?i)(?:pattern|regex|rule)", name)
+                for target in assignment_targets
+                for name in assigned_names(target)
+            )
+            if mask_string_literals or is_regex_call_argument or is_pattern_assignment:
+                blank_span(
+                    (node.lineno, node.col_offset),
+                    (node.end_lineno, node.end_col_offset),
                 )
 
     for line_number in (
@@ -1256,15 +1311,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             val = node.value.value
             target_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            is_pattern_assignment = any(
+                re.search(r"(?i)(?:pattern|regex|rule)", name)
+                for name in target_names
+            )
             is_sensitive_var = any(
                 re.search(r"(?i)" + SECRET_NAME, name)
                 and not any(name.lower().endswith("_" + suf) for suf in SECRET_SUFFIX_IGNORE)
                 for name in target_names
-            )
+            ) and not is_pattern_assignment
             if is_sensitive_var and len(val.strip()) >= 8 and not _is_placeholder(val):
                 self.ast_findings.append((node.lineno, "Hardcoded Secret / API Key"))
             elif (
                 not any("model" in name.lower() for name in target_names)
+                and not is_pattern_assignment
                 and len(val) >= 16
                 and " " not in val
                 and "/" not in val
@@ -1922,10 +1982,15 @@ def _scan_text_content(
     line_issues: dict[int, str] = {}
     parse_ok = True
     rule_scan_lines = lines
+    secret_scan_lines = lines
     if ext == ".py":
-        rule_scan_lines = _python_rule_scan_lines(content)
+        secret_scan_lines = _python_rule_scan_lines(content)
+        rule_scan_lines = _python_rule_scan_lines(
+            content,
+            mask_string_literals=True,
+        )
 
-    _apply_known_secrets(rule_scan_lines, line_issues)
+    _apply_known_secrets(secret_scan_lines, line_issues)
 
     if ext == ".dockerfile":
         _scan_dockerfile(lines, line_issues)
@@ -1961,7 +2026,7 @@ def _scan_text_content(
     ):
         _scan_docker_compose(lines, line_issues)
 
-    _apply_generic_secrets(rule_scan_lines, ext, line_issues)
+    _apply_generic_secrets(secret_scan_lines, ext, line_issues)
     return line_issues, parse_ok
 
 

@@ -256,3 +256,38 @@ password = "secretvalue"
 
     assert parse_ok
     assert line_issues == {len(source.splitlines()): "Hardcoded Secret / API Key"}
+
+
+def test_python_string_literals_and_regex_text_are_not_security_findings():
+    source = r'''
+import re
+
+debug_text = "debug=True"
+verify_text = "verify=False"
+compiled_rule = re.compile(r"debug=True|verify=False|password=hardcodedpattern")
+secret_pattern = r"debug=True|verify=False|aB3$dE7!fG9#hJ2%kL5"
+'''
+
+    line_issues, parse_ok = scanner._scan_text_content(source, ".py")
+
+    assert parse_ok
+    assert not any(
+        "debug=True" in issue
+        or "verify=False" in issue
+        or "Yüksek Entropili" in issue
+        or "Hardcoded Secret" in issue
+        for issue in line_issues.values()
+    )
+
+
+def test_executable_debug_and_verify_options_are_still_reported():
+    findings = _findings(
+        """
+def start_app():
+    app.run(debug=True)
+    requests.get("https://example.test", verify=False)
+"""
+    )
+
+    assert any("debug=True" in issue for _, issue in findings)
+    assert any("verify=False" in issue for _, issue in findings)

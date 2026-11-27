@@ -374,8 +374,14 @@ def _call_chat_completion(
     }
     if local:
         options.update({"max_tokens": 512, "timeout": 120.0})
-    elif max_tokens is not None:
-        options["max_tokens"] = max_tokens
+    else:
+        normalized_model = model.lower()
+        if "gpt-oss" in normalized_model:
+            options.update({"reasoning_effort": "low", "max_tokens": 500})
+        elif "qwen3" in normalized_model:
+            options.update({"reasoning_format": "hidden", "max_tokens": 500})
+        elif max_tokens is not None:
+            options["max_tokens"] = max_tokens
 
     try:
         response = client.chat.completions.create(

@@ -256,11 +256,15 @@ def test_fetch_active_models_filters_non_chat_and_selects_priority(monkeypatch):
         "provider/model-20b",
         "moonshotai/kimi-k2-instruct",
         "qwen/qwen3-32b",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-3.1-8b-instant",
         "llama-3.3-70b-versatile",
     ]) == [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-3.1-8b-instant",
         "llama-3.3-70b-versatile",
-        "qwen/qwen3-32b",
         "moonshotai/kimi-k2-instruct",
+        "qwen/qwen3-32b",
         "provider/model-20b",
     ]
     assert requests == [(
@@ -653,6 +657,41 @@ def test_local_completion_uses_long_timeout_and_limited_tokens():
         "timeout": 120.0,
         "response_format": {"type": "json_object"},
     }]
+
+
+@pytest.mark.parametrize(
+    ("model", "reasoning_option"),
+    [
+        ("openai/gpt-oss-20b", {"reasoning_effort": "low"}),
+        ("qwen/qwen3-32b", {"reasoning_format": "hidden"}),
+    ],
+)
+def test_reasoning_models_use_bounded_low_cost_options(model, reasoning_option):
+    requests = []
+
+    class Completions:
+        @staticmethod
+        def create(**kwargs):
+            requests.append(kwargs)
+            return type("Response", (), {
+                "choices": [type("Choice", (), {
+                    "message": type("Message", (), {"content": "ok"})()
+                })()]
+            })()
+
+    client = type("Client", (), {
+        "chat": type("Chat", (), {"completions": Completions()})()
+    })()
+
+    assert ai_engine._call_chat_completion(
+        client,
+        model,
+        [],
+        max_tokens=650,
+    ) == "ok"
+    assert requests[0]["max_tokens"] == 500
+    for key, value in reasoning_option.items():
+        assert requests[0][key] == value
 
 
 def test_full_source_excerpt_is_bounded_and_keeps_imports_and_finding(tmp_path):

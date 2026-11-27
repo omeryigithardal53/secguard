@@ -56,13 +56,17 @@ def order_active_models(models: list[str]) -> list[str]:
     def priority(item: tuple[int, str]) -> tuple[int, int]:
         index, model = item
         normalized = model.lower()
+        if "llama-4" in normalized or "llama-3" in normalized:
+            return 0, index
+        if "qwen3" in normalized or "gpt-oss" in normalized:
+            return len(preferred_order) + 2, index
         if normalized in preferred_order:
-            return preferred_order[normalized], index
+            return preferred_order[normalized] + 1, index
         if "32b" in normalized or "versatile" in normalized:
-            return len(preferred_order), index
+            return len(preferred_order) + 3, index
         if "20b" in normalized:
-            return len(preferred_order) + 1, index
-        return len(preferred_order) + 2, index
+            return len(preferred_order) + 4, index
+        return len(preferred_order) + 5, index
 
     return [
         model
