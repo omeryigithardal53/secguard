@@ -1,0 +1,152 @@
+import pytest
+
+from secguard import scanner
+
+
+def _findings(source: str) -> list[tuple[int, str]]:
+    return scanner._scan_python_ast(source)
+
+
+def test_taint_flows_from_request_through_multiline_sql_and_http_sinks():
+    findings = _findings(
+        """
+def handler():
+    value = request.args.get(
+        "value"
+    )
+    query = "SELECT * FROM users WHERE name = '" + value
+    cursor.execute(query)
+    target = "https://" + value
+    requests.get(target)
+"""
+    )
+
+    assert any("SQL Injection" in issue for _, issue in findings)
+    assert any("SSRF" in issue for _, issue in findings)
+
+
+def test_tainted_path_and_shell_arguments_include_source_line():
+    findings = _findings(
+        """
+def handler():
+    user_path = input()
+    open(user_path)
+    command = request.form.get("command")
+    subprocess.run(command, shell=True)
+"""
+    )
+
+    assert any(
+        line == 3 and "Path Traversal" in issue and "kaynak satır 3" in issue
+        for line, issue in findings
+    )
+    assert any(
+        line == 6 and "Command Injection" in issue and "kaynak satır 5" in issue
+        for line, issue in findings
+    )
+
+
+def test_same_name_in_another_function_does_not_inherit_taint():
+    findings = _findings(
+        """
+def source():
+    url = request.args.get("url")
+
+def sink():
+    requests.get(url)
+"""
+    )
+
+    assert not any("SSRF" in issue for _, issue in findings)
+
+
+def test_sync_and_async_parameters_are_tainted_sources():
+    findings = _findings(
+        """
+def handler(target):
+    requests.get(target)
+
+async def async_handler(path):
+    open(path)
+"""
+    )
+
+    assert any("SSRF" in issue for _, issue in findings)
+    assert any("Path Traversal" in issue for _, issue in findings)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "input()",
+        "sys.argv[1]",
+        'os.environ.get("TARGET_URL")',
+        'request.args.get("url")',
+        'request.form.get("url")',
+        "request.json",
+        "request.values",
+        "request.headers",
+        "request.cookies",
+    ],
+)
+def test_declared_sources_taint_http_urls(source):
+    findings = _findings(
+        f"""
+def handler():
+    target = {source}
+    httpx.get(target)
+"""
+    )
+
+    assert any("SSRF" in issue for _, issue in findings)
+
+
+@pytest.mark.parametrize(
+    "sanitizer",
+    [
+        "os.path.basename",
+        "shlex.quote",
+        "int",
+        "float",
+        "uuid.UUID",
+    ],
+)
+def test_safe_converters_clear_taint(sanitizer):
+    findings = _findings(
+        f"""
+def handler():
+    raw = request.args.get("value")
+    clean = {sanitizer}(raw)
+    open(clean)
+"""
+    )
+
+    assert not any("Path Traversal" in issue for _, issue in findings)
+
+
+def test_sanitized_variable_and_constant_api_url_are_not_tainted():
+    findings = _findings(
+        """
+API_URL = "https://api.example.test"
+
+def handler():
+    user_path = request.args.get("path")
+    safe_path = os.path.basename(user_path)
+    open(safe_path)
+    requests.get(API_URL)
+"""
+    )
+
+    assert not any("Path Traversal" in issue or "SSRF" in issue for _, issue in findings)
+
+
+def test_parameterized_sql_and_non_sink_sql_fstring_are_not_reported():
+    findings = _findings(
+        """
+def handler(uid):
+    cursor.execute("SELECT * FROM users WHERE id = ?", (uid,))
+    logger.info(f"SELECT result for {uid}")
+"""
+    )
+
+    assert not any("SQL Injection" in issue for _, issue in findings)

@@ -713,11 +713,189 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.ast_findings: list[tuple[int, str]] = []
         self.aliases: dict[str, str] = {}
         self.sql_vars: set[str] = set()
+        self.dynamic_sql_vars: set[str] = set()
+        self.sql_var_lines: dict[str, int] = {}
         self.sql_reported_lines: set[int] = set()
         self.path_vars: set[str] = set()
         self.tainted_paths: dict[str, int] = {}
         self.validated_paths: set[str] = set()
         self.reported_path_lines: set[int] = set()
+        self.tainted_vars: dict[str, tuple[int, str]] = {}
+        self.sanitized_vars: set[str] = set()
+
+    def _is_sanitizer(self, node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
+        return self._resolve_name(node.func) in {
+            "os.path.basename", "posixpath.basename", "shlex.quote",
+            "int", "builtins.int", "float", "builtins.float", "uuid.UUID",
+        }
+
+    def _is_source(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Call):
+            func_name = self._resolve_name(node.func)
+            if func_name in {"input", "builtins.input"}:
+                return True
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+                and self._resolve_name(node.func.value) in {"os.environ", "environ"}
+            ):
+                return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                receiver = node.func.value
+                if isinstance(receiver, ast.Attribute) and self._is_request_source(receiver):
+                    return True
+        if isinstance(node, ast.Attribute):
+            resolved = self._resolve_name(node)
+            if resolved == "sys.argv":
+                return True
+            request_fields = {"args", "form", "json", "values", "headers", "cookies"}
+            if node.attr in request_fields and self._is_request_object(node.value):
+                return True
+        if isinstance(node, ast.Subscript):
+            if self._resolve_name(node.value) == "sys.argv":
+                return True
+            return self._is_source(node.value)
+        return False
+
+    def _is_request_object(self, node: ast.AST) -> bool:
+        return self._resolve_name(node) in {"request", "flask.request"}
+
+    def _is_request_source(self, node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Attribute)
+            and node.attr in {"args", "form", "json", "values", "headers", "cookies"}
+            and self._is_request_object(node.value)
+        )
+
+    def _taint_info(self, node: ast.AST | None) -> tuple[int, str] | None:
+        if node is None or self._is_sanitizer(node):
+            return None
+        if self._is_source(node):
+            if isinstance(node, ast.Call):
+                source_name = self._resolve_name(node.func)
+                if source_name in {"input", "builtins.input"}:
+                    return (node.lineno, "input()")
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+                    if self._resolve_name(node.func.value) in {"os.environ", "environ"}:
+                        return (node.lineno, "os.environ.get()")
+                    return (node.lineno, self._resolve_name(node.func.value))
+            return (getattr(node, "lineno", 1), self._resolve_name(node))
+        if isinstance(node, ast.Name):
+            if node.id in self.tainted_vars and node.id not in self.sanitized_vars:
+                return self.tainted_vars[node.id]
+            return None
+        for child in ast.iter_child_nodes(node):
+            taint = self._taint_info(child)
+            if taint:
+                return taint
+        return None
+
+    def _target_names(self, target: ast.AST) -> list[str]:
+        if isinstance(target, ast.Name):
+            return [target.id]
+        if isinstance(target, (ast.Tuple, ast.List)):
+            return [name for elt in target.elts for name in self._target_names(elt)]
+        return []
+
+    def _update_taint(self, target: ast.AST, value: ast.AST):
+        taint = self._taint_info(value)
+        is_clean_value = (
+            isinstance(value, ast.Constant)
+            or self._is_sanitizer(value)
+            or isinstance(value, ast.Name) and value.id in self.sanitized_vars
+        )
+        for name in self._target_names(target):
+            if taint:
+                self.tainted_vars[name] = taint
+                self.sanitized_vars.discard(name)
+            else:
+                self.tainted_vars.pop(name, None)
+                if is_clean_value:
+                    self.sanitized_vars.add(name)
+                else:
+                    self.sanitized_vars.discard(name)
+
+    def _is_dynamic_sql(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in self.dynamic_sql_vars
+        if isinstance(node, ast.JoinedStr):
+            return self._contains_sql(node) and any(
+                isinstance(part, ast.FormattedValue) for part in node.values
+            )
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+            return (
+                self._contains_sql(node)
+                and not (isinstance(node.left, ast.Constant) and isinstance(node.right, ast.Constant))
+            )
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            return (
+                node.func.attr == "format"
+                and self._contains_sql(node.func.value)
+                and bool(node.args or node.keywords)
+            )
+        return False
+
+    def _visit_function_scope(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+        for default in [*node.args.defaults, *(v for v in node.args.kw_defaults if v is not None)]:
+            self.visit(default)
+
+        old_tainted_vars = self.tainted_vars
+        old_sanitized_vars = self.sanitized_vars
+        old_dynamic_sql_vars = self.dynamic_sql_vars
+        old_sql_var_lines = self.sql_var_lines
+        old_sql_vars = self.sql_vars
+        old_path_vars = self.path_vars
+        old_tainted_paths = self.tainted_paths
+        old_validated_paths = self.validated_paths
+        self.tainted_vars = {}
+        self.sanitized_vars = set()
+        self.dynamic_sql_vars = set()
+        self.sql_var_lines = {}
+        self.sql_vars = set()
+        self.path_vars = set()
+        self.tainted_paths = {}
+        self.validated_paths = set()
+
+        parameters = [
+            *node.args.posonlyargs,
+            *node.args.args,
+            *node.args.kwonlyargs,
+        ]
+        if node.args.vararg:
+            parameters.append(node.args.vararg)
+        if node.args.kwarg:
+            parameters.append(node.args.kwarg)
+        for argument in parameters:
+            self.tainted_vars[argument.arg] = (
+                getattr(argument, "lineno", node.lineno),
+                f"parametre {argument.arg}",
+            )
+
+        try:
+            for statement in node.body:
+                self.visit(statement)
+        finally:
+            for name, lineno in self.tainted_paths.items():
+                if name not in self.validated_paths:
+                    self._add_path_finding(lineno)
+            self.tainted_vars = old_tainted_vars
+            self.sanitized_vars = old_sanitized_vars
+            self.dynamic_sql_vars = old_dynamic_sql_vars
+            self.sql_var_lines = old_sql_var_lines
+            self.sql_vars = old_sql_vars
+            self.path_vars = old_path_vars
+            self.tainted_paths = old_tainted_paths
+            self.validated_paths = old_validated_paths
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        self._visit_function_scope(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
+        self._visit_function_scope(node)
 
     def _add_sql_finding(self, lineno: int, msg: str):
         if lineno not in self.sql_reported_lines:
@@ -784,10 +962,23 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         return False
 
     def visit_Assign(self, node: ast.Assign):
-        if self._contains_sql(node.value):
-            for target_node in node.targets:
-                if isinstance(target_node, ast.Name):
-                    self.sql_vars.add(target_node.id)
+        is_dynamic_sql = self._is_dynamic_sql(node.value)
+        contains_sql = self._contains_sql(node.value)
+        for target_node in node.targets:
+            for name in self._target_names(target_node):
+                if contains_sql:
+                    self.sql_vars.add(name)
+                else:
+                    self.sql_vars.discard(name)
+        for target_node in node.targets:
+            self._update_taint(target_node, node.value)
+            for name in self._target_names(target_node):
+                if is_dynamic_sql:
+                    self.dynamic_sql_vars.add(name)
+                    self.sql_var_lines[name] = node.lineno
+                else:
+                    self.dynamic_sql_vars.discard(name)
+                    self.sql_var_lines.pop(name, None)
 
         if self._has_dynamic_path_join(node.value):
             for target_node in node.targets:
@@ -820,6 +1011,33 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
         self.generic_visit(node)
 
+    def visit_AnnAssign(self, node: ast.AnnAssign):
+        if node.value is not None:
+            self._update_taint(node.target, node.value)
+            is_dynamic_sql = self._is_dynamic_sql(node.value)
+            for name in self._target_names(node.target):
+                if is_dynamic_sql:
+                    self.dynamic_sql_vars.add(name)
+                    self.sql_var_lines[name] = node.lineno
+                else:
+                    self.dynamic_sql_vars.discard(name)
+                    self.sql_var_lines.pop(name, None)
+            contains_sql = self._contains_sql(node.value)
+            for name in self._target_names(node.target):
+                if contains_sql:
+                    self.sql_vars.add(name)
+                else:
+                    self.sql_vars.discard(name)
+        self.generic_visit(node)
+
+    def visit_AugAssign(self, node: ast.AugAssign):
+        if isinstance(node.target, ast.Name):
+            taint = self._taint_info(node.target) or self._taint_info(node.value)
+            if taint:
+                self.tainted_vars[node.target.id] = taint
+                self.sanitized_vars.discard(node.target.id)
+        self.generic_visit(node)
+
     def visit_Compare(self, node: ast.Compare):
         for comp in node.comparators:
             if isinstance(comp, ast.Attribute) and comp.attr == "parents":
@@ -837,6 +1055,28 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call):
         func_name = self._resolve_name(node.func)
+
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"execute", "executemany"}
+        ):
+            sql_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg in {"sql", "query"}),
+                None,
+            )
+            if sql_arg is not None and (
+                self._taint_info(sql_arg) or self._is_dynamic_sql(sql_arg)
+            ):
+                if self._taint_info(sql_arg) or self._contains_sql(sql_arg):
+                    finding_line = (
+                        self.sql_var_lines.get(sql_arg.id, node.lineno)
+                        if isinstance(sql_arg, ast.Name)
+                        else node.lineno
+                    )
+                    self._add_sql_finding(
+                        finding_line,
+                        "SQL Injection Riski (Dinamik veya Kullanıcı Kontrollü Sorgu)",
+                    )
 
         if isinstance(node.func, ast.Attribute) and node.func.attr in {"is_relative_to", "relative_to", "startswith"}:
             if isinstance(node.func.value, ast.Name):
@@ -878,7 +1118,15 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             "yaml.unsafe_load", "dill.loads", "dill.load", "shelve.open", "cPickle.loads",
         }
         if func_name in dangerous_funcs:
-            self.ast_findings.append((node.lineno, f"Tehlikeli Fonksiyon Çağrısı ({func_name})"))
+            command_arg = node.args[0] if node.args else None
+            command_taint = self._taint_info(command_arg) if func_name == "os.system" else None
+            if command_taint:
+                self.ast_findings.append((
+                    node.lineno,
+                    f"Command Injection Riski (os.system; kaynak satır {command_taint[0]})",
+                ))
+            else:
+                self.ast_findings.append((node.lineno, f"Tehlikeli Fonksiyon Çağrısı ({func_name})"))
 
         if func_name in {"hashlib.md5", "hashlib.sha1"}:
             self.ast_findings.append((node.lineno, f"Zayıf Kriptografik Hash ({func_name})"))
@@ -894,15 +1142,36 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             if not isinstance(node.args[0], ast.Constant):
                 self.ast_findings.append((node.lineno, "Olası XSS (Dinamik mark_safe)"))
 
-        if func_name in {"send_file", "flask.send_file"} and node.args:
-            if not isinstance(node.args[0], ast.Constant):
+        if func_name in {"send_file", "flask.send_file"} and (node.args or node.keywords):
+            path_arg = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg in {"path_or_file", "filename"}),
+                None,
+            )
+            path_taint = self._taint_info(path_arg)
+            if path_taint:
+                self._add_path_finding(
+                    path_taint[0],
+                    f"Olası Path Traversal (send_file; kaynak satır {path_taint[0]})",
+                )
+            elif path_arg is not None and self._has_dynamic_path_join(path_arg):
                 self._add_path_finding(node.lineno, "Olası Path Traversal (send_file Dinamik Dosya Yolu)")
-        elif func_name in {"open", "io.open"} and node.args:
-            arg0 = node.args[0]
-            if isinstance(arg0, ast.Name) and arg0.id in self.tainted_paths and arg0.id not in self.validated_paths:
+        elif func_name in {"open", "io.open"} and (node.args or node.keywords):
+            arg0 = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == "file"),
+                None,
+            )
+            path_taint = self._taint_info(arg0)
+            if path_taint:
+                self._add_path_finding(
+                    path_taint[0],
+                    f"Olası Path Traversal (open; kaynak satır {path_taint[0]})",
+                )
+            elif isinstance(arg0, ast.Name) and arg0.id in self.tainted_paths and arg0.id not in self.validated_paths:
                 self._add_path_finding(self.tainted_paths[arg0.id])
             elif self._has_dynamic_path_join(arg0):
                 self._add_path_finding(node.lineno)
+            elif self._is_sanitizer(arg0):
+                pass
             elif isinstance(arg0, (ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript)):
                 self._add_path_finding(node.lineno, "Olası Path Traversal (Dinamik Dosya Yolu)")
 
@@ -916,7 +1185,12 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False
                 for kw in node.keywords
             )
-            dynamic_url = bool(node.args) and not isinstance(node.args[0], ast.Constant)
+            url_arg = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
+            if url_arg is None:
+                method = func_name.split(".")[-1]
+                url_index = 1 if method == "request" and len(node.args) > 1 else 0
+                url_arg = node.args[url_index] if len(node.args) > url_index else None
+            dynamic_url = self._taint_info(url_arg) is not None
 
             if verify_disabled and dynamic_url:
                 self.ast_findings.append((node.lineno, "Olası SSRF ve Devre Dışı SSL Doğrulaması (verify=False)"))
@@ -994,22 +1268,23 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if func_name.startswith("subprocess."):
             for kw in node.keywords:
                 if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
-                    self.ast_findings.append((node.lineno, f"Command Injection Riski ({func_name} shell=True)"))
-
-        if isinstance(node.func, ast.Attribute) and node.func.attr == "format":
-            if self._contains_sql(node.func.value):
-                self._add_sql_finding(node.lineno, "Çok Satırlı SQL Injection (.format)")
+                    command_arg = node.args[0] if node.args else next(
+                        (arg.value for arg in node.keywords if arg.arg in {"args", "cmd", "command"}),
+                        None,
+                    )
+                    command_taint = self._taint_info(command_arg)
+                    source_suffix = f"; kaynak satır {command_taint[0]}" if command_taint else ""
+                    self.ast_findings.append((
+                        node.lineno,
+                        f"Command Injection Riski ({func_name} shell=True{source_suffix})",
+                    ))
 
         self.generic_visit(node)
 
     def visit_JoinedStr(self, node: ast.JoinedStr):
-        if self._contains_sql(node):
-            self._add_sql_finding(node.lineno, "SQL Injection Riski (f-string Sorgu)")
         self.generic_visit(node)
 
     def visit_BinOp(self, node: ast.BinOp):
-        if isinstance(node.op, (ast.Add, ast.Mod)) and self._contains_sql(node):
-            self._add_sql_finding(node.lineno, "SQL Injection Riski (Dinamik String Birleştirme)")
         self.generic_visit(node)
 
 
