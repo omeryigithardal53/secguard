@@ -5,9 +5,9 @@ import json
 import math
 import os
 import re
+import textwrap
 import threading
 import time
-import textwrap
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import httpx
@@ -34,9 +34,11 @@ Zafiyet varsa yalnızca JSON döndür: is_vulnerable, severity, cwe, explanation
 vulnerable_code ve işlevi koruyan fixed_code alanlarını kullan. Açıklama Türkçe
 ve kısa olsun; vulnerable_code kaynakla birebir eşleşsin.
 SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
-Yama üretirken kullanıcı girdisini Path(base) / Path(user) ile doğrudan birleştirme;
-basename kullan veya önce hem temel dizini hem hedef yolu .resolve() ile çöz, sonra
-resolved.is_relative_to(base_dir) ile güvenli kökün altında kaldığını doğrula.
+Path Traversal yamasında base_dir = Path(...).resolve() kullan; kullanıcı yolunu
+Path(user_name).name ile sadeleştirip target_path = (base_dir / ...).resolve() oluştur
+ve target_path.is_relative_to(base_dir) ile doğrula. Path(...).resolve() /
+Path(...).resolve() kullanma. Yama koduna satır numarası önekleri veya kaynakta zaten
+bulunan importları ekleme.
 PHP kabuk argümanlarında escapeshellarg kullan. eval/exec için sandbox önermeyip
 ast.literal_eval gibi güvenli ayrıştırıcılar kullan. Yamaya ikinci bir tehlikeli komut,
 eval/exec veya RCE satırı ekleme; komutları mümkünse shell=False ile argüman listesi olarak çalıştır.
@@ -63,8 +65,10 @@ Zafiyet için {"index": 0, "is_vulnerable": true, "severity": "HIGH",
 "title": "...", "description": "...", "fix": "..."} alanlarını üret.
 description Türkçe ve tek cümle olsun. fix yalnızca değişmesi gereken satırları
 içersin. SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
-Path(base) / Path(user) kullanma; basename kullan veya hem base_dir hem hedefi
-.resolve() ile çözmeden is_relative_to() kontrolü yapma.
+Path Traversal için base_dir = Path(...).resolve(); target_path =
+(base_dir / Path(user_name).name).resolve(); ardından target_path.is_relative_to(base_dir)
+kontrolünü kullan. Path(...).resolve() / Path(...).resolve() üretme. Satır numarası
+önekleri ve kaynakta zaten bulunan importları fix içine koyma.
 PHP kabuk argümanlarında escapeshellarg kullan; eval/exec sandbox önermeyip güvenli
 ayrıştırıcı seç. Yamaya ikinci bir tehlikeli komut/RCE satırı ekleme.
 Index'i koru; JSON dışında açıklama ekleme.
@@ -354,8 +358,13 @@ def _validate_with_feedback(
                 "Hedef satırı ve varsa ilgili satırları kod bağlamından aynen kopyala."
             )
         result["vulnerable_code"] = aligned
+        result["fixed_code"] = _clean_patch_text(
+            result["fixed_code"],
+            full_source,
+            lang,
+        )
 
-        patch_feedback = _unsafe_patch_feedback(result["fixed_code"], lang)
+        patch_feedback = _unsafe_patch_feedback(result["fixed_code"], lang, issue)
         if patch_feedback:
             return None, patch_feedback
 
@@ -373,7 +382,85 @@ def _validate_with_feedback(
     return result, ""
 
 
-def _unsafe_patch_feedback(fixed_code: str, lang: str) -> str:
+def _clean_patch_text(fixed_code: str, full_source: str, lang: str) -> str:
+    lines = [
+        re.sub(r"^(\s*)\d+:[ \t]?", r"\1", line)
+        for line in fixed_code.splitlines()
+    ]
+    if not lang.casefold().startswith("python"):
+        return "\n".join(lines)
+
+    def import_keys(node: ast.AST) -> set[tuple]:
+        if isinstance(node, ast.Import):
+            return {
+                ("import", alias.name, alias.asname)
+                for alias in node.names
+            }
+        if isinstance(node, ast.ImportFrom):
+            return {
+                ("from", node.level, node.module, alias.name, alias.asname)
+                for alias in node.names
+            }
+        return set()
+
+    seen_imports = set()
+    try:
+        source_tree = ast.parse(full_source) if full_source else None
+    except SyntaxError:
+        source_tree = None
+    if source_tree is not None:
+        for node in ast.walk(source_tree):
+            seen_imports.update(import_keys(node))
+
+    cleaned_lines = []
+    for line in lines:
+        stripped = line.strip()
+        try:
+            parsed_line = ast.parse(stripped)
+        except SyntaxError:
+            parsed_line = None
+        if parsed_line and len(parsed_line.body) == 1:
+            node = parsed_line.body[0]
+            keys = import_keys(node)
+            if keys:
+                new_keys = keys - seen_imports
+                if not new_keys:
+                    continue
+                seen_imports.update(keys)
+                if isinstance(node, ast.Import) and len(new_keys) != len(keys):
+                    aliases = [
+                        alias
+                        for alias in node.names
+                        if ("import", alias.name, alias.asname) in new_keys
+                    ]
+                    line = line[:len(line) - len(line.lstrip())] + "import " + ", ".join(
+                        alias.name + (f" as {alias.asname}" if alias.asname else "")
+                        for alias in aliases
+                    )
+                elif isinstance(node, ast.ImportFrom) and len(new_keys) != len(keys):
+                    aliases = [
+                        alias
+                        for alias in node.names
+                        if ("from", node.level, node.module, alias.name, alias.asname) in new_keys
+                    ]
+                    prefix = "." * node.level + (node.module or "")
+                    line = (
+                        line[:len(line) - len(line.lstrip())]
+                        + f"from {prefix} import "
+                        + ", ".join(
+                            alias.name + (f" as {alias.asname}" if alias.asname else "")
+                            for alias in aliases
+                        )
+                    )
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def _unsafe_patch_feedback(
+    fixed_code: str,
+    lang: str,
+    issue: str = "",
+) -> str:
     if not fixed_code.strip():
         return ""
     if re.search(r"\beval\s*\(", fixed_code):
@@ -393,12 +480,19 @@ def _unsafe_patch_feedback(fixed_code: str, lang: str) -> str:
     ):
         return "Yama dinamik kabuk komutunu metin olarak oluşturmamalı; shell=False ile argüman listesi kullan."
     if re.search(
-        r"\bPath\s*\(\s*[A-Za-z_]\w*\s*\)\s*/\s*(?:Path\s*\(\s*[A-Za-z_]\w*\s*\)|[A-Za-z_]\w*)",
+        r"\bPath\s*\([^)]*\)\.resolve\s*\(\s*\)\s*/\s*"
+        r"Path\s*\([^)]*\)\.resolve\s*\(\s*\)",
         fixed_code,
-    ) and not re.search(r"\bis_relative_to\s*\(|\bbasename\s*\(|\.name\b", fixed_code):
-        return "Yama kullanıcı yolunu Path(base) ile doğrudan birleştirmemeli; basename veya is_relative_to ile doğrula."
+    ):
+        return "Path Traversal yamasında çözümlenmiş yolları birleştirme; basename ile adı sadeleştirip güvenli köke ekle."
+    if (
+        lang.casefold().startswith("python")
+        and "path traversal" in issue.casefold()
+        and not _path_containment_is_resolved(fixed_code)
+    ):
+        return "Path Traversal yaması base_dir.resolve(), basename/.name, target_path.resolve() ve is_relative_to() doğrulamasını birlikte kullanmalı."
     if re.search(r"\bis_relative_to\s*\(", fixed_code) and not _path_containment_is_resolved(fixed_code):
-        return "is_relative_to() öncesinde hem temel dizini hem hedef yolu .resolve() ile çöz."
+        return "is_relative_to() öncesinde base_dir ve sadeleştirilmiş hedef yol .resolve() ile hazırlanmalı."
 
     php_shell_call = re.search(
         r"\b(?:shell_exec|exec|system|passthru|popen|proc_open|pcntl_exec)\s*\(",
@@ -419,27 +513,49 @@ def _path_containment_is_resolved(fixed_code: str) -> bool:
     except SyntaxError:
         return False
 
-    def contains_resolve(node: ast.AST) -> bool:
-        return any(
-            isinstance(child, ast.Call)
-            and isinstance(child.func, ast.Attribute)
-            and child.func.attr == "resolve"
-            for child in ast.walk(node)
+    def is_path_call(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and (
+                isinstance(node.func, ast.Name) and node.func.id == "Path"
+                or isinstance(node.func, ast.Attribute) and node.func.attr == "Path"
+            )
         )
 
-    assignments = []
+    def is_resolved_path(node: ast.AST) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "resolve"
+            and is_path_call(node.func.value)
+        )
+
+    def is_sanitized_name(node: ast.AST) -> bool:
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "name"
+            and is_path_call(node.value)
+        ):
+            return True
+        return (
+            isinstance(node, ast.Call)
+            and (
+                isinstance(node.func, ast.Name) and node.func.id == "basename"
+                or isinstance(node.func, ast.Attribute) and node.func.attr == "basename"
+            )
+        )
+
+    assignments: list[tuple[str, int, ast.AST]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             assignments.extend(
-                (target.id, node.end_lineno, contains_resolve(node.value))
+                (target.id, node.end_lineno, node.value)
                 for target in node.targets
                 if isinstance(target, ast.Name)
             )
         elif isinstance(node, ast.AnnAssign) and node.value is not None:
             if isinstance(node.target, ast.Name):
-                assignments.append(
-                    (node.target.id, node.end_lineno, contains_resolve(node.value))
-                )
+                assignments.append((node.target.id, node.end_lineno, node.value))
 
     containment_checks = [
         node for node in ast.walk(tree)
@@ -453,21 +569,30 @@ def _path_containment_is_resolved(fixed_code: str) -> bool:
 
     for check in containment_checks:
         latest_assignments = {}
-        for name, line_number, resolved in sorted(assignments, key=lambda item: item[1]):
+        for name, line_number, value in sorted(assignments, key=lambda item: item[1]):
             if line_number < check.lineno:
-                latest_assignments[name] = resolved
-        resolved_variables = {
-            name for name, resolved in latest_assignments.items() if resolved
-        }
+                latest_assignments[name] = value
         target = check.func.value
         base = check.args[0]
-        target_resolved = contains_resolve(target) or (
-            isinstance(target, ast.Name) and target.id in resolved_variables
-        )
-        base_resolved = contains_resolve(base) or (
-            isinstance(base, ast.Name) and base.id in resolved_variables
-        )
-        if not target_resolved or not base_resolved:
+        if not isinstance(target, ast.Name) or not isinstance(base, ast.Name):
+            return False
+        base_value = latest_assignments.get(base.id)
+        target_value = latest_assignments.get(target.id)
+        if not is_resolved_path(base_value) or not isinstance(target_value, ast.Call):
+            return False
+        if not (
+            isinstance(target_value.func, ast.Attribute)
+            and target_value.func.attr == "resolve"
+            and isinstance(target_value.func.value, ast.BinOp)
+            and isinstance(target_value.func.value.op, ast.Div)
+        ):
+            return False
+        joined_path = target_value.func.value
+        if (
+            not isinstance(joined_path.left, ast.Name)
+            or joined_path.left.id != base.id
+            or not is_sanitized_name(joined_path.right)
+        ):
             return False
     return True
 
@@ -1033,16 +1158,22 @@ def _analyze_finding_batch(
             description = result.get("description")
             fix = result.get("fix")
             issue = str(findings[index].get("issue", ""))
-            patch_feedback = (
-                _unsafe_patch_feedback(fix, _detect_language(findings[index].get("file", "")))
+            language = _detect_language(findings[index].get("file", ""))
+            clean_fix = (
+                _clean_patch_text(fix, _read_full_source(findings[index]), language)
                 if isinstance(fix, str)
+                else fix
+            )
+            patch_feedback = (
+                _unsafe_patch_feedback(clean_fix, language, issue)
+                if isinstance(clean_fix, str)
                 else ""
             )
             if (
                 is_vulnerable is not True
                 or not isinstance(severity, str)
                 or severity.upper() not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
-                or not all(isinstance(value, str) for value in (title, description, fix))
+                or not all(isinstance(value, str) for value in (title, description, clean_fix))
                 or patch_feedback
             ):
                 continue
@@ -1055,7 +1186,7 @@ def _analyze_finding_batch(
                     **result,
                     "severity": severity.upper(),
                     "explanation": description,
-                    "fixed_code": fix,
+                    "fixed_code": clean_fix,
                     "vulnerable_code": findings[index].get("code", ""),
                     "cwe": "",
                 }

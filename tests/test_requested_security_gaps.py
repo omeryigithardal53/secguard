@@ -121,7 +121,7 @@ def test_wildcard_cors_uses_standardized_issue_title(tmp_path):
 @pytest.mark.parametrize(
     ("fixed_code", "language", "expected_feedback"),
     [
-        ("candidate = Path(base) / Path(user_path)", "Python", "Path(base)"),
+        ("candidate = Path(base) / Path(user_path)", "Python", "Path Traversal"),
         ("value = eval(user_input)", "Python", "eval()"),
         ("system('echo ' . $user_input);", "PHP", "escapeshellarg()"),
     ],
@@ -165,13 +165,18 @@ def test_ai_policy_marks_rce_and_sqli_critical_and_normalizes_cors():
     )["title"] == "Güvensiz CORS Yapılandırması"
 
 
-def test_ai_validator_accepts_path_fix_with_basename_guard():
+def test_ai_validator_accepts_resolved_path_fix_with_basename_guard():
     raw = json.dumps({
         "is_vulnerable": True,
         "severity": "HIGH",
         "explanation": "Validate the path",
         "vulnerable_code": "open(user_path)",
-        "fixed_code": "candidate = Path(base) / Path(user_path).name",
+        "fixed_code": (
+            "base_dir = Path(base).resolve()\n"
+            "target_path = (base_dir / Path(user_path).name).resolve()\n"
+            "if not target_path.is_relative_to(base_dir):\n"
+            "    raise ValueError('outside base')"
+        ),
     })
 
     result, feedback = ai_engine._validate_with_feedback(
@@ -185,6 +190,61 @@ def test_ai_validator_accepts_path_fix_with_basename_guard():
     assert result is not None
 
 
+def test_ai_validator_rejects_resolve_before_joining_user_path():
+    raw = json.dumps({
+        "is_vulnerable": True,
+        "severity": "HIGH",
+        "explanation": "Validate the path",
+        "vulnerable_code": "open(user_path)",
+        "fixed_code": (
+            "base_dir = Path(base).resolve()\n"
+            "target_path = Path(base).resolve() / Path(user_path).resolve()\n"
+            "if not target_path.is_relative_to(base_dir):\n"
+            "    raise ValueError('outside base')"
+        ),
+    })
+
+    result, feedback = ai_engine._validate_with_feedback(
+        raw,
+        "open(user_path)",
+        lang="Python",
+        issue="Path Traversal",
+    )
+
+    assert result is None
+    assert "Path Traversal" in feedback
+
+
+def test_ai_validator_cleans_line_numbers_and_duplicate_imports():
+    raw = json.dumps({
+        "is_vulnerable": True,
+        "severity": "HIGH",
+        "explanation": "Use a secure hash",
+        "vulnerable_code": "digest = unsafe_hash(data)",
+        "fixed_code": (
+            "1: import hashlib\n"
+            "2: import hashlib\n"
+            "3: def calculate(data):\n"
+            "4:     return hashlib.sha256(data).hexdigest()"
+        ),
+    })
+
+    result, feedback = ai_engine._validate_with_feedback(
+        raw,
+        "digest = unsafe_hash(data)",
+        full_source="import hashlib\ndigest = unsafe_hash(data)\n",
+        lang="Python",
+        issue="Weak Hash",
+    )
+
+    assert feedback == ""
+    assert result is not None
+    assert result["fixed_code"] == (
+        "def calculate(data):\n"
+        "    return hashlib.sha256(data).hexdigest()"
+    )
+
+
 def test_ai_validator_rejects_relative_check_before_resolving_paths():
     raw = json.dumps({
         "is_vulnerable": True,
@@ -193,8 +253,8 @@ def test_ai_validator_rejects_relative_check_before_resolving_paths():
         "vulnerable_code": "open(user_path)",
         "fixed_code": (
             "base_dir = Path(base)\n"
-            "resolved = (base_dir / Path(user_path)).resolve()\n"
-            "if not resolved.is_relative_to(base_dir):\n"
+            "target_path = (base_dir / Path(user_path).name).resolve()\n"
+            "if not target_path.is_relative_to(base_dir):\n"
             "    raise ValueError('outside base')"
         ),
     })
@@ -218,8 +278,8 @@ def test_ai_validator_accepts_resolved_path_containment_check():
         "vulnerable_code": "open(user_path)",
         "fixed_code": (
             "base_dir = Path(base).resolve()\n"
-            "resolved = (base_dir / Path(user_path)).resolve()\n"
-            "if not resolved.is_relative_to(base_dir):\n"
+            "target_path = (base_dir / Path(user_path).name).resolve()\n"
+            "if not target_path.is_relative_to(base_dir):\n"
             "    raise ValueError('outside base')"
         ),
     })
