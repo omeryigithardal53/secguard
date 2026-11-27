@@ -174,17 +174,32 @@ def test_scan_local_option_routes_analysis_to_local_mode(monkeypatch):
 @pytest.mark.parametrize(
     ("model_choice", "expected_model"),
     [
-        ("", "meta-llama/llama-4-scout-17b-16e-instruct"),
-        ("2", "llama-3.3-70b-versatile"),
+        ("", "provider/model-32b"),
+        ("3", "provider/versatile-chat"),
     ],
 )
-def test_groq_config_prompt_selects_fast_default_or_deep_model(
+def test_groq_config_prompt_uses_live_model_list(
     monkeypatch,
     model_choice,
     expected_model,
 ):
     saved = []
     monkeypatch.setattr(cli, "save_config", lambda *args: saved.append(args))
+    monkeypatch.setattr(
+        cli,
+        "detect_provider_from_key",
+        lambda _key: {
+            "provider": "groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": "gsk_example_key",
+            "model": "provider/model-32b",
+            "models": [
+                "provider/basic-chat",
+                "provider/model-32b",
+                "provider/versatile-chat",
+            ],
+        },
+    )
 
     result = CliRunner().invoke(
         cli.app,
@@ -197,12 +212,64 @@ def test_groq_config_prompt_selects_fast_default_or_deep_model(
     assert saved[0][3] == expected_model
 
 
-def test_groq_api_key_uses_fast_model_by_default(monkeypatch):
-    monkeypatch.setattr(config, "fetch_active_model", lambda *_args: pytest.fail("No model lookup expected"))
+def test_fetch_active_models_filters_non_chat_and_selects_priority(monkeypatch):
+    requests = []
+
+    class ModelsResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"data": [
+                {"id": "provider/basic-chat"},
+                {"id": "provider/whisper-large"},
+                {"id": "provider/model-32b"},
+                {"id": "provider/model-20b"},
+                {"id": "provider/moderation"},
+                {"id": "provider/orpheus"},
+                {"id": "provider/tts"},
+                {"id": "provider/guard"},
+                {"id": "provider/playai"},
+                {"id": "provider/embed-model"},
+            ]}
+
+    monkeypatch.setattr(
+        config.httpx,
+        "get",
+        lambda url, **kwargs: requests.append((url, kwargs)) or ModelsResponse(),
+    )
+
+    models = config.fetch_active_models(
+        "https://api.groq.com/openai/v1/",
+        "gsk_example_key",
+    )
+
+    assert models == [
+        "provider/basic-chat",
+        "provider/model-32b",
+        "provider/model-20b",
+    ]
+    assert config.select_active_model(models) == "provider/model-32b"
+    assert requests == [(
+        "https://api.groq.com/openai/v1/models",
+        {
+            "headers": {"Authorization": "Bearer gsk_example_key"},
+            "timeout": 8.0,
+        },
+    )]
+
+
+def test_groq_api_key_uses_live_preferred_model(monkeypatch):
+    monkeypatch.setattr(
+        config,
+        "fetch_active_models",
+        lambda *_args: ["provider/first-chat", "provider/model-versatile"],
+    )
 
     detected = config.detect_provider_from_key("gsk_example_key")
 
-    assert detected["model"] == "meta-llama/llama-4-scout-17b-16e-instruct"
+    assert detected["model"] == "provider/model-versatile"
+    assert detected["models"] == ["provider/first-chat", "provider/model-versatile"]
 
 
 def test_analyze_findings_batches_by_file_in_groups_of_eight_and_preserves_order(
@@ -652,12 +719,20 @@ def test_long_groq_retry_after_switches_to_alternative_model(monkeypatch, capsys
     monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
     monkeypatch.setattr(
         ai_engine,
+        "fetch_active_models",
+        lambda base_url, api_key: [
+            "provider/current-model",
+            "provider/next-chat-model",
+        ],
+    )
+    monkeypatch.setattr(
+        ai_engine,
         "load_config",
         lambda: {
             "provider": "groq",
             "base_url": "https://api.groq.com/openai/v1",
             "api_key": "cloud-key",
-            "model": "llama-3.1-8b-instant",
+            "model": "provider/current-model",
         },
     )
     monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
@@ -692,10 +767,61 @@ def test_long_groq_retry_after_switches_to_alternative_model(monkeypatch, capsys
 
     assert result is not None
     assert requested_models == [
-        "llama-3.1-8b-instant",
-        "openai/gpt-oss-20b",
+        "provider/current-model",
+        "provider/next-chat-model",
     ]
     assert capsys.readouterr().out.count("HTTP 429") == 1
+
+
+@pytest.mark.parametrize("status_code", [400, 404])
+def test_groq_model_errors_switch_to_next_live_chat_model(monkeypatch, status_code):
+    class ModelRequestError(Exception):
+        def __init__(self, status):
+            super().__init__(f"HTTP {status}")
+            self.status_code = status
+
+    requested_models = []
+    model_requests = []
+    active_models = ["provider/current-model", "provider/next-chat-model"]
+    monkeypatch.setattr(ai_engine, "rate_limit_until", 0.0)
+    monkeypatch.setattr(ai_engine, "_rate_limit_notice_until", 0.0)
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "provider": "groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": "cloud-key",
+            "model": active_models[0],
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+
+    def discover_models(base_url, api_key):
+        model_requests.append((base_url, api_key))
+        return active_models
+
+    def complete(_client, model, _messages, **_kwargs):
+        requested_models.append(model)
+        if len(requested_models) == 1:
+            raise ModelRequestError(status_code)
+        return json.dumps({"is_vulnerable": False})
+
+    monkeypatch.setattr(ai_engine, "fetch_active_models", discover_models)
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+
+    result = ai_engine.analyze_finding({
+        "file": "example.py",
+        "context": "",
+        "issue": "test",
+        "line": 1,
+        "code": "",
+    })
+
+    assert result is not None
+    assert requested_models == active_models
+    assert model_requests == [("https://api.groq.com/openai/v1", "cloud-key")]
 
 
 def test_parallel_429_responses_share_one_cooldown_notice(monkeypatch, capsys):

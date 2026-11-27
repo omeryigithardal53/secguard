@@ -10,16 +10,12 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 import httpx
 from openai import APIConnectionError, OpenAI
-from secguard.config import load_config
+from secguard.config import fetch_active_models, load_config
 
 LOCAL_BASE_URL = "http://localhost:11434/v1"
 LOCAL_API_KEY = "ollama"
 LOCAL_TAGS_URL = "http://localhost:11434/api/tags"
 DEFAULT_LOCAL_MODEL = "qwen2.5-coder:3b"
-GROQ_ALTERNATIVE_MODELS = (
-    "openai/gpt-oss-20b",
-    "qwen/qwen3-32b",
-)
 MIN_CLOUD_REQUEST_INTERVAL = 0.35
 rate_limit_until = 0.0
 _rate_limit_lock = threading.Lock()
@@ -469,6 +465,11 @@ def _uses_groq(cfg: dict) -> bool:
     return cfg.get("provider") == "groq" or "api.groq.com" in cfg.get("base_url", "")
 
 
+def _next_live_groq_model(cfg: dict, tried_models: set[str]) -> str | None:
+    models = fetch_active_models(cfg["base_url"], cfg["api_key"])
+    return next((model for model in models if model not in tried_models), None)
+
+
 def _local_config() -> dict:
     model = os.getenv("SECGUARD_LOCAL_MODEL")
     if not model:
@@ -566,7 +567,7 @@ def _completion_requester(cfg: dict, local: bool):
         "client": OpenAI(base_url=cfg["base_url"], api_key=cfg["api_key"]),
         "model": cfg["model"],
         "using_local": local,
-        "tried_alternatives": set(),
+        "tried_models": {cfg["model"]},
     }
 
     def request_completion(request_messages: list[dict]) -> str:
@@ -588,31 +589,33 @@ def _completion_requester(cfg: dict, local: bool):
                     if local_error:
                         raise local_error from error
                     raise
-                if getattr(error, "status_code", None) == 429:
-                    delay = _retry_after_seconds(error)
+                status_code = getattr(error, "status_code", None)
+                retry_after = _retry_after_seconds(error) if status_code == 429 else None
+                should_recover_model = (
+                    status_code in {400, 404}
+                    or status_code == 429
+                )
+                if (
+                    should_recover_model
+                    and attempt < 3
+                    and _uses_groq(cfg)
+                ):
+                    next_model = _next_live_groq_model(cfg, state["tried_models"])
+                    if next_model:
+                        previous_model = state["model"]
+                        state["model"] = next_model
+                        state["tried_models"].add(next_model)
+                        if _claim_rate_limit_notice():
+                            print(
+                                f"Groq HTTP {status_code}; {previous_model} yerine "
+                                f"aktif model {next_model} deneniyor."
+                            )
+                        continue
+
+                if status_code == 429:
+                    delay = retry_after
                     if delay is None:
                         delay = 2 ** (attempt + 1)
-                    if attempt < 3 and _uses_groq(cfg):
-                        alternative = next(
-                            (
-                                candidate
-                                for candidate in GROQ_ALTERNATIVE_MODELS
-                                if candidate != state["model"]
-                                and candidate not in state["tried_alternatives"]
-                            ),
-                            None,
-                        )
-                        if alternative:
-                            state["tried_alternatives"].add(alternative)
-                            previous_model = state["model"]
-                            state["model"] = alternative
-                            if _claim_rate_limit_notice():
-                                print(
-                                    f"Bulut AI rate limit (HTTP 429); "
-                                    f"{previous_model} yerine {alternative} modeline geçiliyor."
-                                )
-                            continue
-
                     if attempt < 3:
                         wait_seconds, scheduled = _schedule_shared_rate_limit(delay)
                         if scheduled and _claim_rate_limit_notice():

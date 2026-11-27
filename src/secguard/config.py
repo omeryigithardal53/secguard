@@ -8,32 +8,52 @@ CONFIG_DIR = Path.home() / ".secguard"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 
 
-def fetch_active_model(base_url: str, api_key: str, fallback: str) -> str:
-    """Sağlayıcının API'sinden aktif modelleri çekip kod analizi için en uygununu seçer."""
+NON_CHAT_MODEL_MARKERS = (
+    "whisper", "orpheus", "tts", "guard", "playai", "embed", "moderation",
+    "imagen", "veo",
+)
+PREFERRED_CHAT_MODEL_MARKERS = ("20b", "32b", "versatile")
+
+
+def fetch_active_models(base_url: str, api_key: str) -> list[str]:
+    """Fetch available chat models and omit known non-chat models."""
     try:
         url = f"{base_url.rstrip('/')}/models"
         headers = {"Authorization": f"Bearer {api_key}"}
         resp = httpx.get(url, headers=headers, timeout=8.0)
         if resp.status_code != 200:
-            return fallback
+            return []
 
-        models = [m["id"] for m in resp.json().get("data", []) if "id" in m]
-        # Ses, görsel veya güvenlik filtresi modellerini ele
-        blocked = ("whisper", "tts", "guard", "orpheus", "playai", "embed", "imagen", "veo")
-        chat_models = [m for m in models if not any(b in m.lower() for b in blocked)]
+        payload = resp.json()
+        entries = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(entries, list):
+            return []
 
-        if not chat_models:
-            return fallback
+        models = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            model_id = entry.get("id")
+            if not isinstance(model_id, str) or not model_id:
+                continue
+            if any(marker in model_id.lower() for marker in NON_CHAT_MODEL_MARKERS):
+                continue
+            models.append(model_id)
+        return models
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        return []
 
-        preferred = ("llama-4", "qwen", "deepseek", "gpt-oss", "llama-3.1", "gemini-2.5", "gemini-2.0")
-        for kw in preferred:
-            for m in chat_models:
-                if kw in m.lower():
-                    return m
 
-        return chat_models[0]
-    except Exception:
-        return fallback
+def select_active_model(models: list[str]) -> str | None:
+    for model in models:
+        if any(marker in model.lower() for marker in PREFERRED_CHAT_MODEL_MARKERS):
+            return model
+    return models[0] if models else None
+
+
+def fetch_active_model(base_url: str, api_key: str, fallback: str) -> str:
+    """Fetch an active model or return the provider-specific fallback."""
+    return select_active_model(fetch_active_models(base_url, api_key)) or fallback
 
 
 def detect_provider_from_key(raw_key: str) -> dict:
@@ -50,11 +70,18 @@ def detect_provider_from_key(raw_key: str) -> dict:
 
     if key.startswith("gsk_"):
         base_url = "https://api.groq.com/openai/v1"
+        models = fetch_active_models(base_url, key)
+        model = select_active_model(models)
+        if model is None:
+            raise ValueError(
+                "Groq sohbet modelleri alınamadı. API anahtarını ve /models erişimini kontrol edin."
+            )
         return {
             "provider": "groq",
             "base_url": base_url,
             "api_key": key,
-            "model": "meta-llama/llama-4-scout-17b-16e-instruct",
+            "model": model,
+            "models": models,
         }
 
     if key.startswith("AIza"):

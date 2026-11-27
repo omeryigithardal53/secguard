@@ -39,21 +39,29 @@ def config(
 
     selected_model = model if model else detected["model"]
     if not model and detected["provider"] == "groq":
+        groq_models = detected.get("models", [])
+        default_model = detected["model"]
+        for index, available_model in enumerate(groq_models, start=1):
+            console.print(f"  {index}) {available_model}")
         model_choice = typer.prompt(
-            "Groq modeli seçin: 1) Hızlı analiz "
-            "(meta-llama/llama-4-scout-17b-16e-instruct), 2) Derin analiz "
-            "(llama-3.3-70b-versatile)",
-            default="1",
+            "Aktif Groq modelini numara veya model adıyla seçin",
+            default=default_model,
             show_default=True,
         )
-        groq_models = {
-            "1": "meta-llama/llama-4-scout-17b-16e-instruct",
-            "2": "llama-3.3-70b-versatile",
-        }
-        if model_choice not in groq_models:
-            console.print("[bold red]Hata:[/bold red] Model seçimi 1 veya 2 olmalı.")
+        if model_choice.isdigit():
+            model_index = int(model_choice) - 1
+            selected_model = (
+                groq_models[model_index]
+                if 0 <= model_index < len(groq_models)
+                else ""
+            )
+        elif model_choice in groq_models:
+            selected_model = model_choice
+        else:
+            selected_model = ""
+        if not selected_model:
+            console.print("[bold red]Hata:[/bold red] Seçilen model aktif listede bulunamadı.")
             raise typer.Exit(code=1)
-        selected_model = groq_models[model_choice]
     save_config(detected["provider"], detected["base_url"], detected["api_key"], selected_model)
 
     console.print(
