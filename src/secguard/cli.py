@@ -46,6 +46,7 @@ def scan(
     target: str = typer.Argument(".", help="Taranacak dosya veya klasör yolu"),
     ai: bool = typer.Option(True, "--ai/--no-ai", help="Yapay zeka doğrulamasını aç/kapat"),
     fix: bool = typer.Option(False, "--fix", help="Tespit edilen zafiyetleri dosyada otomatik düzelt"),
+    local: bool = typer.Option(False, "--local", help="Analiz için yerel Ollama kullan"),
 ):
     """Kaynak kod klasöründe, metin, binary veya APK dosyalarda güvenlik taraması başlatır."""
     console.print(f"[bold cyan]Tarama başlatılıyor:[/bold cyan] {target}\n")
@@ -65,7 +66,7 @@ def scan(
             console.print(f"[yellow][Ön Bulgu][/yellow] {item['file']}:{item['line']} - {item['issue']}")
         return
 
-    if not load_config():
+    if not local and not load_config():
         console.print("[bold yellow]Uyarı:[/bold yellow] AI ayarları yapılmamış. Önce [bold]secguard config[/bold] çalıştırın.")
         raise typer.Exit(code=1)
 
@@ -83,7 +84,7 @@ def scan(
 
         with console.status(f"Analiz ediliyor: {item['file']}:{item['line']}..."):
             try:
-                verdict = analyze_finding(item)
+                verdict = analyze_finding(item, local=local)
             except Exception as e:
                 console.print(f"[bold red]AI Bağlantı Hatası:[/bold red] {e}")
                 raise typer.Exit(code=1)

@@ -1,9 +1,15 @@
 import ast
 import json
+import os
 import re
 from pathlib import Path
-from openai import OpenAI
+import httpx
+from openai import APIConnectionError, OpenAI
 from secguard.config import load_config
+
+LOCAL_BASE_URL = "http://localhost:11434/v1"
+LOCAL_API_KEY = "ollama"
+DEFAULT_LOCAL_MODEL = "qwen2.5-coder:7b"
 
 SYSTEM_PROMPT = """
 Sen kıdemli bir Uygulama Güvenliği (AppSec) uzmanısın. Sana verilen şüpheli kod bloğunu ve dosya bağlamını analiz et.
@@ -228,7 +234,9 @@ def _call_chat_completion(client: OpenAI, model: str, messages: list[dict]) -> s
             temperature=0.1,
             response_format={"type": "json_object"},
         )
-    except Exception:
+    except Exception as error:
+        if _is_local_fallback_error(error):
+            raise
         response = client.chat.completions.create(
             model=model,
             messages=messages,
@@ -237,13 +245,52 @@ def _call_chat_completion(client: OpenAI, model: str, messages: list[dict]) -> s
     return (response.choices[0].message.content or "").strip()
 
 
-def analyze_finding(finding: dict) -> dict | None:
+def _is_local_fallback_error(error: Exception) -> bool:
+    if getattr(error, "status_code", None) in {429, 503}:
+        return True
+    return isinstance(error, (APIConnectionError, httpx.TransportError, ConnectionError, TimeoutError))
+
+
+def _local_config() -> dict:
+    return {
+        "base_url": LOCAL_BASE_URL,
+        "api_key": LOCAL_API_KEY,
+        "model": os.getenv("SECGUARD_LOCAL_MODEL") or DEFAULT_LOCAL_MODEL,
+    }
+
+
+def _ollama_is_available() -> bool:
+    try:
+        response = httpx.get("http://localhost:11434/api/tags", timeout=1.0)
+    except httpx.HTTPError:
+        return False
+    return response.status_code == 200
+
+
+def analyze_finding(finding: dict, local: bool = False) -> dict | None:
     """Şüpheli bulguyu seçilen yapay zeka motoruna gönderip doğrular (gerekirse 1 kez otomatik onarır)."""
-    cfg = load_config()
+    cfg = _local_config() if local else load_config()
     if not cfg:
         raise RuntimeError("Yapay zeka ayarları bulunamadı. Önce 'secguard config' komutunu çalıştırın.")
 
     client = OpenAI(base_url=cfg["base_url"], api_key=cfg["api_key"])
+    model = cfg["model"]
+    using_local = local
+
+    def request_completion(request_messages: list[dict]) -> str:
+        nonlocal client, model, using_local
+        try:
+            return _call_chat_completion(client, model, request_messages)
+        except Exception as error:
+            if using_local or not _is_local_fallback_error(error) or not _ollama_is_available():
+                raise
+            print("Bulut AI hizmetine erişilemiyor; analiz yerel Ollama modeline aktarılıyor.")
+            local_cfg = _local_config()
+            client = OpenAI(base_url=local_cfg["base_url"], api_key=local_cfg["api_key"])
+            model = local_cfg["model"]
+            using_local = True
+            return _call_chat_completion(client, model, request_messages)
+
     lang = _detect_language(finding["file"])
     context = finding.get("context", "")
     full_source = _read_full_source(finding)
@@ -267,7 +314,7 @@ def analyze_finding(finding: dict) -> dict | None:
         {"role": "user", "content": user_content},
     ]
 
-    raw_text = _call_chat_completion(client, cfg["model"], messages)
+    raw_text = request_completion(messages)
     result, feedback = _validate_with_feedback(raw_text, context, full_source, lang)
     if result is not None:
         return result
@@ -277,7 +324,7 @@ def analyze_finding(finding: dict) -> dict | None:
         "role": "user",
         "content": f"Önceki yanıtın şu nedenle reddedildi: {feedback}\nLütfen düzeltip SADECE geçerli JSON döndür.",
     })
-    retry_text = _call_chat_completion(client, cfg["model"], messages)
+    retry_text = request_completion(messages)
     retry_result, _ = _validate_with_feedback(retry_text, context, full_source, lang)
     return retry_result
 

@@ -3,7 +3,9 @@ import shutil
 import textwrap
 from pathlib import Path
 
-from secguard import ai_engine, patcher, scanner
+from typer.testing import CliRunner
+
+from secguard import ai_engine, cli, patcher, scanner
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -100,3 +102,109 @@ def test_patcher_rolls_back_patch_that_adds_undefined_name(tmp_path):
     assert "undefined_name" in message
     assert target.read_text(encoding="utf-8") == original
     assert not target.with_suffix(".py.bak").exists()
+
+
+def test_scan_local_option_routes_analysis_to_local_mode(monkeypatch):
+    finding = {"file": "example.py", "line": 1, "issue": "test"}
+    calls = []
+    monkeypatch.setattr(cli, "scan_directory", lambda _: [finding])
+    monkeypatch.setattr(cli, "load_config", lambda: None)
+    monkeypatch.setattr(
+        cli,
+        "analyze_finding",
+        lambda item, local=False: calls.append((item, local)) or {"is_vulnerable": False},
+    )
+
+    result = CliRunner().invoke(cli.app, ["scan", "target", "--local"])
+
+    assert result.exit_code == 0, result.output
+    assert calls == [(finding, True)]
+
+
+def test_analyze_finding_local_uses_ollama_configuration(monkeypatch):
+    client_options = []
+    requested_models = []
+    monkeypatch.setattr(ai_engine, "load_config", lambda: None)
+    monkeypatch.setenv("SECGUARD_LOCAL_MODEL", "custom-ollama-model")
+    monkeypatch.setattr(
+        ai_engine,
+        "OpenAI",
+        lambda **kwargs: client_options.append(kwargs) or object(),
+    )
+    monkeypatch.setattr(
+        ai_engine,
+        "_call_chat_completion",
+        lambda _client, model, _messages: requested_models.append(model) or json.dumps({
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "explanation": "",
+            "vulnerable_code": "",
+            "fixed_code": "",
+        }),
+    )
+
+    result = ai_engine.analyze_finding(
+        {"file": "example.py", "context": "", "issue": "test", "line": 1, "code": ""},
+        local=True,
+    )
+
+    assert result is not None
+    assert client_options == [{
+        "base_url": "http://localhost:11434/v1",
+        "api_key": "ollama",
+    }]
+    assert requested_models == ["custom-ollama-model"]
+
+
+def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
+    class RateLimitError(Exception):
+        status_code = 429
+
+    client_options = []
+    requested_models = []
+
+    class FakeClient:
+        def __init__(self, base_url):
+            self.base_url = base_url
+
+    def create_client(**kwargs):
+        client_options.append(kwargs)
+        return FakeClient(kwargs["base_url"])
+
+    def complete(client, model, _messages):
+        requested_models.append(model)
+        if client.base_url != "http://localhost:11434/v1":
+            raise RateLimitError("quota exceeded")
+        return json.dumps({
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "explanation": "",
+            "vulnerable_code": "",
+            "fixed_code": "",
+        })
+
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "base_url": "https://cloud.example/v1",
+            "api_key": "cloud-key",
+            "model": "cloud-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", create_client)
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+    monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: True)
+    monkeypatch.delenv("SECGUARD_LOCAL_MODEL", raising=False)
+
+    result = ai_engine.analyze_finding(
+        {"file": "example.py", "context": "", "issue": "test", "line": 1, "code": ""}
+    )
+
+    assert result is not None
+    assert client_options == [
+        {"base_url": "https://cloud.example/v1", "api_key": "cloud-key"},
+        {"base_url": "http://localhost:11434/v1", "api_key": "ollama"},
+    ]
+    assert requested_models == ["cloud-model", "qwen2.5-coder:7b"]
+    assert "yerel Ollama modeline aktarılıyor" in capsys.readouterr().out
