@@ -1,6 +1,7 @@
 import json
 import shutil
 import stat
+import threading
 import textwrap
 from pathlib import Path
 
@@ -67,6 +68,25 @@ def test_scanner_reports_already_safe_file_as_clean(tmp_path):
     _copy_fixture("already_safe.py", tmp_path)
 
     assert scanner.scan_directory(str(tmp_path)) == []
+
+
+def test_scan_skips_test_directories_unless_targeted_directly(tmp_path):
+    root = tmp_path / "project"
+    source = "def handler(value):\n    requests.get(value)\n"
+    for directory in ("tests", "__tests__", "src/tests"):
+        test_dir = root / directory
+        test_dir.mkdir(parents=True, exist_ok=True)
+        (test_dir / "issue.py").write_text(source, encoding="utf-8")
+
+    assert scanner.scan_directory(str(root)) == []
+    assert any(
+        "SSRF" in finding["issue"]
+        for finding in scanner.scan_directory(str(root / "tests"))
+    )
+    assert any(
+        "SSRF" in finding["issue"]
+        for finding in scanner.scan_directory(str(root / "__tests__"))
+    )
 
 
 def test_validate_finding_response_preserves_disposable_finding_and_aligns_code():
@@ -223,7 +243,7 @@ def test_analyze_findings_batches_by_file_in_groups_of_eight_and_preserves_order
 
     results = ai_engine.analyze_findings(findings)
 
-    assert worker_counts == [3]
+    assert worker_counts == [2]
     assert len(requests) == 3
     for request in requests:
         batch_items = json.loads(request.split("İndeksli bulgular:\n", 1)[1])
@@ -429,13 +449,13 @@ def test_local_completion_uses_long_timeout_and_limited_tokens():
 
 def test_full_source_excerpt_is_bounded_and_keeps_imports_and_finding(tmp_path):
     source_path = tmp_path / "large.py"
-    lines = ["import os"]
+    lines = [f"import module_{line}" for line in range(1, 17)]
     lines.extend(
         f"value_{line} = '{'x' * 180}'  # row {line}"
         for line in range(1, 241)
     )
     source_path.write_text("\n".join(lines), encoding="utf-8")
-    finding_line = 220
+    finding_line = 235
 
     excerpt = ai_engine._read_source_excerpt({
         "abs_path": str(source_path),
@@ -443,10 +463,12 @@ def test_full_source_excerpt_is_bounded_and_keeps_imports_and_finding(tmp_path):
         "is_binary": False,
     })
 
-    assert "import os" in excerpt
+    assert "import module_15" in excerpt
+    assert "import module_16" not in excerpt
     assert "# row 219" in excerpt
     assert "# row 1" not in excerpt
-    assert len(excerpt) <= 3500
+    assert "# row 210" not in excerpt
+    assert len(excerpt) <= 1800
     assert len(excerpt.splitlines()) <= 123
 
 
@@ -490,7 +512,124 @@ def test_analyze_finding_retries_429_using_retry_after(monkeypatch):
 
     assert result is not None
     assert len(attempts) == 2
-    assert delays == [7.0]
+    assert delays == pytest.approx([7.0], abs=1e-3)
+
+
+def test_long_groq_retry_after_switches_to_alternative_model(monkeypatch, capsys):
+    class RateLimitError(Exception):
+        status_code = 429
+        response = type("Response", (), {"headers": {"Retry-After": "9"}})()
+
+    requested_models = []
+    monkeypatch.setattr(ai_engine, "rate_limit_until", 0.0)
+    monkeypatch.setattr(ai_engine, "_rate_limit_notice_until", 0.0)
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "provider": "groq",
+            "base_url": "https://api.groq.com/openai/v1",
+            "api_key": "cloud-key",
+            "model": "llama-3.1-8b-instant",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+
+    def complete(_client, model, _messages, **_kwargs):
+        requested_models.append(model)
+        if len(requested_models) == 1:
+            raise RateLimitError()
+        return json.dumps({
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "explanation": "",
+            "vulnerable_code": "",
+            "fixed_code": "",
+        })
+
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+    monkeypatch.setattr(
+        ai_engine.time,
+        "sleep",
+        lambda _delay: pytest.fail("Long Groq rate limits should switch models"),
+    )
+    monkeypatch.setattr(
+        ai_engine,
+        "_ollama_is_available",
+        lambda: pytest.fail("Groq model switching should not use Ollama"),
+    )
+
+    result = ai_engine.analyze_finding(
+        {"file": "example.py", "context": "", "issue": "test", "line": 1, "code": ""}
+    )
+
+    assert result is not None
+    assert requested_models == [
+        "llama-3.1-8b-instant",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+    ]
+    assert capsys.readouterr().out.count("HTTP 429") == 1
+
+
+def test_parallel_429_responses_share_one_cooldown_notice(monkeypatch, capsys):
+    class RateLimitError(Exception):
+        status_code = 429
+        response = type("Response", (), {"headers": {"Retry-After": "2"}})()
+
+    barrier = threading.Barrier(2)
+    both_sleeping = threading.Event()
+    sleep_lock = threading.Lock()
+    sleep_calls = []
+    request_lock = threading.Lock()
+    attempts = 0
+    monkeypatch.setattr(ai_engine, "rate_limit_until", 0.0)
+    monkeypatch.setattr(ai_engine, "_rate_limit_notice_until", 0.0)
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "base_url": "https://cloud.example/v1",
+            "api_key": "cloud-key",
+            "model": "cloud-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+
+    def complete(_client, _model, _messages, **_kwargs):
+        nonlocal attempts
+        with request_lock:
+            attempts += 1
+            attempt = attempts
+        if attempt <= 2:
+            barrier.wait(timeout=2)
+            raise RateLimitError()
+        return json.dumps([{
+            "index": 0,
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "title": "safe",
+            "description": "",
+            "fix": "",
+        }])
+
+    def synchronized_sleep(delay):
+        with sleep_lock:
+            sleep_calls.append(delay)
+            if len(sleep_calls) == 2:
+                both_sleeping.set()
+        assert both_sleeping.wait(timeout=2)
+
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+    monkeypatch.setattr(ai_engine.time, "sleep", synchronized_sleep)
+
+    results = ai_engine.analyze_findings([
+        {"file": "a.py", "line": 1, "issue": "test", "code": ""},
+        {"file": "b.py", "line": 1, "issue": "test", "code": ""},
+    ])
+
+    assert len(results) == 2
+    assert len(sleep_calls) == 2
+    assert capsys.readouterr().out.count("HTTP 429") == 1
 
 
 def test_save_config_sets_private_file_permissions(tmp_path, monkeypatch):
@@ -594,7 +733,7 @@ def test_cloud_429_without_ollama_shows_optional_local_command(monkeypatch, caps
     assert "Bulut AI isteği başarısız oldu (HTTP 429)" in str(error.value)
     assert "`secguard scan . --local`" in str(error.value)
     assert len(attempts) == 4
-    assert delays == [2, 4, 8]
+    assert delays == pytest.approx([2, 4, 8], abs=1e-3)
     assert "Ollama" not in capsys.readouterr().out
 
 
@@ -663,7 +802,7 @@ def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
         {"base_url": "http://localhost:11434/v1", "api_key": "ollama"},
     ]
     assert requested_models == ["cloud-model"] * 4 + ["qwen2.5-coder:3b"]
-    assert delays == [2, 4, 8]
+    assert delays == pytest.approx([2, 4, 8], abs=1e-3)
     output = capsys.readouterr().out
     assert "HTTP 429" in output
     assert "yerel Ollama modeline aktarılıyor" in output

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -15,6 +16,14 @@ LOCAL_BASE_URL = "http://localhost:11434/v1"
 LOCAL_API_KEY = "ollama"
 LOCAL_TAGS_URL = "http://localhost:11434/api/tags"
 DEFAULT_LOCAL_MODEL = "qwen2.5-coder:3b"
+GROQ_ALTERNATIVE_MODELS = (
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3-32b",
+)
+rate_limit_until = 0.0
+_rate_limit_lock = threading.Lock()
+_rate_limit_notice_until = 0.0
 
 SYSTEM_PROMPT = """
 Sen kıdemli bir Uygulama Güvenliği (AppSec) uzmanısın. Sana verilen şüpheli kod bloğunu ve dosya bağlamını analiz et.
@@ -133,16 +142,16 @@ def _read_full_source(finding: dict, max_chars: int = 12000) -> str:
 
 def _read_source_excerpt(
     finding: dict,
-    max_lines: int = 120,
-    max_chars: int = 3500,
+    max_lines: int = 160,
+    max_chars: int = 1800,
 ) -> str:
     return _read_source_excerpt_for_findings([finding], max_lines, max_chars)
 
 
 def _read_source_excerpt_for_findings(
     findings: list[dict],
-    max_lines: int = 120,
-    max_chars: int = 3500,
+    max_lines: int = 160,
+    max_chars: int = 1800,
 ) -> str:
     """Read leading imports and bounded windows for findings in one file."""
     if not findings or findings[0].get("is_binary") or not findings[0].get("abs_path"):
@@ -153,12 +162,11 @@ def _read_source_excerpt_for_findings(
             for finding in findings
         })
         windows = [
-            (max(1, target_line - 50), target_line + 50)
+            (max(1, target_line - 8), target_line + 8)
             for target_line in target_lines
         ]
         imports = []
         window_lines = {}
-        leading_imports = True
         multiline_import = False
 
         with Path(findings[0]["abs_path"]).open(
@@ -167,7 +175,7 @@ def _read_source_excerpt_for_findings(
             for line_number, raw_line in enumerate(source_file, start=1):
                 line = raw_line.rstrip("\r\n")
                 stripped = line.strip()
-                if leading_imports and line_number <= 200:
+                if line_number <= 15:
                     if multiline_import:
                         imports.append((line_number, line))
                         multiline_import = "(" in stripped and ")" not in stripped
@@ -176,8 +184,6 @@ def _read_source_excerpt_for_findings(
                     elif re.match(r"^(?:from\s+\S+\s+import\b|import\s+)", stripped):
                         imports.append((line_number, line))
                         multiline_import = "(" in stripped and ")" not in stripped
-                    else:
-                        leading_imports = False
 
                 if any(start <= line_number <= end for start, end in windows):
                     window_lines[line_number] = line
@@ -187,7 +193,7 @@ def _read_source_excerpt_for_findings(
         import_lines = []
         import_line_numbers = set()
         import_chars = 0
-        import_budget = min(900, max_chars // 3)
+        import_budget = min(900, max_chars // 2)
         for line_number, line in imports:
             if len(import_lines) >= 20 or import_chars + len(line) + 1 > import_budget:
                 break
@@ -202,7 +208,7 @@ def _read_source_excerpt_for_findings(
         available_lines = max_lines - len(import_lines)
 
         prioritized_lines = list(target_lines)
-        for distance in range(1, 51):
+        for distance in range(1, 9):
             for target_line in target_lines:
                 prioritized_lines.extend(
                     (target_line - distance, target_line + distance)
@@ -224,7 +230,7 @@ def _read_source_excerpt_for_findings(
             if remaining <= 0:
                 break
             if len(line) + 1 > remaining:
-                if line_number == target_line:
+                if line_number in target_lines:
                     selected_window[line_number] = line[:remaining]
                     used_chars += remaining
                 continue
@@ -440,6 +446,48 @@ def _retry_after_seconds(error: Exception) -> float | None:
             return None
 
 
+def _wait_for_shared_rate_limit() -> None:
+    global rate_limit_until
+    while True:
+        with _rate_limit_lock:
+            cooldown_until = rate_limit_until
+            delay = cooldown_until - time.monotonic()
+            if delay <= 0:
+                if rate_limit_until == cooldown_until:
+                    rate_limit_until = 0.0
+                return
+
+        time.sleep(delay)
+        with _rate_limit_lock:
+            if rate_limit_until == cooldown_until:
+                rate_limit_until = 0.0
+                return
+
+
+def _schedule_shared_rate_limit(delay: float) -> tuple[float, bool]:
+    global rate_limit_until
+    with _rate_limit_lock:
+        now = time.monotonic()
+        if rate_limit_until > now:
+            return rate_limit_until - now, False
+        rate_limit_until = now + delay
+        return delay, True
+
+
+def _claim_rate_limit_notice() -> bool:
+    global _rate_limit_notice_until
+    with _rate_limit_lock:
+        now = time.monotonic()
+        if now < _rate_limit_notice_until:
+            return False
+        _rate_limit_notice_until = now + 60.0
+        return True
+
+
+def _uses_groq(cfg: dict) -> bool:
+    return cfg.get("provider") == "groq" or "api.groq.com" in cfg.get("base_url", "")
+
+
 def _local_config() -> dict:
     model = os.getenv("SECGUARD_LOCAL_MODEL")
     if not model:
@@ -537,11 +585,14 @@ def _completion_requester(cfg: dict, local: bool):
         "client": OpenAI(base_url=cfg["base_url"], api_key=cfg["api_key"]),
         "model": cfg["model"],
         "using_local": local,
+        "tried_alternatives": set(),
     }
 
     def request_completion(request_messages: list[dict]) -> str:
         for attempt in range(4):
             try:
+                if not state["using_local"]:
+                    _wait_for_shared_rate_limit()
                 return _call_chat_completion(
                     state["client"],
                     state["model"],
@@ -554,16 +605,40 @@ def _completion_requester(cfg: dict, local: bool):
                     if local_error:
                         raise local_error from error
                     raise
-                if getattr(error, "status_code", None) == 429 and attempt < 3:
+                if getattr(error, "status_code", None) == 429:
                     delay = _retry_after_seconds(error)
                     if delay is None:
                         delay = 2 ** (attempt + 1)
-                    print(
-                        f"Bulut AI rate limit (HTTP 429); "
-                        f"{delay:g} saniye sonra yeniden denenecek."
-                    )
-                    time.sleep(delay)
-                    continue
+                    if delay > 5 and attempt < 3 and _uses_groq(cfg):
+                        alternative = next(
+                            (
+                                candidate
+                                for candidate in GROQ_ALTERNATIVE_MODELS
+                                if candidate != state["model"]
+                                and candidate not in state["tried_alternatives"]
+                            ),
+                            None,
+                        )
+                        if alternative:
+                            state["tried_alternatives"].add(alternative)
+                            previous_model = state["model"]
+                            state["model"] = alternative
+                            if _claim_rate_limit_notice():
+                                print(
+                                    f"Bulut AI rate limit (HTTP 429); "
+                                    f"{previous_model} yerine {alternative} modeline geçiliyor."
+                                )
+                            continue
+
+                    if attempt < 3:
+                        wait_seconds, scheduled = _schedule_shared_rate_limit(delay)
+                        if scheduled and _claim_rate_limit_notice():
+                            print(
+                                f"Bulut AI rate limit (HTTP 429); "
+                                f"{wait_seconds:g} saniye ortak bekleme uygulanıyor."
+                            )
+                        _wait_for_shared_rate_limit()
+                        continue
 
                 if not _is_local_fallback_error(error):
                     raise
@@ -671,7 +746,7 @@ def _analyze_finding_batch(findings: list[dict], local: bool = False) -> list[di
             if context and context not in seen_contexts:
                 context_blocks.append(context)
                 seen_contexts.add(context)
-        shared_context = "\n\n---\n\n".join(context_blocks)[:3500]
+        shared_context = "\n\n---\n\n".join(context_blocks)[:1800]
 
     batch_items = [
         {
@@ -757,7 +832,7 @@ def analyze_findings(findings: list[dict], local: bool = False) -> list[dict | N
             ))
 
     results: list[dict | None] = [None] * len(findings)
-    with ThreadPoolExecutor(max_workers=1 if local else 3) as executor:
+    with ThreadPoolExecutor(max_workers=1 if local else 2) as executor:
         futures = {
             executor.submit(_analyze_finding_batch, batch, local): indexes
             for indexes, batch in batches

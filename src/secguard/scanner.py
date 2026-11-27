@@ -19,6 +19,7 @@ TEXT_EXTENSIONS = {
 BINARY_EXTENSIONS = {".exe", ".dll", ".bin", ".elf", ".so"}
 APK_EXTENSIONS = {".apk"}
 IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+DEFAULT_EXCLUDED_TEST_DIRS = {"tests", "__tests__"}
 
 JS_EXTENSIONS = {".js", ".ts", ".cjs", ".mjs"}
 C_EXTENSIONS = {".c", ".h", ".cpp", ".cc", ".hpp"}
@@ -2148,10 +2149,18 @@ def scan_directory(target_path: str) -> list[dict]:
         raise FileNotFoundError(f"Hedef yol bulunamadı: {root}")
 
     files = [root] if root.is_file() else root.rglob("*")
+    scan_test_root = root.is_dir() and root.name in DEFAULT_EXCLUDED_TEST_DIRS
 
     for file_path in files:
         if any(part in IGNORE_DIRS for part in file_path.parts):
             continue
+        if root.is_dir() and not scan_test_root:
+            relative_parts = file_path.relative_to(root).parts
+            if any(
+                part in DEFAULT_EXCLUDED_TEST_DIRS
+                for part in relative_parts[:-1]
+            ):
+                continue
 
         if not file_path.is_file():
             continue
