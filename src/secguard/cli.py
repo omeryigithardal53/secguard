@@ -1,6 +1,8 @@
 from contextlib import redirect_stdout
+import os
 from pathlib import Path
 import sys
+import time
 import typer
 from rich.console import Console
 from rich.panel import Panel
@@ -120,6 +122,7 @@ def scan(
         elif report_format != "text":
             console.print(report, markup=False, highlight=False)
 
+    static_started = time.perf_counter()
     try:
         candidates = scan_directory(target)
     except FileNotFoundError as e:
@@ -127,14 +130,37 @@ def scan(
         raise typer.Exit(code=1)
 
     dependency_findings = [] if no_deps else scan_dependencies(target)
+    static_elapsed = time.perf_counter() - static_started
     candidates.extend(dependency_findings)
     code_candidates = [item for item in candidates if not item.get("is_dependency")]
+    settings = None if local else load_config()
+    if local:
+        ai_provider = "ollama"
+        ai_model = os.environ.get("SECGUARD_LOCAL_MODEL", "auto")
+    elif settings:
+        ai_provider = str(settings.get("provider", "unknown"))
+        ai_model = str(settings.get("model", "unknown"))
+    else:
+        ai_provider, ai_model = "unconfigured", "none"
+
+    def print_timing_summary(ai_elapsed: float = 0.0) -> None:
+        destination = (
+            console
+            if report_format == "text" or output is not None
+            else diagnostic_console
+        )
+        destination.print(
+            f"Statik: {static_elapsed:.1f}s | "
+            f"AI ({ai_provider}/{ai_model}): {ai_elapsed:.1f}s",
+            markup=False,
+        )
 
     if not candidates:
         if output is not None or report_format != "text":
             emit_report([])
         else:
             console.print("[bold green]Temiz! Şüpheli bir bulguya rastlanmadı.[/bold green]")
+        print_timing_summary()
         return
 
     if not ai:
@@ -152,9 +178,10 @@ def scan(
                     "[yellow]AI doğrulaması kapalı; rapor yalnızca doğrulanmış bağımlılık bulgularını içerir.[/yellow]"
                 )
             emit_report(dependency_findings)
+        print_timing_summary()
         return
 
-    if code_candidates and not local and not load_config():
+    if code_candidates and not local and not settings:
         if not dependency_findings:
             console.print("[bold yellow]Uyarı:[/bold yellow] AI ayarları yapılmamış. Önce [bold]secguard config[/bold] çalıştırın.")
             raise typer.Exit(code=1)
@@ -177,8 +204,10 @@ def scan(
     verified_findings = []
     patched_files: set[str] = set()
     ai_verdicts = {}
+    ai_elapsed = 0.0
 
     if code_candidates:
+        ai_started = time.perf_counter()
         try:
             if show_progress:
                 with console.status("Dosya bazlı yapay zeka analizi yürütülüyor..."):
@@ -190,6 +219,7 @@ def scan(
                 id(item): verdict
                 for item, verdict in zip(code_candidates, batch_verdicts)
             }
+            ai_elapsed = time.perf_counter() - ai_started
         except Exception as e:
             console.print(f"[bold red]AI Bağlantı Hatası:[/bold red] {e}")
             raise typer.Exit(code=1)
@@ -280,6 +310,7 @@ def scan(
 
     if output is not None or report_format != "text":
         emit_report(verified_findings)
+    print_timing_summary(ai_elapsed)
 
 
 @app.command()

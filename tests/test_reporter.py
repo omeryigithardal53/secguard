@@ -118,5 +118,21 @@ def test_scan_prints_clean_sarif_json_without_progress_noise(monkeypatch):
     result = CliRunner().invoke(cli.app, ["scan", "target", "--format", "sarif"])
 
     assert result.exit_code == 0, result.output
-    printed_report = json.loads(result.output)
+    printed_report = json.loads(result.stdout)
     assert printed_report["version"] == "2.1.0"
+    assert "Statik: " in result.stderr
+
+
+def test_scan_prints_stage_timing_summary(monkeypatch):
+    monkeypatch.setattr(cli, "scan_directory", lambda _: [])
+    monkeypatch.setattr(cli, "scan_dependencies", lambda _: [])
+    monkeypatch.setattr(cli, "load_config", lambda: {
+        "provider": "groq",
+        "model": "llama-3.3-70b-versatile",
+    })
+
+    result = CliRunner().invoke(cli.app, ["scan", "target"])
+
+    assert result.exit_code == 0, result.output
+    assert "Statik: " in result.output
+    assert "AI (groq/llama-3.3-70b-versatile): 0.0s" in result.output

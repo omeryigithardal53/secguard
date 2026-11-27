@@ -10,9 +10,13 @@ CONFIG_FILE = CONFIG_DIR / "config.json"
 
 NON_CHAT_MODEL_MARKERS = (
     "whisper", "orpheus", "tts", "guard", "playai", "embed", "moderation",
-    "imagen", "veo",
+    "imagen", "veo", "allam", "safeguard",
 )
-PREFERRED_CHAT_MODEL_MARKERS = ("20b", "32b", "versatile")
+PREFERRED_GROQ_MODELS = (
+    "llama-3.3-70b-versatile",
+    "qwen/qwen3-32b",
+    "moonshotai/kimi-k2-instruct",
+)
 
 
 def fetch_active_models(base_url: str, api_key: str) -> list[str]:
@@ -44,11 +48,38 @@ def fetch_active_models(base_url: str, api_key: str) -> list[str]:
         return []
 
 
+def order_active_models(models: list[str]) -> list[str]:
+    preferred_order = {
+        model: index for index, model in enumerate(PREFERRED_GROQ_MODELS)
+    }
+
+    def priority(item: tuple[int, str]) -> tuple[int, int]:
+        index, model = item
+        normalized = model.lower()
+        if normalized in preferred_order:
+            return preferred_order[normalized], index
+        if "32b" in normalized or "versatile" in normalized:
+            return len(preferred_order), index
+        if "20b" in normalized:
+            return len(preferred_order) + 1, index
+        return len(preferred_order) + 2, index
+
+    return [
+        model
+        for _, model in sorted(enumerate(models), key=priority)
+    ]
+
+
 def select_active_model(models: list[str]) -> str | None:
-    for model in models:
-        if any(marker in model.lower() for marker in PREFERRED_CHAT_MODEL_MARKERS):
-            return model
-    return models[0] if models else None
+    ordered_models = order_active_models(models)
+    return ordered_models[0] if ordered_models else None
+
+
+def select_next_active_model(models: list[str], tried: set[str]) -> str | None:
+    return next(
+        (model for model in order_active_models(models) if model not in tried),
+        None,
+    )
 
 
 def fetch_active_model(base_url: str, api_key: str, fallback: str) -> str:

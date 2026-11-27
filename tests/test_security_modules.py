@@ -226,6 +226,8 @@ def test_fetch_active_models_filters_non_chat_and_selects_priority(monkeypatch):
                 {"id": "provider/model-32b"},
                 {"id": "provider/model-20b"},
                 {"id": "provider/moderation"},
+                {"id": "provider/allam-chat"},
+                {"id": "provider/safeguard-model"},
                 {"id": "provider/orpheus"},
                 {"id": "provider/tts"},
                 {"id": "provider/guard"},
@@ -250,6 +252,17 @@ def test_fetch_active_models_filters_non_chat_and_selects_priority(monkeypatch):
         "provider/model-20b",
     ]
     assert config.select_active_model(models) == "provider/model-32b"
+    assert config.order_active_models([
+        "provider/model-20b",
+        "moonshotai/kimi-k2-instruct",
+        "qwen/qwen3-32b",
+        "llama-3.3-70b-versatile",
+    ]) == [
+        "llama-3.3-70b-versatile",
+        "qwen/qwen3-32b",
+        "moonshotai/kimi-k2-instruct",
+        "provider/model-20b",
+    ]
     assert requests == [(
         "https://api.groq.com/openai/v1/models",
         {
@@ -446,6 +459,7 @@ def test_cross_file_batch_has_bounded_labeled_windows_and_accepts_minimal_false(
     monkeypatch,
 ):
     requests = []
+    output_limits = []
     monkeypatch.setattr(
         ai_engine,
         "load_config",
@@ -459,6 +473,7 @@ def test_cross_file_batch_has_bounded_labeled_windows_and_accepts_minimal_false(
     monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
 
     def complete(_client, _model, messages, **_kwargs):
+        output_limits.append(_kwargs.get("max_tokens"))
         user_content = messages[-1]["content"]
         requests.append(user_content)
         items = json.loads(user_content.split("İndeksli bulgular:\n", 1)[1])
@@ -500,6 +515,7 @@ def test_cross_file_batch_has_bounded_labeled_windows_and_accepts_minimal_false(
     results = ai_engine.analyze_findings(findings)
 
     assert len(requests) == 2
+    assert output_limits == [650, 650]
     context_sections = [
         request.split("```\n", 1)[1].split("\n```", 1)[0]
         for request in requests

@@ -10,7 +10,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 import httpx
 from openai import APIConnectionError, OpenAI
-from secguard.config import fetch_active_models, load_config
+from secguard.config import fetch_active_models, load_config, select_next_active_model
 
 LOCAL_BASE_URL = "http://localhost:11434/v1"
 LOCAL_API_KEY = "ollama"
@@ -51,8 +51,8 @@ Adayları ayrı ayrı değerlendir; yalnızca JSON dizisi döndür.
 Güvenli aday için tam olarak {"index": 0, "is_vulnerable": false} üret.
 Zafiyet için {"index": 0, "is_vulnerable": true, "severity": "HIGH",
 "title": "...", "description": "...", "fix": "..."} alanlarını üret.
-description Türkçe ve en fazla iki cümle olsun. Index'i koru; JSON dışında
-açıklama ekleme.
+description Türkçe ve tek cümle olsun. fix yalnızca değişmesi gereken satırları
+içersin. Index'i koru; JSON dışında açıklama ekleme.
 """
 
 
@@ -365,6 +365,7 @@ def _call_chat_completion(
     messages: list[dict],
     *,
     local: bool = False,
+    max_tokens: int | None = None,
 ) -> str:
     options = {
         "model": model,
@@ -373,6 +374,8 @@ def _call_chat_completion(
     }
     if local:
         options.update({"max_tokens": 512, "timeout": 120.0})
+    elif max_tokens is not None:
+        options["max_tokens"] = max_tokens
 
     try:
         response = client.chat.completions.create(
@@ -467,7 +470,7 @@ def _uses_groq(cfg: dict) -> bool:
 
 def _next_live_groq_model(cfg: dict, tried_models: set[str]) -> str | None:
     models = fetch_active_models(cfg["base_url"], cfg["api_key"])
-    return next((model for model in models if model not in tried_models), None)
+    return select_next_active_model(models, tried_models)
 
 
 def _local_config() -> dict:
@@ -570,7 +573,11 @@ def _completion_requester(cfg: dict, local: bool):
         "tried_models": {cfg["model"]},
     }
 
-    def request_completion(request_messages: list[dict]) -> str:
+    def request_completion(
+        request_messages: list[dict],
+        *,
+        max_tokens: int | None = None,
+    ) -> str:
         for attempt in range(4):
             try:
                 if not state["using_local"]:
@@ -582,6 +589,7 @@ def _completion_requester(cfg: dict, local: bool):
                     state["model"],
                     request_messages,
                     local=state["using_local"],
+                    max_tokens=max_tokens,
                 )
             except Exception as error:
                 if state["using_local"]:
@@ -806,10 +814,13 @@ def _analyze_finding_batch(
         "İndeksli bulgular:\n"
         f"{json.dumps(batch_items, ensure_ascii=False)}"
     )
-    raw_text = request_completion([
-        {"role": "system", "content": BATCH_SYSTEM_PROMPT},
-        {"role": "user", "content": user_content},
-    ])
+    raw_text = request_completion(
+        [
+            {"role": "system", "content": BATCH_SYSTEM_PROMPT},
+            {"role": "user", "content": user_content},
+        ],
+        max_tokens=650,
+    )
 
     parsed = _extract_json_list(raw_text)
     indexed_results = {}

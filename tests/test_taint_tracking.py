@@ -60,6 +60,38 @@ def sink():
     assert not any("SSRF" in issue for _, issue in findings)
 
 
+def test_internal_file_and_dictionary_accesses_are_not_external_sources():
+    findings = _findings(
+        '''
+from pathlib import Path
+import json
+
+def load_config(cfg, headers):
+    content = Path("config.json").read_text()
+    parsed = json.loads(content)
+    token = cfg.get("token")
+    auth = headers["Authorization"]
+    Path("cache.json").write_text(json.dumps({"token": token, "auth": auth}))
+    open(cfg["path"])
+    requests.get(cfg["api_url"])
+'''
+    )
+
+    assert findings == []
+
+
+def test_route_parameter_still_flows_to_http_sink():
+    findings = _findings(
+        '''
+@app.get("/fetch")
+def fetch(target_url):
+    requests.get(target_url)
+'''
+    )
+
+    assert any("SSRF" in issue for _, issue in findings)
+
+
 def test_sync_and_async_parameters_are_tainted_sources():
     findings = _findings(
         """

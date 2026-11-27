@@ -89,7 +89,7 @@ SECRET_SUFFIX_IGNORE = {
 PLACEHOLDER_VALUE = re.compile(
     r"(?i)^(?:\$\{|\$\(|\{\{|<|%\(|%s|os\.environ|os\.getenv|getenv|process\.env|env\[|env\(|"
     r"config\[|settings\.|\*{3,}|x{4,}$|\.{3}|none$|null$|true$|false$|yes$|no$|required$|"
-    r"string$|prompt$|!vault|!secret)"
+    r"string$|prompt$|ollama$|!vault|!secret)"
 )
 
 URI_PASSWORD = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:\s'\"/@]+:[^@\s'\"]+@[^\s'\"]+")
@@ -940,6 +940,21 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             "int", "builtins.int", "float", "builtins.float", "uuid.UUID",
         }
 
+    def _is_external_handler(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        if node.name in {"handler", "async_handler"} or node.name.endswith(
+            ("_handler", "_endpoint", "_route")
+        ):
+            return True
+        route_decorators = {
+            "route", "api_route", "get", "post", "put", "patch", "delete",
+            "options", "head", "websocket",
+        }
+        for decorator in node.decorator_list:
+            target = decorator.func if isinstance(decorator, ast.Call) else decorator
+            if self._resolve_name(target).rsplit(".", 1)[-1].lower() in route_decorators:
+                return True
+        return False
+
     def _is_source(self, node: ast.AST) -> bool:
         if isinstance(node, ast.Call):
             func_name = self._resolve_name(node.func)
@@ -1095,7 +1110,13 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             parameters.append(node.args.kwarg)
         self.current_function = node.name
         self.current_parameters = {argument.arg for argument in parameters}
-        for argument in parameters:
+        if self.collect_summaries or self._is_external_handler(node):
+            external_parameters = parameters
+        else:
+            external_parameters = []
+        for argument in external_parameters:
+            if argument.arg in {"self", "cls"}:
+                continue
             self.tainted_vars[argument.arg] = (
                 getattr(argument, "lineno", node.lineno),
                 f"parametre {argument.arg}",
@@ -1217,7 +1238,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     self.dynamic_sql_vars.discard(name)
                     self.sql_var_lines.pop(name, None)
 
-        if self._has_dynamic_path_join(node.value):
+        if self._has_dynamic_path_join(node.value) and self._taint_info(node.value):
             for target_node in node.targets:
                 if isinstance(target_node, ast.Name):
                     self.path_vars.add(target_node.id)
@@ -1242,7 +1263,13 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             )
             if is_sensitive_var and len(val.strip()) >= 8 and not _is_placeholder(val):
                 self.ast_findings.append((node.lineno, "Hardcoded Secret / API Key"))
-            elif len(val) >= 16 and " " not in val and "/" not in val and not val.startswith("http"):
+            elif (
+                not any("model" in name.lower() for name in target_names)
+                and len(val) >= 16
+                and " " not in val
+                and "/" not in val
+                and not val.startswith("http")
+            ):
                 if _shannon_entropy(val) >= 3.6 and not _is_placeholder(val):
                     self.ast_findings.append((node.lineno, "Yüksek Entropili Gizli Anahtar / Token"))
 
@@ -1336,7 +1363,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             recv = node.func.value
             if isinstance(recv, ast.Name) and recv.id in self.tainted_paths and recv.id not in self.validated_paths:
                 self._add_path_finding(self.tainted_paths[recv.id])
-            elif self._has_dynamic_path_join(recv):
+            elif self._has_dynamic_path_join(recv) and self._taint_info(recv):
                 self._add_path_finding(node.lineno)
 
         log_methods = {"debug", "info", "warning", "error", "exception", "critical", "log"}
@@ -1398,8 +1425,6 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     path_taint[0],
                     f"Olası Path Traversal (send_file; kaynak satır {path_taint[0]})",
                 )
-            elif path_arg is not None and self._has_dynamic_path_join(path_arg):
-                self._add_path_finding(node.lineno, "Olası Path Traversal (send_file Dinamik Dosya Yolu)")
         elif func_name in {"open", "io.open"} and (node.args or node.keywords):
             arg0 = node.args[0] if node.args else next(
                 (kw.value for kw in node.keywords if kw.arg == "file"),
@@ -1414,12 +1439,6 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 )
             elif isinstance(arg0, ast.Name) and arg0.id in self.tainted_paths and arg0.id not in self.validated_paths:
                 self._add_path_finding(self.tainted_paths[arg0.id])
-            elif self._has_dynamic_path_join(arg0):
-                self._add_path_finding(node.lineno)
-            elif self._is_sanitizer(arg0):
-                pass
-            elif isinstance(arg0, (ast.BinOp, ast.JoinedStr, ast.Call, ast.Subscript)):
-                self._add_path_finding(node.lineno, "Olası Path Traversal (Dinamik Dosya Yolu)")
 
         http_methods = {"get", "post", "put", "delete", "patch", "head", "request"}
         is_http_call = (
