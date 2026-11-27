@@ -82,6 +82,9 @@ def config(
     )
 
 
+app.command("setup")(config)
+
+
 @app.command()
 def scan(
     target: str = typer.Argument(".", help="Taranacak dosya veya klasör yolu"),

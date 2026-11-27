@@ -1,5 +1,6 @@
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import io
 import json
 import math
 import os
@@ -11,6 +12,7 @@ from pathlib import Path
 import httpx
 from openai import APIConnectionError, OpenAI
 from secguard.config import fetch_active_models, load_config, select_next_active_model
+from secguard.scanner import decode_source_bytes
 
 LOCAL_BASE_URL = "http://localhost:11434/v1"
 LOCAL_API_KEY = "ollama"
@@ -30,6 +32,12 @@ Güvenliyse yalnızca {"is_vulnerable": false} döndür.
 Zafiyet varsa yalnızca JSON döndür: is_vulnerable, severity, cwe, explanation,
 vulnerable_code ve işlevi koruyan fixed_code alanlarını kullan. Açıklama Türkçe
 ve kısa olsun; vulnerable_code kaynakla birebir eşleşsin.
+SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
+Yama üretirken kullanıcı girdisini Path(base) / Path(user) ile doğrudan birleştirme;
+basename kullan veya çözülmüş yolun güvenli kök altında kaldığını is_relative_to ile doğrula.
+PHP kabuk argümanlarında escapeshellarg kullan. eval/exec için sandbox önermeyip
+ast.literal_eval gibi güvenli ayrıştırıcılar kullan. Yamaya ikinci bir tehlikeli komut,
+eval/exec veya RCE satırı ekleme; komutları mümkünse shell=False ile argüman listesi olarak çalıştır.
 """
 
 WEB_SYSTEM_PROMPT = """
@@ -52,7 +60,11 @@ Güvenli aday için tam olarak {"index": 0, "is_vulnerable": false} üret.
 Zafiyet için {"index": 0, "is_vulnerable": true, "severity": "HIGH",
 "title": "...", "description": "...", "fix": "..."} alanlarını üret.
 description Türkçe ve tek cümle olsun. fix yalnızca değişmesi gereken satırları
-içersin. Index'i koru; JSON dışında açıklama ekleme.
+içersin. SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
+Path(base) / Path(user) kullanma; basename veya is_relative_to ile yolu doğrula.
+PHP kabuk argümanlarında escapeshellarg kullan; eval/exec sandbox önermeyip güvenli
+ayrıştırıcı seç. Yamaya ikinci bir tehlikeli komut/RCE satırı ekleme.
+Index'i koru; JSON dışında açıklama ekleme.
 """
 
 
@@ -91,7 +103,7 @@ def _read_full_source(finding: dict, max_chars: int = 12000) -> str:
     try:
         p = Path(abs_path)
         if p.is_file() and p.stat().st_size <= max_chars * 2:
-            text = p.read_text(encoding="utf-8", errors="ignore")
+            text, _ = decode_source_bytes(p.read_bytes())
             return text[:max_chars]
     except OSError:
         pass
@@ -127,9 +139,8 @@ def _read_source_excerpt_for_findings(
         window_lines = {}
         multiline_import = False
 
-        with Path(findings[0]["abs_path"]).open(
-            "r", encoding="utf-8", errors="ignore"
-        ) as source_file:
+        source_text, _ = decode_source_bytes(Path(findings[0]["abs_path"]).read_bytes())
+        with io.StringIO(source_text) as source_file:
             for line_number, raw_line in enumerate(source_file, start=1):
                 line = raw_line.rstrip("\r\n")
                 stripped = line.strip()
@@ -304,6 +315,7 @@ def _validate_with_feedback(
     context: str,
     full_source: str = "",
     lang: str = "",
+    issue: str = "",
 ) -> tuple[dict | None, str]:
     """Yanıtı doğrular; hata varsa ikinci deneme için geri bildirim döndürür."""
     result = _extract_json_dict(raw_text)
@@ -319,7 +331,7 @@ def _validate_with_feedback(
         result.setdefault("vulnerable_code", "")
         result.setdefault("fixed_code", "")
         result.setdefault("cwe", "")
-        return result, ""
+        return _apply_finding_policy({"issue": issue}, result), ""
 
     severity = result.get("severity")
     if not isinstance(severity, str) or severity.upper() not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
@@ -340,6 +352,10 @@ def _validate_with_feedback(
             )
         result["vulnerable_code"] = aligned
 
+        patch_feedback = _unsafe_patch_feedback(result["fixed_code"], lang)
+        if patch_feedback:
+            return None, patch_feedback
+
         if lang == "Python" and result["fixed_code"].strip():
             try:
                 ast.parse(result["fixed_code"].lstrip())
@@ -352,6 +368,65 @@ def _validate_with_feedback(
                         return None, f"Üretilen 'fixed_code' Python SyntaxError içeriyor ({e.msg}); sözdizimini düzelt."
 
     return result, ""
+
+
+def _unsafe_patch_feedback(fixed_code: str, lang: str) -> str:
+    if not fixed_code.strip():
+        return ""
+    if re.search(r"\beval\s*\(", fixed_code):
+        return "Yama eval() çalıştırmamalı; bunun yerine ast.literal_eval gibi güvenli bir ayrıştırıcı kullan."
+    if re.search(r"\bexec\s*\(", fixed_code):
+        return "Yama exec() ile kod çalıştırmamalı; güvenli, kısıtlı bir uygulama kullan."
+    if re.search(r"\bshell\s*=\s*True\b", fixed_code, re.IGNORECASE):
+        return "Yama shell=True kullanmamalı; komutu shell=False ve argüman listesiyle çalıştır."
+    if re.search(r"\bos\.(?:system|popen)\s*\(", fixed_code):
+        return "Yama os.system/os.popen ile kabuk komutu çalıştırmamalı."
+    if re.search(r"\b(?:pickle|cPickle|dill)\.loads?\s*\(", fixed_code):
+        return "Yama güvenilmeyen veriyi pickle/dill ile yüklememeli."
+    if re.search(
+        r"\bsubprocess\.(?:run|call|Popen|check_call|check_output)\s*\(\s*"
+        r"(?:f[\"']|[\"'][^\"']*(?:\+|%))",
+        fixed_code,
+    ):
+        return "Yama dinamik kabuk komutunu metin olarak oluşturmamalı; shell=False ile argüman listesi kullan."
+    if re.search(
+        r"\bPath\s*\(\s*[A-Za-z_]\w*\s*\)\s*/\s*(?:Path\s*\(\s*[A-Za-z_]\w*\s*\)|[A-Za-z_]\w*)",
+        fixed_code,
+    ) and not re.search(r"\bis_relative_to\s*\(|\bbasename\s*\(|\.name\b", fixed_code):
+        return "Yama kullanıcı yolunu Path(base) ile doğrudan birleştirmemeli; basename veya is_relative_to ile doğrula."
+
+    php_shell_call = re.search(
+        r"\b(?:shell_exec|exec|system|passthru|popen|proc_open|pcntl_exec)\s*\(",
+        fixed_code,
+    )
+    if (
+        lang.casefold() == "php"
+        and php_shell_call
+        and not re.search(r"\bescapeshellarg\s*\(", fixed_code)
+    ):
+        return "PHP yamasında kabuk argümanlarını escapeshellarg() ile kaçır."
+    return ""
+
+
+def _requires_critical_severity(issue: str) -> bool:
+    return bool(re.search(
+        r"\bsqli\b|sql\s*injection|sql\s*enj|rce|remote\s+code\s+execution|"
+        r"command\s+injection|code\s+execution|kod\s+çalıştırma|komut\s+çalıştırma",
+        issue,
+        re.IGNORECASE,
+    ))
+
+
+def _apply_finding_policy(finding: dict, verdict: dict | None) -> dict | None:
+    if verdict is None:
+        return None
+    result = dict(verdict)
+    issue = str(finding.get("issue", ""))
+    if result.get("is_vulnerable") and _requires_critical_severity(issue):
+        result["severity"] = "CRITICAL"
+    if "cors" in issue.casefold():
+        result["title"] = "Güvensiz CORS Yapılandırması"
+    return result
 
 
 def _validate_finding_response(raw_text: str, context: str) -> dict | None:
@@ -732,6 +807,7 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
     user_content = (
         f"Dosya: {finding['file']}\n"
         f"Programlama Dili: {lang}\n"
+        f"Kaynak Kodlama: {finding.get('encoding', 'bilinmiyor')}\n"
         f"Şüpheli Bulgu Türü: {finding['issue']}\n"
         f"Satır No: {finding['line']}\n"
         f"Hedef Satır (Sadece bu bulguya odaklan): {finding['code']}\n"
@@ -745,9 +821,11 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
     ]
 
     raw_text = request_completion(messages)
-    result, feedback = _validate_with_feedback(raw_text, context, full_source, lang)
+    result, feedback = _validate_with_feedback(
+        raw_text, context, full_source, lang, str(finding.get("issue", ""))
+    )
     if result is not None:
-        return result
+        return _apply_finding_policy(finding, result)
 
     messages.append({"role": "assistant", "content": raw_text})
     messages.append({
@@ -755,8 +833,10 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
         "content": f"Önceki yanıtın şu nedenle reddedildi: {feedback}\nLütfen düzeltip SADECE geçerli JSON döndür.",
     })
     retry_text = request_completion(messages)
-    retry_result, _ = _validate_with_feedback(retry_text, context, full_source, lang)
-    return retry_result
+    retry_result, _ = _validate_with_feedback(
+        retry_text, context, full_source, lang, str(finding.get("issue", ""))
+    )
+    return _apply_finding_policy(finding, retry_result)
 
 
 def _read_finding_code_window(finding: dict) -> str:
@@ -779,7 +859,8 @@ def _read_finding_code_window(finding: dict) -> str:
         end_line = target_line + 6
         try:
             window = []
-            with Path(abs_path).open("r", encoding="utf-8", errors="ignore") as source_file:
+            source_text, _ = decode_source_bytes(Path(abs_path).read_bytes())
+            with io.StringIO(source_text) as source_file:
                 for line_number, raw_line in enumerate(source_file, start=1):
                     if start_line <= line_number <= end_line:
                         window.append(f"{line_number}: {raw_line.rstrip()[:300]}")
@@ -887,13 +968,24 @@ def _analyze_finding_batch(
             title = result.get("title")
             description = result.get("description")
             fix = result.get("fix")
+            issue = str(findings[index].get("issue", ""))
+            patch_feedback = (
+                _unsafe_patch_feedback(fix, _detect_language(findings[index].get("file", "")))
+                if isinstance(fix, str)
+                else ""
+            )
             if (
                 is_vulnerable is not True
                 or not isinstance(severity, str)
                 or severity.upper() not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
                 or not all(isinstance(value, str) for value in (title, description, fix))
+                or patch_feedback
             ):
                 continue
+            if _requires_critical_severity(issue):
+                severity = "CRITICAL"
+            if "cors" in issue.casefold():
+                title = "Güvensiz CORS Yapılandırması"
             if index not in indexed_results:
                 indexed_results[index] = {
                     **result,
@@ -912,7 +1004,7 @@ def _analyze_finding_batch(
                 finding,
                 local=bool(local or state["using_local"]),
             )
-        verdicts.append(verdict)
+        verdicts.append(_apply_finding_policy(finding, verdict))
     return verdicts
 
 

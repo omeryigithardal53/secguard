@@ -49,6 +49,29 @@ MAX_FINDINGS_PER_RULE = 25
 SCAN_STATS: dict = {}
 
 
+def decode_source_bytes(data: bytes) -> tuple[str, str]:
+    """Decode supported UTF encodings and return their reported encoding name."""
+    if data.startswith((b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")):
+        return data.decode("utf-32", errors="ignore"), "utf-32"
+    if data.startswith((b"\xfe\xff", b"\xff\xfe")):
+        return data.decode("utf-16", errors="ignore"), "utf-16"
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", errors="ignore"), "utf-8-sig"
+
+    sample = data[:4096]
+    if len(sample) >= 4:
+        even_bytes = sample[0::2]
+        odd_bytes = sample[1::2]
+        even_zero_ratio = even_bytes.count(0) / len(even_bytes)
+        odd_zero_ratio = odd_bytes.count(0) / len(odd_bytes)
+        if odd_zero_ratio > 0.3 and even_zero_ratio < 0.1:
+            return data.decode("utf-16-le", errors="ignore"), "utf-16-le"
+        if even_zero_ratio > 0.3 and odd_zero_ratio < 0.1:
+            return data.decode("utf-16-be", errors="ignore"), "utf-16-be"
+
+    return data.decode("utf-8", errors="ignore"), "utf-8"
+
+
 def get_scan_stats() -> dict:
     return SCAN_STATS
 
@@ -188,7 +211,7 @@ JS_PATTERNS = {
         r"""(?i)createHash\s*\(\s*["'`](?:md5|sha1)["'`]"""
     ),
     "Zayıf Rastgelelik (Math.random)": re.compile(r"""\bMath\.random\s*\("""),
-    "Aşırı Geniş CORS (*)": re.compile(
+    "Güvensiz CORS Yapılandırması": re.compile(
         r"""\bcors\s*\(\s*\)|origin\s*:\s*["'`]\*["'`]|Access-Control-Allow-Origin["'`]?\s*[,:]\s*["'`]\*"""
     ),
 }
@@ -230,7 +253,7 @@ PHP_RULES = [
       r"\bextract\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)|\bparse_str\s*\([^,)]*\)\s*;|\$\$\w+"),
     R("Hata Gösterimi Açık (display_errors)", r"""\bini_set\s*\(\s*["']display_errors["']\s*,\s*["']?(?:1|on|true)"""),
     R("Güvensiz Çerez (httponly/secure bayrağı yok)", r"\bsetcookie\s*\([^;]*\)\s*;", r"httponly|secure|samesite"),
-    R("Aşırı Geniş CORS (Access-Control-Allow-Origin: *)", r"Access-Control-Allow-Origin:\s*\*"),
+    R("Güvensiz CORS Yapılandırması", r"Access-Control-Allow-Origin:\s*\*"),
     R("Zayıf Rastgelelik (rand/mt_rand/uniqid)", r"\b(?:rand|mt_rand|srand|mt_srand|uniqid|lcg_value)\s*\("),
 ]
 
@@ -366,7 +389,7 @@ CONFIG_RULES = [
       r"""^\s*(?:-\s*)?["']?(?:host|bind|bind[_-]?address|bind[_-]?ip|listen|listen[_-]?address)["']?\s*[:=]\s*["']?(?:0\.0\.0\.0|\*|::)(?:[:"'\s,]|$)"""),
     R("TLS / Sertifika Doğrulaması Kapalı",
       r"""(?:verify[_-]?(?:ssl|tls|certs?|peer|host)|ssl[_-]?verify|tls[_-]?verify|sslverify|reject[_-]?unauthorized|check[_-]?hostname)["']?\s*[:=]\s*["']?(?:false|0|off|no|none)\b|\binsecure(?:[_-]?skip[_-]?(?:tls[_-]?)?verify)?["']?\s*[:=]\s*["']?(?:true|1|yes|on)\b|\bsslmode\s*[:=]\s*["']?(?:disable|allow)\b"""),
-    R("Aşırı Geniş CORS (*)",
+    R("Güvensiz CORS Yapılandırması",
     r"""(?:access[-_]control[-_]allow[-_]origin|cors[_-]?(?:allowed[_-]?)?origins?|allowed[_-]?origins?|allow[_-]?origins?)["']?\s*[:=]\s*[\["']*\s*\*"""),
     R("Zayıf / Eski TLS-SSL Protokolü",
       r"\b(?:ssl_protocols|SSLProtocol|MinProtocol|tls[_-]?min[_-]?version|ssl[_-]?version)\b[^\n]*\b(?:SSLv2|SSLv3|TLSv1(?![\d.])|TLSv1\.[01]\b|TLS1\.[01]\b)"),
@@ -894,6 +917,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.tainted_vars: dict[str, tuple[int, str]] = {}
         self.tainted_origins: dict[str, set[tuple[int, str]]] = {}
         self.sanitized_vars: set[str] = set()
+        self.dynamic_url_vars: set[str] = set()
 
     def _record_vulnerable_param(self, taint: tuple[int, str] | None, sink: str):
         if not self.collect_summaries or not taint or not self.current_function:
@@ -1127,6 +1151,21 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             )
         return False
 
+    def _is_dynamic_url(self, node: ast.AST | None) -> bool:
+        if node is None:
+            return False
+        if self._taint_info(node):
+            return True
+        if isinstance(node, ast.Name):
+            return node.id in self.dynamic_url_vars
+        if isinstance(node, ast.Call):
+            return True
+        if isinstance(node, ast.JoinedStr):
+            return any(isinstance(value, ast.FormattedValue) for value in node.values)
+        if isinstance(node, ast.BinOp):
+            return self._is_dynamic_url(node.left) or self._is_dynamic_url(node.right)
+        return False
+
     def _visit_function_scope(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
         for decorator in node.decorator_list:
             self.visit(decorator)
@@ -1136,6 +1175,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         old_tainted_vars = self.tainted_vars
         old_tainted_origins = self.tainted_origins
         old_sanitized_vars = self.sanitized_vars
+        old_dynamic_url_vars = self.dynamic_url_vars
         old_dynamic_sql_vars = self.dynamic_sql_vars
         old_sql_var_lines = self.sql_var_lines
         old_sql_vars = self.sql_vars
@@ -1147,6 +1187,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.tainted_vars = {}
         self.tainted_origins = {}
         self.sanitized_vars = set()
+        self.dynamic_url_vars = set()
         self.dynamic_sql_vars = set()
         self.sql_var_lines = {}
         self.sql_vars = set()
@@ -1179,6 +1220,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.tainted_origins[argument.arg] = {self.tainted_vars[argument.arg]}
 
         try:
+            self._find_swallowed_auth_failures(node)
             for statement in node.body:
                 self.visit(statement)
         finally:
@@ -1188,6 +1230,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.tainted_vars = old_tainted_vars
             self.tainted_origins = old_tainted_origins
             self.sanitized_vars = old_sanitized_vars
+            self.dynamic_url_vars = old_dynamic_url_vars
             self.dynamic_sql_vars = old_dynamic_sql_vars
             self.sql_var_lines = old_sql_var_lines
             self.sql_vars = old_sql_vars
@@ -1196,6 +1239,54 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.validated_paths = old_validated_paths
             self.current_function = old_current_function
             self.current_parameters = old_current_parameters
+
+    def _find_swallowed_auth_failures(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> None:
+        auth_context = re.compile(
+            r"auth|authoriz|permission|access|admin|role|credential|owner|privilege",
+            re.IGNORECASE,
+        )
+        for index, statement in enumerate(node.body[:-1]):
+            if not isinstance(statement, ast.Try):
+                continue
+            if not any(
+                not any(isinstance(child, ast.Raise) for child in ast.walk(handler))
+                for handler in statement.handlers
+            ):
+                continue
+            try_text = ast.unparse(statement)
+            if not auth_context.search(f"{node.name} {try_text}"):
+                continue
+
+            assigned_true = {
+                target.id
+                for handler in statement.handlers
+                for child in ast.walk(handler)
+                if isinstance(child, ast.Assign)
+                and isinstance(child.value, ast.Constant)
+                and child.value.value is True
+                for target in child.targets
+                if isinstance(target, ast.Name)
+            }
+            for later_statement in node.body[index + 1:]:
+                for child in ast.walk(later_statement):
+                    if not isinstance(child, ast.Return):
+                        continue
+                    returns_true = (
+                        isinstance(child.value, ast.Constant)
+                        and child.value.value is True
+                    ) or (
+                        isinstance(child.value, ast.Name)
+                        and child.value.id in assigned_true
+                    )
+                    if returns_true:
+                        self.ast_findings.append((
+                            child.lineno,
+                            "Fail-Open Yetkilendirme (Hata yutulduktan sonra True döndürülüyor)",
+                        ))
+                        return
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
         self._visit_function_scope(node)
@@ -1277,12 +1368,17 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign):
         is_dynamic_sql = self._is_dynamic_sql(node.value)
         contains_sql = self._contains_sql(node.value)
+        is_dynamic_url = self._is_dynamic_url(node.value)
         for target_node in node.targets:
             for name in self._target_names(target_node):
                 if contains_sql:
                     self.sql_vars.add(name)
                 else:
                     self.sql_vars.discard(name)
+                if is_dynamic_url:
+                    self.dynamic_url_vars.add(name)
+                else:
+                    self.dynamic_url_vars.discard(name)
         for target_node in node.targets:
             self._update_taint(target_node, node.value)
             for name in self._target_names(target_node):
@@ -1338,6 +1434,12 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign):
         if node.value is not None:
             self._update_taint(node.target, node.value)
+            is_dynamic_url = self._is_dynamic_url(node.value)
+            for name in self._target_names(node.target):
+                if is_dynamic_url:
+                    self.dynamic_url_vars.add(name)
+                else:
+                    self.dynamic_url_vars.discard(name)
             is_dynamic_sql = self._is_dynamic_sql(node.value)
             for name in self._target_names(node.target):
                 if is_dynamic_sql:
@@ -1355,6 +1457,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_AugAssign(self, node: ast.AugAssign):
+        if isinstance(node.target, ast.Name) and self._is_dynamic_url(node.value):
+            self.dynamic_url_vars.add(node.target.id)
         if isinstance(node.target, ast.Name):
             taints = self._taint_infos(node.target) | self._taint_infos(node.value)
             if taints:
@@ -1379,6 +1483,26 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.ast_findings.append((node.lineno, "Zayıf Şifreleme Modu (ECB)"))
         elif name.endswith(".CERT_NONE"):
             self.ast_findings.append((node.lineno, "SSL/TLS Sertifika Doğrulaması Devre Dışı (CERT_NONE)"))
+        self.generic_visit(node)
+
+    def visit_Try(self, node: ast.Try):
+        if self.current_function:
+            auth_context = re.compile(
+                r"auth|authoriz|permission|access|admin|role|credential|owner|privilege",
+                re.IGNORECASE,
+            )
+            if auth_context.search(f"{self.current_function} {ast.unparse(node)}"):
+                for handler in node.handlers:
+                    for child in ast.walk(handler):
+                        if (
+                            isinstance(child, ast.Return)
+                            and isinstance(child.value, ast.Constant)
+                            and child.value.value is True
+                        ):
+                            self.ast_findings.append((
+                                child.lineno,
+                                "Fail-Open Yetkilendirme (Hata durumunda True döndürülüyor)",
+                            ))
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
@@ -1515,8 +1639,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 method = func_name.split(".")[-1]
                 url_index = 1 if method == "request" and len(node.args) > 1 else 0
                 url_arg = node.args[url_index] if len(node.args) > url_index else None
-            url_taint = self._taint_info(url_arg)
-            dynamic_url = url_taint is not None
+            dynamic_url = self._is_dynamic_url(url_arg)
             self._record_vulnerable_params(url_arg, "ssrf")
 
             if verify_disabled and dynamic_url:
@@ -2350,7 +2473,7 @@ def scan_directory(target_path: str) -> list[dict]:
                 if file_path.stat().st_size > MAX_TEXT_BYTES:
                     SCAN_STATS["skipped_large"].append(rel_path)
                     continue
-                content = file_path.read_text(encoding="utf-8", errors="ignore")
+                content, source_encoding = decode_source_bytes(file_path.read_bytes())
             except OSError:
                 continue
 
@@ -2380,6 +2503,7 @@ def scan_directory(target_path: str) -> list[dict]:
                     "issue": issue,
                     "code": lines[idx].strip()[:500] if idx < len(lines) else "",
                     "context": "\n".join(lines[start:end]),
+                    "encoding": source_encoding,
                 })
             continue
 
