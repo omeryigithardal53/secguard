@@ -89,6 +89,31 @@ def test_scan_skips_test_directories_unless_targeted_directly(tmp_path):
     )
 
 
+def test_python_scanner_ignores_comments_docstrings_and_static_string_calls(tmp_path):
+    source = textwrap.dedent(
+        '''
+        # password = "commentsecret"
+        def passive():
+            """password = "docsecret123"
+            eval(user_input)
+            """
+            eval("1 + 1")
+            subprocess.run("echo safe", shell=True)
+        '''
+    )
+    (tmp_path / "passive.py").write_text(source, encoding="utf-8")
+    (tmp_path / "active.py").write_text(
+        "def active(value):\n    eval(value)\n",
+        encoding="utf-8",
+    )
+
+    findings = scanner.scan_directory(str(tmp_path))
+
+    assert len(findings) == 1
+    assert findings[0]["file"] == "active.py"
+    assert "Tehlikeli Fonksiyon" in findings[0]["issue"]
+
+
 def test_validate_finding_response_preserves_disposable_finding_and_aligns_code():
     source = (PATCH_TESTS / "patch_me.py").read_text(encoding="utf-8").rstrip()
     context = "def inspect():\n" + textwrap.indent(source, "    ")
@@ -149,7 +174,7 @@ def test_scan_local_option_routes_analysis_to_local_mode(monkeypatch):
 @pytest.mark.parametrize(
     ("model_choice", "expected_model"),
     [
-        ("", "llama-3.1-8b-instant"),
+        ("", "meta-llama/llama-4-scout-17b-16e-instruct"),
         ("2", "llama-3.3-70b-versatile"),
     ],
 )
@@ -177,7 +202,7 @@ def test_groq_api_key_uses_fast_model_by_default(monkeypatch):
 
     detected = config.detect_provider_from_key("gsk_example_key")
 
-    assert detected["model"] == "llama-3.1-8b-instant"
+    assert detected["model"] == "meta-llama/llama-4-scout-17b-16e-instruct"
 
 
 def test_analyze_findings_batches_by_file_in_groups_of_eight_and_preserves_order(
@@ -213,11 +238,11 @@ def test_analyze_findings_batches_by_file_in_groups_of_eight_and_preserves_order
         return json.dumps([
             {
                 "index": item["index"],
-                "is_vulnerable": False,
-                "severity": "LOW",
+                "is_vulnerable": True,
+                "severity": "HIGH",
                 "title": item["code"],
-                "description": "safe",
-                "fix": "",
+                "description": "Potential issue.",
+                "fix": "Use a safe alternative.",
             }
             for item in items
         ])
@@ -244,11 +269,17 @@ def test_analyze_findings_batches_by_file_in_groups_of_eight_and_preserves_order
     results = ai_engine.analyze_findings(findings)
 
     assert worker_counts == [2]
-    assert len(requests) == 3
+    assert len(requests) == 2
+    request_batches = []
     for request in requests:
         batch_items = json.loads(request.split("İndeksli bulgular:\n", 1)[1])
         assert 1 <= len(batch_items) <= 8
-        assert request.count("SHARED_CONTEXT") == 1
+        assert request.count("SHARED_CONTEXT") == len(batch_items)
+        request_batches.append(batch_items)
+    assert any(
+        len({item["file"] for item in batch}) > 1
+        for batch in request_batches
+    )
     assert [result["title"] for result in results] == [
         finding["code"] for finding in findings
     ]
@@ -341,6 +372,100 @@ def test_missing_batch_index_falls_back_only_for_that_finding(monkeypatch):
 
     assert len(results) == 2
     assert fallbacks == [findings[1]]
+
+
+def test_cross_file_batch_has_bounded_labeled_windows_and_accepts_minimal_false(
+    tmp_path,
+    monkeypatch,
+):
+    requests = []
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "base_url": "https://cloud.example/v1",
+            "api_key": "cloud-key",
+            "model": "cloud-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
+
+    def complete(_client, _model, messages, **_kwargs):
+        user_content = messages[-1]["content"]
+        requests.append(user_content)
+        items = json.loads(user_content.split("İndeksli bulgular:\n", 1)[1])
+        return json.dumps([
+            {"index": item["index"], "is_vulnerable": False}
+            for item in items
+        ])
+
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+
+    findings = []
+    for filename in ("a.py", "b.py"):
+        source_path = tmp_path / filename
+        source_path.write_text(
+            "\n".join(f"line_{number}" for number in range(1, 22)),
+            encoding="utf-8",
+        )
+        findings.append({
+            "file": filename,
+            "abs_path": str(source_path),
+            "line": 11,
+            "issue": "test",
+            "code": "line_11",
+        })
+
+    large_path = tmp_path / "large.py"
+    large_path.write_text(
+        "\n".join(f"{number}: " + ("x" * 300) for number in range(1, 22)),
+        encoding="utf-8",
+    )
+    findings.append({
+        "file": "large.py",
+        "abs_path": str(large_path),
+        "line": 11,
+        "issue": "test",
+        "code": "large target",
+    })
+
+    results = ai_engine.analyze_findings(findings)
+
+    assert len(requests) == 2
+    context_sections = [
+        request.split("```\n", 1)[1].split("\n```", 1)[0]
+        for request in requests
+    ]
+    assert all(len(context) <= 2200 for context in context_sections)
+    cross_file_context = next(
+        context for context in context_sections if "[bulgu 0 | a.py:11]" in context
+    )
+    assert "[bulgu 1 | b.py:11]" in cross_file_context
+    assert "5: line_5" in cross_file_context
+    assert "17: line_17" in cross_file_context
+    assert "[bulgu 0 | large.py:11]" in next(
+        context for context in context_sections if "large.py:11" in context
+    )
+    assert all(result["is_vulnerable"] is False for result in results)
+
+
+def test_cloud_requests_use_soft_pacing(monkeypatch):
+    clock = [100.0]
+    delays = []
+    monkeypatch.setattr(ai_engine, "_last_cloud_request_at", 0.0)
+    monkeypatch.setattr(ai_engine.time, "monotonic", lambda: clock[0])
+
+    def advance_clock(delay):
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(ai_engine.time, "sleep", advance_clock)
+
+    ai_engine._pace_cloud_request()
+    ai_engine._pace_cloud_request()
+
+    assert delays == pytest.approx([0.35])
 
 
 def test_analyze_finding_local_uses_ollama_configuration(monkeypatch):
@@ -504,6 +629,7 @@ def test_analyze_finding_retries_429_using_retry_after(monkeypatch):
 
     monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
     monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: pytest.fail("No fallback expected"))
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
     monkeypatch.setattr(ai_engine.time, "sleep", delays.append)
 
     result = ai_engine.analyze_finding(
@@ -523,6 +649,7 @@ def test_long_groq_retry_after_switches_to_alternative_model(monkeypatch, capsys
     requested_models = []
     monkeypatch.setattr(ai_engine, "rate_limit_until", 0.0)
     monkeypatch.setattr(ai_engine, "_rate_limit_notice_until", 0.0)
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
     monkeypatch.setattr(
         ai_engine,
         "load_config",
@@ -566,7 +693,7 @@ def test_long_groq_retry_after_switches_to_alternative_model(monkeypatch, capsys
     assert result is not None
     assert requested_models == [
         "llama-3.1-8b-instant",
-        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "openai/gpt-oss-20b",
     ]
     assert capsys.readouterr().out.count("HTTP 429") == 1
 
@@ -584,6 +711,7 @@ def test_parallel_429_responses_share_one_cooldown_notice(monkeypatch, capsys):
     attempts = 0
     monkeypatch.setattr(ai_engine, "rate_limit_until", 0.0)
     monkeypatch.setattr(ai_engine, "_rate_limit_notice_until", 0.0)
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
     monkeypatch.setattr(
         ai_engine,
         "load_config",
@@ -623,8 +751,14 @@ def test_parallel_429_responses_share_one_cooldown_notice(monkeypatch, capsys):
     monkeypatch.setattr(ai_engine.time, "sleep", synchronized_sleep)
 
     results = ai_engine.analyze_findings([
-        {"file": "a.py", "line": 1, "issue": "test", "code": ""},
-        {"file": "b.py", "line": 1, "issue": "test", "code": ""},
+        {
+            "file": filename,
+            "line": 1,
+            "issue": "test",
+            "code": "",
+            "context": "\n".join(["x" * 300 for _ in range(13)]),
+        }
+        for filename in ("a.py", "b.py")
     ])
 
     assert len(results) == 2
@@ -723,6 +857,7 @@ def test_cloud_429_without_ollama_shows_optional_local_command(monkeypatch, caps
 
     monkeypatch.setattr(ai_engine, "_call_chat_completion", fail_with_rate_limit)
     monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: False)
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
     monkeypatch.setattr(ai_engine.time, "sleep", delays.append)
 
     with pytest.raises(RuntimeError) as error:
@@ -781,6 +916,7 @@ def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
         lambda client, model, messages, **_kwargs: complete(client, model, messages),
     )
     monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: True)
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
     monkeypatch.setattr(ai_engine.time, "sleep", delays.append)
     monkeypatch.setattr(
         ai_engine.httpx,

@@ -41,13 +41,13 @@ def config(
     if not model and detected["provider"] == "groq":
         model_choice = typer.prompt(
             "Groq modeli seçin: 1) Hızlı analiz "
-            "(llama-3.1-8b-instant), 2) Derin analiz "
+            "(meta-llama/llama-4-scout-17b-16e-instruct), 2) Derin analiz "
             "(llama-3.3-70b-versatile)",
             default="1",
             show_default=True,
         )
         groq_models = {
-            "1": "llama-3.1-8b-instant",
+            "1": "meta-llama/llama-4-scout-17b-16e-instruct",
             "2": "llama-3.3-70b-versatile",
         }
         if model_choice not in groq_models:

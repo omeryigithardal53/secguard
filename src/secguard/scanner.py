@@ -1,7 +1,9 @@
 import ast
+import io
 import math
 import re
 import struct
+import tokenize
 import zipfile
 from pathlib import Path
 
@@ -649,7 +651,10 @@ def _python_rule_definition_lines(content: str) -> set[int]:
         tree = ast.parse(content)
     except (SyntaxError, ValueError, RecursionError):
         return set()
+    return _python_rule_definition_lines_from_tree(tree)
 
+
+def _python_rule_definition_lines_from_tree(tree: ast.AST) -> set[int]:
     def assigned_names(target: ast.AST) -> list[str]:
         if isinstance(target, ast.Name):
             return [target.id]
@@ -686,6 +691,59 @@ def _python_rule_definition_lines(content: str) -> set[int]:
                 range(node.lineno, getattr(node, "end_lineno", node.lineno) + 1)
             )
     return ignored_lines
+
+
+def _python_rule_scan_lines(content: str) -> list[str]:
+    lines = content.splitlines()
+    masked = list(lines)
+
+    def blank_span(start: tuple[int, int], end: tuple[int, int]) -> None:
+        start_row, start_column = start
+        end_row, end_column = end
+        for row in range(start_row, end_row + 1):
+            if not 1 <= row <= len(masked):
+                continue
+            line = masked[row - 1]
+            left = start_column if row == start_row else 0
+            right = end_column if row == end_row else len(line)
+            right = min(right, len(line))
+            masked[row - 1] = line[:left] + (" " * max(0, right - left)) + line[right:]
+
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(content).readline):
+            if token.type == tokenize.COMMENT:
+                blank_span(token.start, token.end)
+    except (IndentationError, tokenize.TokenError):
+        pass
+
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError, RecursionError):
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if not node.body:
+                continue
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                value = first.value
+                blank_span(
+                    (value.lineno, value.col_offset),
+                    (value.end_lineno, value.end_col_offset),
+                )
+
+    for line_number in (
+        _python_rule_definition_lines_from_tree(tree) if tree is not None else set()
+    ):
+        if 1 <= line_number <= len(masked):
+            masked[line_number - 1] = ""
+    return masked
 
 
 def _apply_known_secrets(lines: list[str], line_issues: dict[int, str]) -> None:
@@ -1124,6 +1182,13 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             return f"{parent}.{node.attr}" if parent else node.attr
         return ""
 
+    @staticmethod
+    def _is_constant_string(node: ast.AST | None) -> bool:
+        return (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+        )
+
     def _contains_sql(self, node: ast.AST) -> bool:
         for child in ast.walk(node):
             if isinstance(child, ast.Constant) and isinstance(child.value, str):
@@ -1294,8 +1359,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             "pickle.loads", "pickle.load", "marshal.loads", "marshal.load",
             "yaml.unsafe_load", "dill.loads", "dill.load", "shelve.open", "cPickle.loads",
         }
-        if func_name in dangerous_funcs:
-            command_arg = node.args[0] if node.args else None
+        command_arg = node.args[0] if node.args else None
+        if func_name in dangerous_funcs and not self._is_constant_string(command_arg):
             command_taint = self._taint_info(command_arg) if func_name == "os.system" else None
             if func_name == "os.system":
                 self._record_vulnerable_params(command_arg, "command")
@@ -1455,13 +1520,14 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                         (arg.value for arg in node.keywords if arg.arg in {"args", "cmd", "command"}),
                         None,
                     )
-                    command_taint = self._taint_info(command_arg)
-                    self._record_vulnerable_params(command_arg, "command")
-                    source_suffix = f"; kaynak satır {command_taint[0]}" if command_taint else ""
-                    self.ast_findings.append((
-                        node.lineno,
-                        f"Command Injection Riski ({func_name} shell=True{source_suffix})",
-                    ))
+                    if not self._is_constant_string(command_arg):
+                        command_taint = self._taint_info(command_arg)
+                        self._record_vulnerable_params(command_arg, "command")
+                        source_suffix = f"; kaynak satır {command_taint[0]}" if command_taint else ""
+                        self.ast_findings.append((
+                            node.lineno,
+                            f"Command Injection Riski ({func_name} shell=True{source_suffix})",
+                        ))
 
         self.generic_visit(node)
 
@@ -1838,12 +1904,7 @@ def _scan_text_content(
     parse_ok = True
     rule_scan_lines = lines
     if ext == ".py":
-        ignored_rule_lines = _python_rule_definition_lines(content)
-        if ignored_rule_lines:
-            rule_scan_lines = [
-                "" if line_number in ignored_rule_lines else line
-                for line_number, line in enumerate(lines, start=1)
-            ]
+        rule_scan_lines = _python_rule_scan_lines(content)
 
     _apply_known_secrets(rule_scan_lines, line_issues)
 
@@ -1855,7 +1916,13 @@ def _scan_text_content(
             line_issues.setdefault(lineno, issue)
         py_rules = [
             r for r in PY_FALLBACK_RULES
-            if not (parse_ok and "SQL Injection" in r[0])
+            if not (
+                parse_ok
+                and (
+                    "SQL Injection" in r[0]
+                    or r[0] == "Tehlikeli Kod / Komut Çalıştırma"
+                )
+            )
         ]
         _apply_rules(rule_scan_lines, py_rules, ext, line_issues)
     elif ext in JS_EXTENSIONS:

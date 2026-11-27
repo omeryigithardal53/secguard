@@ -17,57 +17,23 @@ LOCAL_API_KEY = "ollama"
 LOCAL_TAGS_URL = "http://localhost:11434/api/tags"
 DEFAULT_LOCAL_MODEL = "qwen2.5-coder:3b"
 GROQ_ALTERNATIVE_MODELS = (
-    "meta-llama/llama-4-scout-17b-16e-instruct",
     "openai/gpt-oss-20b",
     "qwen/qwen3-32b",
 )
+MIN_CLOUD_REQUEST_INTERVAL = 0.35
 rate_limit_until = 0.0
 _rate_limit_lock = threading.Lock()
 _rate_limit_notice_until = 0.0
+_last_cloud_request_at = 0.0
+_cloud_pacing_lock = threading.Lock()
 
 SYSTEM_PROMPT = """
-Sen kıdemli bir Uygulama Güvenliği (AppSec) uzmanısın. Sana verilen şüpheli kod bloğunu ve dosya bağlamını analiz et.
-
-TEMEL KARAR KURALLARI:
-1. YALNIZCA belirtilen 'Hedef Satır' üzerindeki bulgunun gerçekten istismar edilebilir bir güvenlik açığı olup olmadığını belirle (komşu satırları kendi bulgularına bırak, tekrar açıklama).
-2. DOSYA ADI VE YORUM BAĞIŞIKLIĞI (KRİTİK): Dosya yolunda 'test', 'patch_tests', 'vulnerable', 'sample' geçmesi veya kodda '# Disposable patch test', '# Intentionally unsafe', '# TODO' gibi yorumlar bulunması zafiyeti GEÇERSİZ KILMAZ. Koddaki çalıştırılabilir mantık zafiyetliyse KESİNLİKLE "is_vulnerable": true döndür.
-3. Yalnızca kod gerçekten güvenli yazılmışsa (parametreli SQL sorgusu, .resolve().is_relative_to() / .parents ile yol doğrulaması, os.getenv() ile ortam değişkeni okuma veya yorum/string içi pasif metin) "is_vulnerable": false döndür.
-4. JSON/yapılandırma dosyalarında debug=true, devre dışı TLS doğrulaması ve wildcard CORS ('*') ayarlarını raporla; güvenli karşılıklarını (debug=false vb.) temiz say.
-5. Yetkilendirme politikası belirsiz OR tabanlı erişim kontrollerinde kesin istismar yerine "MEDIUM" seviyesinde bağlama bağlı inceleme bulgusu bildir.
-
-DİL UYUMLULUĞU (KRİTİK):
-- Sana bildirilen 'Programlama Dili'ne %100 sadık kal.
-- JavaScript/Node.js dosyalarında ASLA Python modülleri ('ipaddress', 'os.environ', 'ast', 'subprocess') kullanma; yalnızca Node.js yerleşik modüllerini ('child_process', 'path', 'url') ve mevcut proje yapısını kullan.
-- Python dosyalarında yalnızca Python standart kütüphanesi veya mevcut paketleri kullan.
-
-Yama (fixed_code) üretirken şu kurallara KESİNLİKLE uy:
-- BAĞLANTILI SATIRLARI BİRLİKTE GÜNCELLE: Bir sorgu veya değişken değiştiğinde onu kullanan alt satırı da aynı bloğa dahil et; yarım yama bırakma.
-- İŞLEVSELLİĞİ KORU VE DOS'U ÖNLE: Fonksiyonun görevini silip sabit hata (örn. 400 Invalid request) döndürme.
-  * Python 'eval' için: 'ast.parse(..., mode="eval")' ile yalnızca 'int'/'float' ve (+, -, *, /) operatörlerine izin ver ('**' ve 'str' YASAK).
-  * JavaScript 'eval' için: Girdi uzunluğunu sınırla (<= 100), yalnızca rakamlar, boşluk, parantezler ve (+, -, *, /, %) operatörlerine izin veren güvenli bir matematiksel ifade değerlendiricisi yaz.
-- GİZLİ ANAHTARLAR: Python'da 'os.environ["DEGISKEN"]'; Node.js'te 'process.env.DEGISKEN' (yoksa hata fırlatacak şekilde) kullan.
-- KOMUT ENJEKSİYONU:
-  * Python'da 'subprocess' liste formu ('shell=False') ve girdi doğrulaması (IP bekleniyorsa 'ipaddress.ip_address(...)', dosya/argüman ise güvenli karakter kontrolü) kullan.
-  * Node.js'te 'execFile' (argüman dizisiyle) ve domain/girdi için '/^(?!-)[A-Za-z0-9.-]{1,253}$/.test(...)' doğrulaması kullan.
-- WEB VE DOSYA ZAFİYETLERİ:
-  * XSS: Kullanıcı girdisini HTML'e basmadan önce HTML karakterlerini (&, <, >, ", ') kaçış karakterlerine çevir.
-  * Path Traversal: Flask rotalarında 'send_from_directory' + 'secure_filename'; standart Python 'pathlib.Path' kodlarında 'Path(name).name' ve '(base / safe_name).resolve().is_relative_to(base.resolve())' kullan; Node.js'te 'path.resolve' ile hedef yolun izin verilen klasör içinde kaldığını doğrula.
-  * Prototype Pollution (JS): '__proto__', 'constructor', 'prototype' anahtarlarını reddet ve 'Object.prototype.hasOwnProperty.call(source, key)' kontrolü ekle.
-  * JWT (JS): 'jwt.decode' yerine 'jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] })' kullan; herkese açık token endpoint'inde sabit 'admin: true' yetkisini kaldır.
-  * SSRF: Python'da 'urlparse' + 'socket.gethostbyname' + 'ipaddress' özel IP kontrolü + 'allow_redirects=False'.
-  * Open Redirect: Python'da 'urlparse' + göreli yol kontrolü ('nxt.startswith("/")', 'not nxt.startswith("//")', '"\\\\" not in nxt'); Node.js'te 'nxt.startsWith("/") && !nxt.startsWith("//") && !nxt.includes("\\\\")'.
-  * Sunucu Dinleme: '0.0.0.0' yerine '127.0.0.1' kullan.
-- Yorum satırlarını kısa, tek satır ve 75 karakteri geçmeyecek şekilde yaz.
-
-Yanıtını SADECE aşağıdaki JSON formatında ver, başka hiçbir metin ekleme:
-{
-  "is_vulnerable": true veya false,
-  "severity": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
-  "cwe": "CWE-89 gibi ilgili CWE kodu",
-  "explanation": "Zafiyetin neden tehlikeli olduğunun kısa Türkçe açıklaması",
-  "vulnerable_code": "Verilen kod bağlamından birebir aynı boşluk/girintilerle alınan zafiyetli satır veya blok",
-  "fixed_code": "vulnerable_code yerine doğrudan yazılacak güvenli ve işlevi koruyan kod (aynı girinti seviyesinde)"
-}
+Uygulama güvenliği uzmanı olarak yalnızca belirtilen adayı ve çalıştırılabilir kodu değerlendir.
+Yorumlar ve pasif metin zafiyet değildir; verilen programlama diline sadık kal.
+Güvenliyse yalnızca {"is_vulnerable": false} döndür.
+Zafiyet varsa yalnızca JSON döndür: is_vulnerable, severity, cwe, explanation,
+vulnerable_code ve işlevi koruyan fixed_code alanlarını kullan. Açıklama Türkçe
+ve kısa olsun; vulnerable_code kaynakla birebir eşleşsin.
 """
 
 WEB_SYSTEM_PROMPT = """
@@ -84,17 +50,13 @@ Yanıtını SADECE aşağıdaki JSON formatında ver:
 }
 """
 
-BATCH_SYSTEM_PROMPT = SYSTEM_PROMPT.split(
-    "\nYanıtını SADECE aşağıdaki JSON formatında ver, başka hiçbir metin ekleme:",
-    1,
-)[0] + """
-Bu istek için yalnızca JSON dizisi döndür; her girdi için tam olarak şu alanları kullan:
-{"index": 0, "is_vulnerable": true, "severity": "HIGH",
- "title": "...", "description": "...", "fix": "..."}
-Her girdi için yalnızca bir nesne üret ve verilen index değerini aynen koru.
-is_vulnerable boolean; severity CRITICAL, HIGH, MEDIUM veya LOW olmalı.
-Gerçek güvenlik açığı yoksa is_vulnerable false, fix boş string olmalı.
-Yanıtı Türkçe ver. JSON dışında açıklama ekleme.
+BATCH_SYSTEM_PROMPT = """
+Adayları ayrı ayrı değerlendir; yalnızca JSON dizisi döndür.
+Güvenli aday için tam olarak {"index": 0, "is_vulnerable": false} üret.
+Zafiyet için {"index": 0, "is_vulnerable": true, "severity": "HIGH",
+"title": "...", "description": "...", "fix": "..."} alanlarını üret.
+description Türkçe ve en fazla iki cümle olsun. Index'i koru; JSON dışında
+açıklama ekleme.
 """
 
 
@@ -355,6 +317,14 @@ def _validate_with_feedback(
     if type(result.get("is_vulnerable")) is not bool:
         return None, "'is_vulnerable' alanı boolean (true/false) olmalı."
 
+    if not result["is_vulnerable"]:
+        result.setdefault("severity", "LOW")
+        result.setdefault("explanation", "")
+        result.setdefault("vulnerable_code", "")
+        result.setdefault("fixed_code", "")
+        result.setdefault("cwe", "")
+        return result, ""
+
     severity = result.get("severity")
     if not isinstance(severity, str) or severity.upper() not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
         return None, "'severity' alanı CRITICAL, HIGH, MEDIUM veya LOW olmalı."
@@ -462,6 +432,17 @@ def _wait_for_shared_rate_limit() -> None:
             if rate_limit_until == cooldown_until:
                 rate_limit_until = 0.0
                 return
+
+
+def _pace_cloud_request() -> None:
+    global _last_cloud_request_at
+    with _cloud_pacing_lock:
+        now = time.monotonic()
+        delay = _last_cloud_request_at + MIN_CLOUD_REQUEST_INTERVAL - now
+        if delay > 0:
+            time.sleep(delay)
+            now = time.monotonic()
+        _last_cloud_request_at = now
 
 
 def _schedule_shared_rate_limit(delay: float) -> tuple[float, bool]:
@@ -593,6 +574,8 @@ def _completion_requester(cfg: dict, local: bool):
             try:
                 if not state["using_local"]:
                     _wait_for_shared_rate_limit()
+                    _pace_cloud_request()
+                    _wait_for_shared_rate_limit()
                 return _call_chat_completion(
                     state["client"],
                     state["model"],
@@ -609,7 +592,7 @@ def _completion_requester(cfg: dict, local: bool):
                     delay = _retry_after_seconds(error)
                     if delay is None:
                         delay = 2 ** (attempt + 1)
-                    if delay > 5 and attempt < 3 and _uses_groq(cfg):
+                    if attempt < 3 and _uses_groq(cfg):
                         alternative = next(
                             (
                                 candidate
@@ -728,7 +711,69 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
     return retry_result
 
 
-def _analyze_finding_batch(findings: list[dict], local: bool = False) -> list[dict | None]:
+def _read_finding_code_window(finding: dict) -> str:
+    try:
+        target_line = max(1, int(finding.get("line", 1)))
+    except (TypeError, ValueError):
+        target_line = 1
+
+    context = str(finding.get("context", "")).splitlines()
+    if context:
+        first_line = max(1, target_line - 6)
+        return "\n".join(
+            f"{first_line + offset}: {line[:300]}"
+            for offset, line in enumerate(context[:13])
+        )
+
+    abs_path = finding.get("abs_path")
+    if abs_path and not finding.get("is_binary"):
+        start_line = max(1, target_line - 6)
+        end_line = target_line + 6
+        try:
+            window = []
+            with Path(abs_path).open("r", encoding="utf-8", errors="ignore") as source_file:
+                for line_number, raw_line in enumerate(source_file, start=1):
+                    if start_line <= line_number <= end_line:
+                        window.append(f"{line_number}: {raw_line.rstrip()[:300]}")
+                    if line_number >= end_line:
+                        break
+            if window:
+                return "\n".join(window)
+        except OSError:
+            pass
+
+    return str(finding.get("code", ""))[:300]
+
+
+def _batch_context_header(index: int, finding: dict) -> str:
+    return f"[bulgu {index} | {finding.get('file', '')}:{finding.get('line', 1)}]"
+
+
+def _batch_context_size(findings: list[dict], windows: list[str]) -> int:
+    return sum(
+        len(_batch_context_header(index, finding)) + len(window) + 1
+        for index, (finding, window) in enumerate(zip(findings, windows))
+    ) + max(0, len(findings) - 1) * 2
+
+
+def _render_batch_context(findings: list[dict], windows: list[str]) -> str:
+    blocks = []
+    remaining = 2200
+    for index, (finding, window) in enumerate(zip(findings, windows)):
+        separator = "\n\n" if blocks else ""
+        header = _batch_context_header(index, finding)
+        available = max(0, remaining - len(separator) - len(header) - 1)
+        block = f"{header}\n{window[:available]}"
+        blocks.append(block)
+        remaining -= len(separator) + len(block)
+    return "\n\n".join(blocks)
+
+
+def _analyze_finding_batch(
+    findings: list[dict],
+    local: bool = False,
+    context_windows: list[str] | None = None,
+) -> list[dict | None]:
     if local:
         return [analyze_finding(finding, local=True) for finding in findings]
 
@@ -737,31 +782,24 @@ def _analyze_finding_batch(findings: list[dict], local: bool = False) -> list[di
         raise RuntimeError("Yapay zeka ayarları bulunamadı. Önce 'secguard config' komutunu çalıştırın.")
     request_completion, state = _completion_requester(cfg, local=False)
 
-    shared_context = _read_source_excerpt_for_findings(findings)
-    if not shared_context:
-        context_blocks = []
-        seen_contexts = set()
-        for finding in findings:
-            context = str(finding.get("context", "")).strip()
-            if context and context not in seen_contexts:
-                context_blocks.append(context)
-                seen_contexts.add(context)
-        shared_context = "\n\n---\n\n".join(context_blocks)[:1800]
+    if context_windows is None:
+        context_windows = [_read_finding_code_window(finding) for finding in findings]
+    labeled_context = _render_batch_context(findings, context_windows)
 
     batch_items = [
         {
             "index": index,
+            "file": finding.get("file", ""),
             "line": finding.get("line"),
+            "language": _detect_language(finding.get("file", "")),
             "issue": finding.get("issue", ""),
             "code": finding.get("code", ""),
         }
         for index, finding in enumerate(findings)
     ]
     user_content = (
-        f"Dosya: {findings[0].get('file', '')}\n"
-        f"Programlama Dili: {_detect_language(findings[0].get('file', ''))}\n"
-        "Ortak dosya bağlamı (yalnızca bir kez):\n"
-        f"```\n{shared_context}\n```\n"
+        "Kod pencereleri (en fazla 2200 karakter):\n"
+        f"```\n{labeled_context}\n```\n"
         "İndeksli bulgular:\n"
         f"{json.dumps(batch_items, ensure_ascii=False)}"
     )
@@ -780,12 +818,26 @@ def _analyze_finding_batch(findings: list[dict], local: bool = False) -> list[di
             if type(index) is not int or not 0 <= index < len(findings):
                 continue
             is_vulnerable = result.get("is_vulnerable")
+            if is_vulnerable is False:
+                if index not in indexed_results:
+                    indexed_results[index] = {
+                        "index": index,
+                        "is_vulnerable": False,
+                        "severity": "LOW",
+                        "title": "",
+                        "explanation": "",
+                        "vulnerable_code": "",
+                        "fixed_code": "",
+                        "cwe": "",
+                    }
+                continue
+
             severity = result.get("severity")
             title = result.get("title")
             description = result.get("description")
             fix = result.get("fix")
             if (
-                type(is_vulnerable) is not bool
+                is_vulnerable is not True
                 or not isinstance(severity, str)
                 or severity.upper() not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
                 or not all(isinstance(value, str) for value in (title, description, fix))
@@ -814,28 +866,38 @@ def _analyze_finding_batch(findings: list[dict], local: bool = False) -> list[di
 
 
 def analyze_findings(findings: list[dict], local: bool = False) -> list[dict | None]:
-    """Analyze file-grouped findings in bounded batches while preserving order."""
+    """Analyze findings in bounded cross-file batches while preserving order."""
     if not findings:
         return []
 
-    grouped = {}
-    for finding_index, finding in enumerate(findings):
-        grouped.setdefault(finding.get("file", ""), []).append((finding_index, finding))
-
-    batches = []
-    for file_findings in grouped.values():
-        for start in range(0, len(file_findings), 8):
-            batch = file_findings[start : start + 8]
-            batches.append((
-                [index for index, _ in batch],
-                [finding for _, finding in batch],
-            ))
+    context_windows = [_read_finding_code_window(finding) for finding in findings]
+    batch_indexes = []
+    current = []
+    for index, finding in enumerate(findings):
+        candidate = [*current, index]
+        candidate_findings = [findings[item] for item in candidate]
+        candidate_windows = [context_windows[item] for item in candidate]
+        if current and (
+            len(candidate) > 8
+            or _batch_context_size(candidate_findings, candidate_windows) > 2200
+        ):
+            batch_indexes.append(current)
+            current = [index]
+        else:
+            current = candidate
+    if current:
+        batch_indexes.append(current)
 
     results: list[dict | None] = [None] * len(findings)
     with ThreadPoolExecutor(max_workers=1 if local else 2) as executor:
         futures = {
-            executor.submit(_analyze_finding_batch, batch, local): indexes
-            for indexes, batch in batches
+            executor.submit(
+                _analyze_finding_batch,
+                [findings[index] for index in indexes],
+                local,
+                [context_windows[index] for index in indexes],
+            ): indexes
+            for indexes in batch_indexes
         }
         for future in as_completed(futures):
             indexes = futures[future]
