@@ -108,6 +108,7 @@ def test_scan_local_option_routes_analysis_to_local_mode(monkeypatch):
     finding = {"file": "example.py", "line": 1, "issue": "test"}
     calls = []
     monkeypatch.setattr(cli, "scan_directory", lambda _: [finding])
+    monkeypatch.setattr(cli, "scan_dependencies", lambda _: [])
     monkeypatch.setattr(cli, "load_config", lambda: None)
     monkeypatch.setattr(
         cli,

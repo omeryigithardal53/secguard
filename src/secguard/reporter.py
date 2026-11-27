@@ -42,16 +42,17 @@ def _patch_diff(finding: dict) -> str:
 
 def render_markdown_report(findings: list[dict]) -> str:
     counts = _severity_counts(findings)
+    unknown_count = len(findings) - sum(counts.values())
     lines = [
         "# SecGuard Güvenlik Raporu",
         "",
         f"Toplam doğrulanmış bulgu: **{len(findings)}**",
         "",
-        "| Toplam | Kritik | Yüksek | Orta | Düşük |",
-        "| ---: | ---: | ---: | ---: | ---: |",
+        "| Toplam | Kritik | Yüksek | Orta | Düşük | Belirsiz |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: |",
         (
             f"| {len(findings)} | {counts['CRITICAL']} | {counts['HIGH']} | "
-            f"{counts['MEDIUM']} | {counts['LOW']} |"
+            f"{counts['MEDIUM']} | {counts['LOW']} | {unknown_count} |"
         ),
     ]
 
@@ -109,6 +110,8 @@ def _sarif_rule(finding: dict, rule_id: str) -> dict:
 def _sarif_result(finding: dict, rule_id: str) -> dict:
     severity = str(finding.get("severity", "LOW")).upper()
     file_path = str(finding.get("file", "unknown"))
+    issue = str(finding.get("issue", ""))
+    explanation = str(finding.get("explanation", issue))
     line_number = finding.get("line", 1)
     try:
         line_number = max(1, int(line_number))
@@ -118,7 +121,9 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
     result = {
         "ruleId": rule_id,
         "level": SARIF_LEVELS.get(severity, "warning"),
-        "message": {"text": str(finding.get("explanation", finding.get("issue", "")))},
+        "message": {
+            "text": f"{issue}. {explanation}" if finding.get("is_dependency") else explanation
+        },
         "locations": [{
             "physicalLocation": {
                 "artifactLocation": {"uri": file_path.replace("\\", "/")},
@@ -126,9 +131,15 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
             },
         }],
     }
+    properties = {}
     cwe = finding.get("cwe")
     if cwe:
-        result["properties"] = {"cwe": str(cwe)}
+        properties["cwe"] = str(cwe)
+    vulnerability_ids = finding.get("vulnerability_ids")
+    if isinstance(vulnerability_ids, list) and vulnerability_ids:
+        properties["vulnerabilityIds"] = vulnerability_ids
+    if properties:
+        result["properties"] = properties
 
     vulnerable = str(finding.get("vulnerable_code", ""))
     fixed = str(finding.get("fixed_code", ""))

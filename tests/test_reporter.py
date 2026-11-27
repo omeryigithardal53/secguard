@@ -36,7 +36,7 @@ def test_markdown_report_has_summary_finding_details_and_patch_diff():
     report = render_markdown_report(findings)
 
     assert "Toplam doğrulanmış bulgu: **2**" in report
-    assert "| 2 | 0 | 1 | 0 | 1 |" in report
+    assert "| 2 | 0 | 1 | 0 | 1 | 0 |" in report
     assert "`src/db.py:12`" in report
     assert "CWE-89" in report
     assert "Kullanıcı girdisi sorgu metnine ekleniyor." in report
@@ -72,6 +72,7 @@ def test_sarif_report_is_valid_json_with_sarif_2_1_structure():
 def test_scan_writes_utf8_markdown_report_to_output_path(tmp_path, monkeypatch):
     output = tmp_path / "report.md"
     monkeypatch.setattr(cli, "scan_directory", lambda _: [_finding()])
+    monkeypatch.setattr(cli, "scan_dependencies", lambda _: [])
     monkeypatch.setattr(cli, "load_config", lambda: {"configured": True})
     monkeypatch.setattr(
         cli,
@@ -99,6 +100,7 @@ def test_scan_writes_utf8_markdown_report_to_output_path(tmp_path, monkeypatch):
 
 def test_scan_prints_clean_sarif_json_without_progress_noise(monkeypatch):
     monkeypatch.setattr(cli, "scan_directory", lambda _: [_finding()])
+    monkeypatch.setattr(cli, "scan_dependencies", lambda _: [])
     monkeypatch.setattr(cli, "load_config", lambda: {"configured": True})
     monkeypatch.setattr(
         cli,
