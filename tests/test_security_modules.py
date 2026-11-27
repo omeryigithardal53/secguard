@@ -3,6 +3,7 @@ import shutil
 import textwrap
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from secguard import ai_engine, cli, patcher, scanner
@@ -135,7 +136,7 @@ def test_analyze_finding_local_uses_ollama_configuration(monkeypatch):
     monkeypatch.setattr(
         ai_engine,
         "_call_chat_completion",
-        lambda _client, model, _messages: requested_models.append(model) or json.dumps({
+        lambda _client, model, _messages, **_kwargs: requested_models.append(model) or json.dumps({
             "is_vulnerable": False,
             "severity": "LOW",
             "explanation": "",
@@ -155,6 +156,142 @@ def test_analyze_finding_local_uses_ollama_configuration(monkeypatch):
         "api_key": "ollama",
     }]
     assert requested_models == ["custom-ollama-model"]
+
+
+def test_analyze_finding_local_auto_selects_qwen_model_from_ollama_tags(monkeypatch, capsys):
+    class TagsResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {
+                "models": [
+                    {"name": "llama3.2:latest"},
+                    {"name": "qwen2.5-coder:3b"},
+                    {"name": "qwen2.5-coder:7b"},
+                ]
+            }
+
+    requested_models = []
+    monkeypatch.delenv("SECGUARD_LOCAL_MODEL", raising=False)
+    monkeypatch.setattr(ai_engine.httpx, "get", lambda _url, timeout: TagsResponse())
+    monkeypatch.setattr(ai_engine, "load_config", lambda: None)
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        ai_engine,
+        "_call_chat_completion",
+        lambda _client, model, _messages, **_kwargs: requested_models.append(model) or json.dumps({
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "explanation": "",
+            "vulnerable_code": "",
+            "fixed_code": "",
+        }),
+    )
+
+    result = ai_engine.analyze_finding(
+        {"file": "example.py", "context": "", "issue": "test", "line": 1, "code": ""},
+        local=True,
+    )
+
+    assert result is not None
+    assert requested_models == ["qwen2.5-coder:3b"]
+    assert "Ollama modeli otomatik seçildi: qwen2.5-coder:3b" in capsys.readouterr().out
+
+
+def test_local_completion_uses_long_timeout_and_limited_tokens():
+    requests = []
+
+    class Completions:
+        @staticmethod
+        def create(**kwargs):
+            requests.append(kwargs)
+            return type("Response", (), {
+                "choices": [type("Choice", (), {
+                    "message": type("Message", (), {"content": "ok"})()
+                })()]
+            })()
+
+    client = type("Client", (), {
+        "chat": type("Chat", (), {"completions": Completions()})()
+    })()
+
+    assert ai_engine._call_chat_completion(client, "local-model", [], local=True) == "ok"
+    assert requests == [{
+        "model": "local-model",
+        "messages": [],
+        "temperature": 0.1,
+        "max_tokens": 512,
+        "timeout": 120.0,
+        "response_format": {"type": "json_object"},
+    }]
+
+
+def test_cloud_success_does_not_probe_ollama(monkeypatch):
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "base_url": "https://cloud.example/v1",
+            "api_key": "cloud-key",
+            "model": "cloud-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+    monkeypatch.setattr(
+        ai_engine,
+        "_call_chat_completion",
+        lambda *_args, **_kwargs: json.dumps({
+            "is_vulnerable": False,
+            "severity": "LOW",
+            "explanation": "",
+            "vulnerable_code": "",
+            "fixed_code": "",
+        }),
+    )
+    monkeypatch.setattr(
+        ai_engine,
+        "_ollama_is_available",
+        lambda: pytest.fail("Cloud success must not probe Ollama"),
+    )
+
+    result = ai_engine.analyze_finding(
+        {"file": "example.py", "context": "", "issue": "test", "line": 1, "code": ""}
+    )
+
+    assert result is not None
+    assert result["is_vulnerable"] is False
+
+
+def test_cloud_429_without_ollama_shows_optional_local_command(monkeypatch, capsys):
+    class RateLimitError(Exception):
+        status_code = 429
+
+    monkeypatch.setattr(
+        ai_engine,
+        "load_config",
+        lambda: {
+            "base_url": "https://cloud.example/v1",
+            "api_key": "cloud-key",
+            "model": "cloud-model",
+        },
+    )
+    monkeypatch.setattr(ai_engine, "OpenAI", lambda **_kwargs: object())
+
+    def fail_with_rate_limit(*_args, **_kwargs):
+        raise RateLimitError()
+
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", fail_with_rate_limit)
+    monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: False)
+
+    with pytest.raises(RuntimeError) as error:
+        ai_engine.analyze_finding(
+            {"file": "example.py", "context": "", "issue": "test", "line": 1, "code": ""}
+        )
+
+    assert "Bulut AI isteği başarısız oldu (HTTP 429)" in str(error.value)
+    assert "`secguard scan . --local`" in str(error.value)
+    assert "Ollama" not in capsys.readouterr().out
 
 
 def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
@@ -194,8 +331,20 @@ def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
         },
     )
     monkeypatch.setattr(ai_engine, "OpenAI", create_client)
-    monkeypatch.setattr(ai_engine, "_call_chat_completion", complete)
+    monkeypatch.setattr(
+        ai_engine,
+        "_call_chat_completion",
+        lambda client, model, messages, **_kwargs: complete(client, model, messages),
+    )
     monkeypatch.setattr(ai_engine, "_ollama_is_available", lambda: True)
+    monkeypatch.setattr(
+        ai_engine.httpx,
+        "get",
+        lambda _url, timeout: type("TagsResponse", (), {
+            "status_code": 200,
+            "json": staticmethod(lambda: {"models": [{"name": "qwen2.5-coder:3b"}]}),
+        })(),
+    )
     monkeypatch.delenv("SECGUARD_LOCAL_MODEL", raising=False)
 
     result = ai_engine.analyze_finding(
@@ -207,5 +356,5 @@ def test_analyze_finding_falls_back_to_ollama_on_429(monkeypatch, capsys):
         {"base_url": "https://cloud.example/v1", "api_key": "cloud-key"},
         {"base_url": "http://localhost:11434/v1", "api_key": "ollama"},
     ]
-    assert requested_models == ["cloud-model", "qwen2.5-coder:7b"]
+    assert requested_models == ["cloud-model", "qwen2.5-coder:3b"]
     assert "yerel Ollama modeline aktarılıyor" in capsys.readouterr().out

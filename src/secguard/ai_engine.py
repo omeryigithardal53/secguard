@@ -9,7 +9,8 @@ from secguard.config import load_config
 
 LOCAL_BASE_URL = "http://localhost:11434/v1"
 LOCAL_API_KEY = "ollama"
-DEFAULT_LOCAL_MODEL = "qwen2.5-coder:7b"
+LOCAL_TAGS_URL = "http://localhost:11434/api/tags"
+DEFAULT_LOCAL_MODEL = "qwen2.5-coder:3b"
 
 SYSTEM_PROMPT = """
 Sen kıdemli bir Uygulama Güvenliği (AppSec) uzmanısın. Sana verilen şüpheli kod bloğunu ve dosya bağlamını analiz et.
@@ -226,21 +227,33 @@ def _validate_finding_response(raw_text: str, context: str) -> dict | None:
     return result
 
 
-def _call_chat_completion(client: OpenAI, model: str, messages: list[dict]) -> str:
+def _call_chat_completion(
+    client: OpenAI,
+    model: str,
+    messages: list[dict],
+    *,
+    local: bool = False,
+) -> str:
+    options = {
+        "model": model,
+        "messages": messages,
+        "temperature": 0.1,
+    }
+    if local:
+        options.update({"max_tokens": 512, "timeout": 120.0})
+
     try:
         response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.1,
+            **options,
             response_format={"type": "json_object"},
         )
     except Exception as error:
-        if _is_local_fallback_error(error):
+        if _is_local_fallback_error(error) or (
+            local and getattr(error, "status_code", None) in {404, 500}
+        ):
             raise
         response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.1,
+            **options,
         )
     return (response.choices[0].message.content or "").strip()
 
@@ -252,19 +265,95 @@ def _is_local_fallback_error(error: Exception) -> bool:
 
 
 def _local_config() -> dict:
+    model = os.getenv("SECGUARD_LOCAL_MODEL")
+    if not model:
+        try:
+            response = httpx.get(LOCAL_TAGS_URL, timeout=1.0)
+        except httpx.HTTPError as error:
+            raise RuntimeError(
+                "Ollama'ya localhost:11434 üzerinden bağlanılamadı. "
+                "Ollama'nın kurulu ve çalışır olduğundan emin olun."
+            ) from error
+
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Ollama model listesi alınamadı (HTTP {response.status_code})."
+            )
+
+        try:
+            payload = response.json()
+        except (ValueError, AttributeError) as error:
+            raise RuntimeError("Ollama model listesi geçerli biçimde alınamadı.") from error
+        models = payload.get("models") if isinstance(payload, dict) else None
+        if not isinstance(models, list):
+            raise RuntimeError("Ollama model listesi geçerli biçimde alınamadı.")
+
+        model_names = []
+        for item in models:
+            if isinstance(item, dict):
+                name = item.get("name") or item.get("model")
+                if isinstance(name, str) and name:
+                    model_names.append(name)
+        if not model_names:
+            raise RuntimeError(
+                "Ollama'da yüklü model bulunamadı. Model yüklemek için "
+                "'ollama pull qwen2.5-coder:3b' komutunu çalıştırın."
+            )
+
+        model = next(
+            (name for name in model_names if "qwen2.5-coder" in name.lower()),
+            model_names[0],
+        )
+        print(f"Ollama modeli otomatik seçildi: {model}")
+
     return {
         "base_url": LOCAL_BASE_URL,
         "api_key": LOCAL_API_KEY,
-        "model": os.getenv("SECGUARD_LOCAL_MODEL") or DEFAULT_LOCAL_MODEL,
+        "model": model or DEFAULT_LOCAL_MODEL,
     }
 
 
 def _ollama_is_available() -> bool:
     try:
-        response = httpx.get("http://localhost:11434/api/tags", timeout=1.0)
+        response = httpx.get(LOCAL_TAGS_URL, timeout=1.0)
     except httpx.HTTPError:
         return False
     return response.status_code == 200
+
+
+def _local_request_error(error: Exception) -> RuntimeError | None:
+    status_code = getattr(error, "status_code", None)
+    if status_code == 404:
+        return RuntimeError(
+            "Ollama'da seçilen model bulunamadı (HTTP 404). "
+            "Model adını SECGUARD_LOCAL_MODEL ile düzeltin veya modeli yükleyin."
+        )
+    if status_code == 500:
+        return RuntimeError(
+            "Ollama yerel isteği işleyemedi (HTTP 500); kullanılabilir RAM yetersiz olabilir. "
+            "Daha küçük bir model kullanmayı veya belleği boşaltmayı deneyin."
+        )
+    if isinstance(error, (APIConnectionError, httpx.TransportError, ConnectionError, TimeoutError)):
+        return RuntimeError(
+            "Ollama'ya localhost:11434 üzerinden bağlanılamadı. "
+            "Ollama'nın kurulu ve çalışır olduğundan emin olun."
+        )
+    return None
+
+
+def _cloud_failure_with_local_option(
+    error: Exception,
+    local_error: Exception | None = None,
+) -> RuntimeError:
+    status_code = getattr(error, "status_code", None)
+    detail = f" (HTTP {status_code})" if status_code is not None else ""
+    message = (
+        f"Bulut AI isteği başarısız oldu{detail}. İsterseniz yerel analiz için "
+        "`secguard scan . --local` kullanabilirsiniz."
+    )
+    if local_error:
+        message = f"{message} {local_error}"
+    return RuntimeError(message)
 
 
 def analyze_finding(finding: dict, local: bool = False) -> dict | None:
@@ -280,16 +369,34 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
     def request_completion(request_messages: list[dict]) -> str:
         nonlocal client, model, using_local
         try:
-            return _call_chat_completion(client, model, request_messages)
+            return _call_chat_completion(client, model, request_messages, local=using_local)
         except Exception as error:
-            if using_local or not _is_local_fallback_error(error) or not _ollama_is_available():
+            if using_local:
+                local_error = _local_request_error(error)
+                if local_error:
+                    raise local_error from error
                 raise
+            if not _is_local_fallback_error(error):
+                raise
+            if not _ollama_is_available():
+                raise _cloud_failure_with_local_option(error) from error
+
+            try:
+                local_cfg = _local_config()
+            except RuntimeError as local_error:
+                raise _cloud_failure_with_local_option(error, local_error) from error
+
             print("Bulut AI hizmetine erişilemiyor; analiz yerel Ollama modeline aktarılıyor.")
-            local_cfg = _local_config()
             client = OpenAI(base_url=local_cfg["base_url"], api_key=local_cfg["api_key"])
             model = local_cfg["model"]
             using_local = True
-            return _call_chat_completion(client, model, request_messages)
+            try:
+                return _call_chat_completion(client, model, request_messages, local=True)
+            except Exception as local_error:
+                parsed_error = _local_request_error(local_error)
+                if parsed_error:
+                    raise parsed_error from local_error
+                raise
 
     lang = _detect_language(finding["file"])
     context = finding.get("context", "")
