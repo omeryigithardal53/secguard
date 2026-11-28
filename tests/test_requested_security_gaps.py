@@ -425,3 +425,77 @@ def test_standalone_md5_or_sha1_findings_are_medium():
     )
 
     assert result["severity"] == "MEDIUM"
+
+
+def test_path_traversal_finding_survives_rejected_ai_patch(monkeypatch):
+    finding = {
+        "file": "download.py",
+        "line": 2,
+        "issue": "Path Traversal",
+        "code": "return open(user_path)",
+        "context": (
+            "def download(user_path):\n"
+            "    return open(user_path)"
+        ),
+    }
+    rejected_response = json.dumps({
+        "is_vulnerable": True,
+        "severity": "HIGH",
+        "explanation": "User-controlled path is opened.",
+        "vulnerable_code": "return open(user_path)",
+        "fixed_code": (
+            "base_dir = Path(base).resolve()\n"
+            "target_path = Path(base).resolve() / Path(user_path).resolve()\n"
+            "if not target_path.is_relative_to(base_dir):\n"
+            "    raise ValueError('outside base')"
+        ),
+    })
+    monkeypatch.setattr(ai_engine, "_local_config", lambda: {"model": "test"})
+    monkeypatch.setattr(
+        ai_engine,
+        "_completion_requester",
+        lambda _cfg, *_args, **_kwargs: (lambda *_args, **_kwargs: rejected_response, {}),
+    )
+
+    verdict = ai_engine.analyze_finding(finding, local=True)
+
+    assert verdict is not None
+    assert verdict["is_vulnerable"] is True
+    assert "Path Traversal" in verdict["fixed_code"]
+    assert "otomatik uygulamayın" in verdict["fixed_code"]
+
+
+def test_batch_keeps_path_traversal_finding_when_fix_is_rejected(monkeypatch):
+    finding = {
+        "file": "download.py",
+        "line": 2,
+        "issue": "Path Traversal",
+        "code": "return open(user_path)",
+        "context": "def download(user_path):\n    return open(user_path)",
+    }
+    response = json.dumps([{
+        "index": 0,
+        "is_vulnerable": True,
+        "severity": "HIGH",
+        "title": "Path Traversal",
+        "description": "User-controlled path is opened.",
+        "fix": (
+            "base_dir = Path(base).resolve()\n"
+            "target_path = Path(base).resolve() / Path(user_path).resolve()\n"
+            "if not target_path.is_relative_to(base_dir):\n"
+            "    raise ValueError('outside base')"
+        ),
+    }])
+    monkeypatch.setattr(ai_engine, "load_config", lambda: {"model": "test"})
+    monkeypatch.setattr(
+        ai_engine,
+        "_completion_requester",
+        lambda _cfg, **_kwargs: (lambda *_args, **_kwargs: response, {"using_local": False}),
+    )
+
+    verdicts = ai_engine._analyze_finding_batch([finding])
+
+    assert verdicts[0] is not None
+    assert verdicts[0]["is_vulnerable"] is True
+    assert "Path Traversal" in verdicts[0]["fixed_code"]
+    assert "otomatik uygulanabilir yama üretilmedi" in verdicts[0]["explanation"]

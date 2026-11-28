@@ -628,6 +628,64 @@ def _apply_finding_policy(finding: dict, verdict: dict | None) -> dict | None:
     return result
 
 
+def _safe_patch_fallback(issue: str) -> str:
+    if "path traversal" in issue.casefold():
+        return (
+            "AI yaması güvenlik doğrulamasından geçmedi; otomatik uygulamayın. "
+            "Path Traversal düzeltmesinde base_dir.resolve(), kullanıcı girdisi için "
+            "Path(user_path).name, target_path.resolve() ve "
+            "target_path.is_relative_to(base_dir) kontrolünü kullanın."
+        )
+    return (
+        "AI yaması güvenlik doğrulamasından geçmedi; otomatik uygulamayın. "
+        "Güvenli bir düzeltmeyi elle hazırlayın."
+    )
+
+
+def _preserve_rejected_patch_finding(
+    finding: dict,
+    raw_text: str,
+    feedback: str,
+    context: str,
+    full_source: str,
+    lang: str,
+) -> dict | None:
+    candidate = _extract_json_dict(raw_text)
+    if not isinstance(candidate, dict) or candidate.get("is_vulnerable") is not True:
+        return None
+    severity = candidate.get("severity")
+    if not isinstance(severity, str) or severity.upper() not in {
+        "CRITICAL", "HIGH", "MEDIUM", "LOW",
+    }:
+        return None
+    if not all(
+        isinstance(candidate.get(key), str)
+        for key in ("explanation", "vulnerable_code", "fixed_code")
+    ):
+        return None
+
+    issue = str(finding.get("issue", ""))
+    fixed_code = _clean_patch_text(candidate["fixed_code"], full_source, lang)
+    rejected_patch = bool(_unsafe_patch_feedback(fixed_code, lang, issue)) or (
+        "SyntaxError" in feedback
+    )
+    if not rejected_patch:
+        return None
+    aligned_code = _align_vulnerable_code(
+        candidate["vulnerable_code"],
+        context,
+        full_source,
+    )
+    if not aligned_code:
+        return None
+
+    preserved = dict(candidate)
+    preserved["severity"] = severity.upper()
+    preserved["vulnerable_code"] = aligned_code
+    preserved["fixed_code"] = _safe_patch_fallback(issue)
+    return _apply_finding_policy(finding, preserved)
+
+
 def _validate_finding_response(raw_text: str, context: str) -> dict | None:
     result, _ = _validate_with_feedback(raw_text, context)
     return result
@@ -1038,10 +1096,19 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
         "content": f"Önceki yanıtın şu nedenle reddedildi: {feedback}\nLütfen düzeltip SADECE geçerli JSON döndür.",
     })
     retry_text = request_completion(messages)
-    retry_result, _ = _validate_with_feedback(
+    retry_result, retry_feedback = _validate_with_feedback(
         retry_text, context, full_source, lang, str(finding.get("issue", ""))
     )
-    return _apply_finding_policy(finding, retry_result)
+    if retry_result is not None:
+        return _apply_finding_policy(finding, retry_result)
+    return (
+        _preserve_rejected_patch_finding(
+            finding, retry_text, retry_feedback, context, full_source, lang
+        )
+        or _preserve_rejected_patch_finding(
+            finding, raw_text, feedback, context, full_source, lang
+        )
+    )
 
 
 def _read_finding_code_window(finding: dict) -> str:
@@ -1197,9 +1264,14 @@ def _analyze_finding_batch(
                 or not isinstance(severity, str)
                 or severity.upper() not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}
                 or not all(isinstance(value, str) for value in (title, description, clean_fix))
-                or patch_feedback
             ):
                 continue
+            if patch_feedback:
+                clean_fix = _safe_patch_fallback(issue)
+                description = (
+                    f"{description} AI yaması doğrulamadan geçmedi; "
+                    "bulgu korundu ve otomatik uygulanabilir yama üretilmedi."
+                )
             if _requires_critical_severity(issue):
                 severity = "CRITICAL"
             if "cors" in issue.casefold():
