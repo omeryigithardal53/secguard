@@ -16,23 +16,35 @@
 
 ## Kurulum
 
+### Seçenek 1: Tek Satır Hızlı Kurulum (Linux / macOS)
+Sanal ortam açmadan doğrudan global `secguard` komutunu kurar:
+
+```bash
+curl -sSL [https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh](https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh) | bash
+```
+
+### Seçenek 2: `pipx` ile Doğrudan GitHub Kurulumu (Önerilen)
+
+```bash
+pipx install git+[https://github.com/omeryigithardal53/secguard.git](https://github.com/omeryigithardal53/secguard.git)
+```
+
+### Seçenek 3: Geliştirici Kurulumu (Kaynak Koddan)
+
 ```bash
 git clone [https://github.com/omeryigithardal53/secguard.git](https://github.com/omeryigithardal53/secguard.git)
 cd secguard
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 ```
 
-API anahtarını veya yerel Ollama sağlayıcısını etkileşimli olarak yapılandırmak için:
+## Yapılandırma ve Kullanım
 
 ```bash
+# API anahtarını (Groq) veya yerel Ollama sağlayıcısını yapılandır
 secguard config
-```
 
-## Kullanım Örnekleri
-
-```bash
 # Bir dosyayı veya proje dizinini tara
 secguard scan path/to/project
 
