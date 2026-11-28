@@ -499,3 +499,215 @@ def test_batch_keeps_path_traversal_finding_when_fix_is_rejected(monkeypatch):
     assert verdicts[0]["is_vulnerable"] is True
     assert "Path Traversal" in verdicts[0]["fixed_code"]
     assert "otomatik uygulanabilir yama üretilmedi" in verdicts[0]["explanation"]
+
+
+@pytest.mark.parametrize(
+    ("query_call", "imports"),
+    [
+        ("User.objects.raw(query)", ""),
+        ("User.objects.extra(where=[query])", ""),
+        ("text(query)", "from sqlalchemy import text\n"),
+    ],
+)
+def test_orm_dynamic_queries_are_reported(tmp_path, query_call, imports):
+    target = tmp_path / "orm.py"
+    target.write_text(
+        imports
+        + "def search(request):\n"
+        "    query = 'SELECT * FROM users WHERE id=' + request.args.get('id')\n"
+        f"    return {query_call}\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert any("ORM Injection" in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    ("template_source", "template_call"),
+    [
+        (
+            "from jinja2 import Template\n",
+            "template = Template(request.args.get('template'))\n"
+            "    return template.render()",
+        ),
+        (
+            "from flask import render_template_string\n",
+            "return render_template_string(request.args.get('template'))",
+        ),
+    ],
+)
+def test_dynamic_template_content_is_ssti(tmp_path, template_source, template_call):
+    target = tmp_path / "templates.py"
+    target.write_text(
+        template_source
+        + "def render(request):\n"
+        f"    {template_call}\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert any("SSTI" in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_issue"),
+    [
+        ("import pickle\npickle.loads(data)\n", "Güvensiz Deserialization"),
+        ("import yaml\nyaml.load(data)\n", "Güvensiz YAML"),
+        (
+            "import xml.etree.ElementTree as ET\nET.fromstring(data)\n",
+            "XXE Riski",
+        ),
+    ],
+)
+def test_unsafe_deserialization_and_xml_parsers_are_reported(
+    tmp_path,
+    source,
+    expected_issue,
+):
+    target = tmp_path / "deserialize.py"
+    target.write_text(source)
+
+    findings = scan_directory(str(target))
+
+    assert any(expected_issue in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_issue"),
+    [
+        (
+            "import os, shlex\n"
+            "def run(request):\n"
+            "    os.system(shlex.quote(request.args.get('cmd')))\n",
+            "Command Injection",
+        ),
+        (
+            "import os, shlex\n"
+            "def run():\n"
+            "    command = shlex.quote(input())\n"
+            "    os.system(command)\n",
+            "Command Injection",
+        ),
+        (
+            "from markupsafe import escape\n"
+            "def render(request):\n"
+            "    mark_safe(escape(request.args.get('html')))\n",
+            "Olası XSS",
+        ),
+        (
+            "import html\n"
+            "def render(request):\n"
+            "    mark_safe(html.escape(request.args.get('html')))\n",
+            "Olası XSS",
+        ),
+        (
+            "import bleach\n"
+            "def render(request):\n"
+            "    safe_html = bleach.clean(request.args.get('html'))\n"
+            "    mark_safe(safe_html)\n",
+            "Olası XSS",
+        ),
+    ],
+)
+def test_recognized_sanitizers_suppress_relevant_sink_findings(
+    tmp_path,
+    source,
+    expected_issue,
+):
+    target = tmp_path / "sanitized.py"
+    target.write_text(source)
+
+    findings = scan_directory(str(target))
+
+    assert not any(expected_issue in item["issue"] for item in findings)
+
+
+def test_defusedxml_parser_does_not_trigger_standard_xml_finding(tmp_path):
+    target = tmp_path / "safe_xml.py"
+    target.write_text(
+        "import defusedxml.ElementTree as ET\n"
+        "def parse(data):\n"
+        "    return ET.fromstring(data)\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert not any("XXE Riski" in item["issue"] for item in findings)
+
+
+def test_class_attribute_taint_reaches_sink_in_another_method(tmp_path):
+    target = tmp_path / "controller.py"
+    target.write_text(
+        "class Controller:\n"
+        "    def save(self, request):\n"
+        "        self.query = request.args.get('query')\n"
+        "    def run(self):\n"
+        "        cursor.execute(self.query)\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert any(
+        "Sınıf İçi Veri Akışı" in item["issue"]
+        and "SQL Injection" in item["issue"]
+        for item in findings
+    )
+
+
+def test_class_attribute_keeps_command_taint_sanitized_for_shell_sink(tmp_path):
+    target = tmp_path / "runner.py"
+    target.write_text(
+        "import os, shlex\n"
+        "class Runner:\n"
+        "    def save(self, request):\n"
+        "        self.command = shlex.quote(request.args.get('cmd'))\n"
+        "    def run(self):\n"
+        "        os.system(self.command)\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert not any("Command Injection" in item["issue"] for item in findings)
+
+
+def test_three_file_taint_chain_includes_full_function_path(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "from b import service\n"
+        "def handler(request):\n"
+        "    value = request.args.get('id')\n"
+        "    return service(value)\n"
+    )
+    (tmp_path / "b.py").write_text(
+        "from c import repository\n"
+        "def service(value):\n"
+        "    return repository(value)\n"
+    )
+    (tmp_path / "c.py").write_text(
+        "def repository(value):\n"
+        "    cursor.execute(value)\n"
+    )
+
+    findings = scan_directory(str(tmp_path))
+
+    chain_finding = next(
+        item for item in findings
+        if "Çapraz Dosya Veri Akışı" in item["issue"]
+        and item["file"] == "a.py -> c.py"
+    )
+    assert "a.py:handler -> b.py:service -> c.py:repository" in chain_finding["call_chain"]
+    assert "c.py:2" in chain_finding["call_chain"]
+
+
+def test_ai_policy_marks_pickle_ssti_and_orm_critical():
+    for issue in (
+        "Güvensiz Deserialization (pickle.loads)",
+        "Olası SSTI (render_template_string)",
+        "ORM Injection Riski (Dinamik SQL)",
+    ):
+        verdict = ai_engine._apply_finding_policy(
+            {"issue": issue},
+            {"is_vulnerable": True, "severity": "HIGH"},
+        )
+        assert verdict["severity"] == "CRITICAL"

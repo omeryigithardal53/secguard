@@ -34,6 +34,10 @@ Zafiyet varsa yalnızca JSON döndür: is_vulnerable, severity, cwe, explanation
 vulnerable_code ve işlevi koruyan fixed_code alanlarını kullan. Açıklama Türkçe
 ve kısa olsun; vulnerable_code kaynakla birebir eşleşsin.
 SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
+pickle.loads/load, SSTI ve ORM enjeksiyonlarını da CRITICAL derecelendir.
+Güvensiz YAML yüklemesinde yaml.safe_load() kullan.
+SSTI düzeltmesinde kullanıcı verisini şablon metni olarak işleme; dosya tabanlı
+şablonlar ve auto-escape kullan. ORM sorgularında string birleştirme yerine parametreleştirme kullan.
 Path Traversal yamasında base_dir = Path(...).resolve() kullan; kullanıcı yolunu
 Path(user_name).name ile sadeleştirip target_path = (base_dir / ...).resolve() oluştur
 ve target_path.is_relative_to(base_dir) ile doğrula. Path(...).resolve() /
@@ -65,6 +69,9 @@ Zafiyet için {"index": 0, "is_vulnerable": true, "severity": "HIGH",
 "title": "...", "description": "...", "fix": "..."} alanlarını üret.
 description Türkçe ve tek cümle olsun. fix yalnızca değişmesi gereken satırları
 içersin. SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
+pickle.loads/load, SSTI ve ORM enjeksiyonlarını da CRITICAL derecelendir.
+Güvensiz YAML için yaml.safe_load() kullan. SSTI için kullanıcı girdisini şablon
+olarak derleme; dosya tabanlı şablon ve auto-escape kullan. ORM sorgularını parametreleştir.
 Path Traversal için base_dir = Path(...).resolve(); target_path =
 (base_dir / Path(user_name).name).resolve(); ardından target_path.is_relative_to(base_dir)
 kontrolünü kullan. Path(...).resolve() / Path(...).resolve() üretme. Satır numarası
@@ -477,6 +484,11 @@ def _unsafe_patch_feedback(
         return "Yama os.system/os.popen ile kabuk komutu çalıştırmamalı."
     if re.search(r"\b(?:pickle|cPickle|dill)\.loads?\s*\(", fixed_code):
         return "Yama güvenilmeyen veriyi pickle/dill ile yüklememeli."
+    if "yaml" in issue.casefold() and re.search(
+        r"\byaml\.load\s*\(",
+        fixed_code,
+    ) and not re.search(r"\bSafeLoader\b", fixed_code):
+        return "Yama yaml.load() yerine yaml.safe_load() kullanmalı."
     if re.search(
         r"\bsubprocess\.(?:run|call|Popen|check_call|check_output)\s*\(\s*"
         r"(?:f[\"']|[\"'][^\"']*(?:\+|%))",
@@ -604,7 +616,8 @@ def _path_containment_is_resolved(fixed_code: str) -> bool:
 def _requires_critical_severity(issue: str) -> bool:
     return bool(re.search(
         r"\bsqli\b|sql\s*injection|sql\s*enj|rce|remote\s+code\s+execution|"
-        r"command\s+injection|code\s+execution|kod\s+çalıştırma|komut\s+çalıştırma",
+        r"command\s+injection|code\s+execution|kod\s+çalıştırma|komut\s+çalıştırma|"
+        r"\bpickle\b|\bssti\b|template\s+injection|orm\s+injection",
         issue,
         re.IGNORECASE,
     ))

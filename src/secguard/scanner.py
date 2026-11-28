@@ -939,7 +939,9 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.tainted_vars: dict[str, tuple[int, str]] = {}
         self.tainted_origins: dict[str, set[tuple[int, str]]] = {}
         self.sanitized_vars: set[str] = set()
+        self.sanitized_sinks: dict[str, set[str]] = {}
         self.dynamic_url_vars: set[str] = set()
+        self.template_vars: set[str] = set()
 
     def _record_vulnerable_param(self, taint: tuple[int, str] | None, sink: str):
         if not self.collect_summaries or not taint or not self.current_function:
@@ -951,25 +953,31 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     parameter, set()
                 ).add(sink)
 
-    def _taint_infos(self, node: ast.AST | None) -> set[tuple[int, str]]:
-        if node is None or self._is_sanitizer(node):
+    def _taint_infos(
+        self,
+        node: ast.AST | None,
+        sink: str | None = None,
+    ) -> set[tuple[int, str]]:
+        if node is None or self._is_sanitizer(node, sink):
             return set()
         if self._is_source(node):
-            taint = self._taint_info(node)
+            taint = self._taint_info(node, sink)
             return {taint} if taint else set()
         if isinstance(node, ast.Name):
+            if sink and sink in self.sanitized_sinks.get(node.id, set()):
+                return set()
             if node.id in self.tainted_origins and node.id not in self.sanitized_vars:
                 return self.tainted_origins[node.id]
-            taint = self._taint_info(node)
+            taint = self._taint_info(node, sink)
             return {taint} if taint else set()
         return {
             taint
             for child in ast.iter_child_nodes(node)
-            for taint in self._taint_infos(child)
+            for taint in self._taint_infos(child, sink)
         }
 
     def _record_vulnerable_params(self, node: ast.AST | None, sink: str):
-        for taint in self._taint_infos(node):
+        for taint in self._taint_infos(node, sink):
             self._record_vulnerable_param(taint, sink)
 
     def _summary_for_call(self, func_name: str) -> tuple[str, dict[str, set[str]]]:
@@ -1008,10 +1016,10 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 argument_index = positional_parameters.index(parameter) - bound_offset
                 if 0 <= argument_index < len(node.args):
                     tainted_argument = node.args[argument_index]
-            taints = self._taint_infos(tainted_argument)
-            if not taints:
-                continue
             for sink in sinks:
+                taints = self._taint_infos(tainted_argument, sink)
+                if not taints:
+                    continue
                 if self.collect_summaries:
                     for taint in taints:
                         self._record_vulnerable_param(taint, sink)
@@ -1021,6 +1029,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
     def _report_interprocedural_sink(self, node: ast.Call, sink: str, callee: str):
         messages = {
             "sql": f"SQL Injection Riski (Fonksiyonlar Arası Taint Akışı: {callee})",
+            "orm": f"ORM Injection Riski (Fonksiyonlar Arası Taint Akışı: {callee})",
             "command": f"Command Injection Riski (Fonksiyonlar Arası Taint Akışı: {callee})",
             "path": f"Olası Path Traversal (Fonksiyonlar Arası Taint Akışı: {callee})",
             "ssrf": f"Olası SSRF (Fonksiyonlar Arası Taint Akışı: {callee})",
@@ -1033,13 +1042,49 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         else:
             self.ast_findings.append((node.lineno, message))
 
-    def _is_sanitizer(self, node: ast.AST) -> bool:
+    def _sanitizer_sinks(self, node: ast.AST | None) -> set[str]:
+        if not isinstance(node, ast.Call):
+            return set()
+        name = self._resolve_name(node.func)
+        if name == "shlex.quote":
+            return {"command"}
+        if name in {
+            "bleach.clean",
+            "html.escape",
+            "markupsafe.escape",
+            "markupsafe.Markup",
+        }:
+            return {"xss"}
+        if name.startswith("defusedxml.") and name.rsplit(".", 1)[-1] in {
+            "fromstring", "parse", "iterparse", "parseString", "XMLParser",
+        }:
+            return {"xml"}
+        return set()
+
+    def _is_sanitized_expression(self, node: ast.AST, sink: str) -> bool:
+        if self._is_sanitizer(node, sink):
+            return True
+        return (
+            isinstance(node, ast.Name)
+            and sink in self.sanitized_sinks.get(node.id, set())
+        )
+
+    def _is_jinja_template_factory(self, node: ast.AST) -> bool:
+        return self._resolve_name(node) in {
+            "Template", "jinja2.Template", "jinja2.environment.Template",
+        }
+
+    def _is_sanitizer(self, node: ast.AST | None, sink: str | None = None) -> bool:
         if not isinstance(node, ast.Call):
             return False
-        return self._resolve_name(node.func) in {
-            "os.path.basename", "posixpath.basename", "shlex.quote",
+        universal_sanitizers = {
+            "os.path.basename", "posixpath.basename",
             "int", "builtins.int", "float", "builtins.float", "uuid.UUID",
         }
+        name = self._resolve_name(node.func)
+        return name in universal_sanitizers or bool(
+            sink and sink in self._sanitizer_sinks(node)
+        )
 
     def _is_external_handler(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
         if node.name in {"handler", "async_handler"} or node.name.endswith(
@@ -1161,8 +1206,12 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             and self._is_request_object(node.value)
         )
 
-    def _taint_info(self, node: ast.AST | None) -> tuple[int, str] | None:
-        if node is None or self._is_sanitizer(node):
+    def _taint_info(
+        self,
+        node: ast.AST | None,
+        sink: str | None = None,
+    ) -> tuple[int, str] | None:
+        if node is None or self._is_sanitizer(node, sink):
             return None
         if self._is_source(node):
             if isinstance(node, ast.Call):
@@ -1175,11 +1224,13 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     return (node.lineno, self._resolve_name(node.func.value))
             return (getattr(node, "lineno", 1), self._resolve_name(node))
         if isinstance(node, ast.Name):
+            if sink and sink in self.sanitized_sinks.get(node.id, set()):
+                return None
             if node.id in self.tainted_vars and node.id not in self.sanitized_vars:
                 return self.tainted_vars[node.id]
             return None
         for child in ast.iter_child_nodes(node):
-            taint = self._taint_info(child)
+            taint = self._taint_info(child, sink)
             if taint:
                 return taint
         return None
@@ -1199,13 +1250,19 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             or self._is_sanitizer(value)
             or isinstance(value, ast.Name) and value.id in self.sanitized_vars
         )
+        value_sanitizers = self._sanitizer_sinks(value)
+        if isinstance(value, ast.Name):
+            value_sanitizers.update(self.sanitized_sinks.get(value.id, set()))
         for name in self._target_names(target):
+            self.sanitized_sinks.pop(name, None)
             if taints:
                 if taint is None:
                     taint = next(iter(taints))
                 self.tainted_vars[name] = taint
                 self.tainted_origins[name] = taints
                 self.sanitized_vars.discard(name)
+                if value_sanitizers:
+                    self.sanitized_sinks[name] = set(value_sanitizers)
             else:
                 self.tainted_vars.pop(name, None)
                 self.tainted_origins.pop(name, None)
@@ -1213,6 +1270,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     self.sanitized_vars.add(name)
                 else:
                     self.sanitized_vars.discard(name)
+                if value_sanitizers:
+                    self.sanitized_sinks[name] = set(value_sanitizers)
 
     def _is_dynamic_sql(self, node: ast.AST) -> bool:
         if isinstance(node, ast.Name):
@@ -1233,6 +1292,31 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 and bool(node.args or node.keywords)
             )
         return False
+
+    def _is_dynamic_string(self, node: ast.AST | None) -> bool:
+        if node is None or self._is_constant_string(node):
+            return False
+        if self._taint_infos(node):
+            return True
+        if isinstance(node, ast.Name):
+            return True
+        if isinstance(node, ast.JoinedStr):
+            return any(isinstance(value, ast.FormattedValue) for value in node.values)
+        if isinstance(node, ast.BinOp):
+            return isinstance(node.op, (ast.Add, ast.Mod)) and (
+                self._is_dynamic_string(node.left)
+                or self._is_dynamic_string(node.right)
+            )
+        if isinstance(node, ast.Call):
+            return (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "format"
+                and bool(node.args or node.keywords)
+            ) or any(self._is_dynamic_string(arg) for arg in node.args)
+        return any(
+            self._is_dynamic_string(child)
+            for child in ast.iter_child_nodes(node)
+        )
 
     def _is_dynamic_url(self, node: ast.AST | None) -> bool:
         if node is None:
@@ -1258,6 +1342,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         old_tainted_vars = self.tainted_vars
         old_tainted_origins = self.tainted_origins
         old_sanitized_vars = self.sanitized_vars
+        old_sanitized_sinks = self.sanitized_sinks
+        old_template_vars = self.template_vars
         old_dynamic_url_vars = self.dynamic_url_vars
         old_dynamic_sql_vars = self.dynamic_sql_vars
         old_sql_var_lines = self.sql_var_lines
@@ -1270,6 +1356,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.tainted_vars = {}
         self.tainted_origins = {}
         self.sanitized_vars = set()
+        self.sanitized_sinks = {}
+        self.template_vars = set()
         self.dynamic_url_vars = set()
         self.dynamic_sql_vars = set()
         self.sql_var_lines = {}
@@ -1314,6 +1402,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.tainted_vars = old_tainted_vars
             self.tainted_origins = old_tainted_origins
             self.sanitized_vars = old_sanitized_vars
+            self.sanitized_sinks = old_sanitized_sinks
+            self.template_vars = old_template_vars
             self.dynamic_url_vars = old_dynamic_url_vars
             self.dynamic_sql_vars = old_dynamic_sql_vars
             self.sql_var_lines = old_sql_var_lines
@@ -1473,6 +1563,16 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     self.dynamic_sql_vars.discard(name)
                     self.sql_var_lines.pop(name, None)
 
+                is_dynamic_template = (
+                    isinstance(node.value, ast.Call)
+                    and self._is_jinja_template_factory(node.value.func)
+                    and any(self._is_dynamic_string(arg) for arg in node.value.args)
+                )
+                if is_dynamic_template:
+                    self.template_vars.add(name)
+                else:
+                    self.template_vars.discard(name)
+
         if self._has_dynamic_path_join(node.value) and self._taint_info(node.value):
             for target_node in node.targets:
                 if isinstance(target_node, ast.Name):
@@ -1518,6 +1618,16 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
     def visit_AnnAssign(self, node: ast.AnnAssign):
         if node.value is not None:
             self._update_taint(node.target, node.value)
+            for name in self._target_names(node.target):
+                is_dynamic_template = (
+                    isinstance(node.value, ast.Call)
+                    and self._is_jinja_template_factory(node.value.func)
+                    and any(self._is_dynamic_string(arg) for arg in node.value.args)
+                )
+                if is_dynamic_template:
+                    self.template_vars.add(name)
+                else:
+                    self.template_vars.discard(name)
             is_dynamic_url = self._is_dynamic_url(node.value)
             for name in self._target_names(node.target):
                 if is_dynamic_url:
@@ -1601,7 +1711,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 (kw.value for kw in node.keywords if kw.arg in {"sql", "query"}),
                 None,
             )
-            sql_taints = self._taint_infos(sql_arg)
+            sql_taints = self._taint_infos(sql_arg, "sql")
             if sql_arg is not None and (sql_taints or self._is_dynamic_sql(sql_arg)):
                 self._record_vulnerable_params(sql_arg, "sql")
                 if sql_taints or self._contains_sql(sql_arg):
@@ -1655,14 +1765,31 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             "yaml.unsafe_load", "dill.loads", "dill.load", "shelve.open", "cPickle.loads",
         }
         command_arg = node.args[0] if node.args else None
-        if func_name in dangerous_funcs and not self._is_constant_string(command_arg):
-            command_taint = self._taint_info(command_arg) if func_name == "os.system" else None
-            if func_name == "os.system":
+        unsafe_deserializers = {
+            "pickle.loads", "pickle.load", "cPickle.loads", "cPickle.load",
+            "marshal.loads", "marshal.load",
+        }
+        if func_name in unsafe_deserializers:
+            self.ast_findings.append((
+                node.lineno,
+                f"Güvensiz Deserialization ({func_name})",
+            ))
+        elif func_name in dangerous_funcs and not self._is_constant_string(command_arg):
+            command_sink = func_name in {"os.system", "os.popen"}
+            command_taint = self._taint_info(command_arg, "command") if command_sink else None
+            if command_sink:
                 self._record_vulnerable_params(command_arg, "command")
-            if command_taint:
+            is_command_sanitized = (
+                command_sink
+                and command_arg is not None
+                and self._is_sanitized_expression(command_arg, "command")
+            )
+            if is_command_sanitized:
+                pass
+            elif command_taint:
                 self.ast_findings.append((
                     node.lineno,
-                    f"Command Injection Riski (os.system; kaynak satır {command_taint[0]})",
+                    f"Command Injection Riski ({func_name}; kaynak satır {command_taint[0]})",
                 ))
             else:
                 self.ast_findings.append((node.lineno, f"Tehlikeli Fonksiyon Çağrısı ({func_name})"))
@@ -1674,19 +1801,71 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 self.ast_findings.append((node.lineno, f"Zayıf Kriptografik Hash (hashlib.new '{node.args[0].value}')"))
 
         if func_name in {"render_template_string", "flask.render_template_string"} and node.args:
-            if not isinstance(node.args[0], ast.Constant):
+            if self._is_dynamic_string(node.args[0]):
                 self.ast_findings.append((node.lineno, "Olası SSTI / XSS (Dinamik render_template_string)"))
 
         if func_name in {"mark_safe", "django.utils.safestring.mark_safe"} and node.args:
-            if not isinstance(node.args[0], ast.Constant):
+            if (
+                not isinstance(node.args[0], ast.Constant)
+                and not self._is_sanitized_expression(node.args[0], "xss")
+            ):
                 self.ast_findings.append((node.lineno, "Olası XSS (Dinamik mark_safe)"))
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "render":
+            template_source = node.func.value
+            dynamic_template = (
+                isinstance(template_source, ast.Call)
+                and self._is_jinja_template_factory(template_source.func)
+                and any(self._is_dynamic_string(arg) for arg in template_source.args)
+            ) or (
+                isinstance(template_source, ast.Name)
+                and template_source.id in self.template_vars
+            )
+            if dynamic_template:
+                self.ast_findings.append((
+                    node.lineno,
+                    "Olası SSTI (Dinamik jinja2.Template(...).render(...))",
+                ))
+
+        orm_query_args: list[ast.AST] = []
+        is_orm_raw = isinstance(node.func, ast.Attribute) and node.func.attr in {"raw", "extra"}
+        is_sqlalchemy_text = func_name in {
+            "text", "sqlalchemy.text", "sqlalchemy.sql.expression.text",
+        }
+        if is_orm_raw:
+            orm_query_args = [*node.args, *(keyword.value for keyword in node.keywords)]
+        elif is_sqlalchemy_text and node.args:
+            orm_query_args = [node.args[0]]
+        for query_arg in orm_query_args:
+            if self._is_dynamic_string(query_arg):
+                self._record_vulnerable_params(query_arg, "orm")
+                self.ast_findings.append((
+                    node.lineno,
+                    "ORM Injection Riski (Dinamik SQL)",
+                ))
+                break
+
+        xml_parsers = {
+            "xml.etree.ElementTree.fromstring",
+            "xml.etree.cElementTree.fromstring",
+            "lxml.etree.fromstring",
+        }
+        xml_arg = node.args[0] if node.args else None
+        if func_name in xml_parsers and not (
+            xml_arg is not None
+            and self._is_sanitized_expression(xml_arg, "xml")
+        ):
+            self.ast_findings.append((
+                node.lineno,
+                "XXE Riski (Güvensiz Standart XML Parser)",
+            ))
 
         if func_name in {"send_file", "flask.send_file"} and (node.args or node.keywords):
             path_arg = node.args[0] if node.args else next(
                 (kw.value for kw in node.keywords if kw.arg in {"path_or_file", "filename"}),
                 None,
             )
-            path_taint = self._taint_info(path_arg)
+            path_taint = self._taint_info(path_arg, "path")
             if path_taint:
                 self._record_vulnerable_params(path_arg, "path")
                 self._add_path_finding(
@@ -1698,7 +1877,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 (kw.value for kw in node.keywords if kw.arg == "file"),
                 None,
             )
-            path_taint = self._taint_info(arg0)
+            path_taint = self._taint_info(arg0, "path")
             if path_taint:
                 self._record_vulnerable_params(arg0, "path")
                 self._add_path_finding(
@@ -1771,7 +1950,12 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if func_name == "yaml.load":
             safe_loaders = {"yaml.SafeLoader", "yaml.CSafeLoader", "SafeLoader", "CSafeLoader"}
             has_safe_loader = any(
-                kw.arg == "Loader" and self._resolve_name(kw.value) in safe_loaders
+                kw.arg == "Loader"
+                and (
+                    self._resolve_name(kw.value) in safe_loaders
+                    or self._resolve_name(kw.value).rsplit(".", 1)[-1]
+                    in {"SafeLoader", "CSafeLoader"}
+                )
                 for kw in node.keywords
             )
             if not has_safe_loader:
@@ -1807,8 +1991,12 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                         None,
                     )
                     if not self._is_constant_string(command_arg):
-                        command_taint = self._taint_info(command_arg)
+                        command_taint = self._taint_info(command_arg, "command")
                         self._record_vulnerable_params(command_arg, "command")
+                        if command_arg is not None and self._is_sanitized_expression(
+                            command_arg, "command"
+                        ):
+                            continue
                         source_suffix = f"; kaynak satır {command_taint[0]}" if command_taint else ""
                         self.ast_findings.append((
                             node.lineno,
@@ -1956,6 +2144,40 @@ def _expression_names(node: ast.AST | None) -> set[str]:
     return {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
 
 
+def _expression_attributes(node: ast.AST | None) -> set[str]:
+    if node is None:
+        return set()
+    return {
+        f"self.{item.attr}"
+        for item in ast.walk(node)
+        if isinstance(item, ast.Attribute)
+        and isinstance(item.value, ast.Name)
+        and item.value.id == "self"
+    }
+
+
+def _project_sanitizer_sinks(node: ast.AST | None) -> set[str]:
+    if not isinstance(node, ast.Call):
+        return set()
+    try:
+        name = ast.unparse(node.func)
+    except (AttributeError, ValueError):
+        return set()
+    if name == "shlex.quote":
+        return {"command"}
+    if name in {
+        "bleach.clean", "html.escape", "markupsafe.escape", "markupsafe.Markup",
+    }:
+        return {"xss"}
+    if name.startswith("defusedxml."):
+        return {"xml"}
+    return set()
+
+
+def _project_sanitized_for_sink(node: ast.AST | None, sink: str) -> bool:
+    return sink in _project_sanitizer_sinks(node)
+
+
 def _is_external_input(node: ast.AST | None) -> bool:
     if node is None:
         return False
@@ -1990,6 +2212,16 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
     if lowered.endswith((".execute", ".executemany")):
         sink = "sql"
         indexes = [0]
+    elif lowered.endswith((".raw", ".extra")):
+        sink = "orm"
+        indexes = [0]
+        if lowered.endswith(".extra"):
+            return sink, [*call.args, *(keyword.value for keyword in call.keywords)]
+    elif lowered in {
+        "text", "sqlalchemy.text", "sqlalchemy.sql.expression.text",
+    }:
+        sink = "orm"
+        indexes = [0]
     elif lowered == "os.system" or lowered.endswith(".system"):
         sink = "command"
         indexes = [0]
@@ -2008,6 +2240,22 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
     elif lowered in {"redirect", "flask.redirect"} or lowered.endswith(".redirect"):
         sink = "redirect"
         indexes = [0]
+    elif lowered in {"render_template_string", "flask.render_template_string"}:
+        sink = "ssti"
+        indexes = [0]
+    elif lowered in {
+        "pickle.loads", "pickle.load", "cpickle.loads", "cpickle.load",
+        "marshal.loads", "marshal.load",
+    }:
+        sink = "deserialize"
+        indexes = [0]
+    elif lowered in {
+        "xml.etree.elementtree.fromstring",
+        "xml.etree.celementtree.fromstring",
+        "lxml.etree.fromstring",
+    }:
+        sink = "xml"
+        indexes = [0]
     else:
         return "", []
 
@@ -2020,9 +2268,107 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
             "ssrf": {"url"},
             "code": {"source", "expression"},
             "redirect": {"location"},
+            "ssti": {"source", "template"},
+            "deserialize": {"data", "file"},
+            "xml": {"text", "source"},
+            "orm": {"raw", "where", "select", "query"},
         }[sink]
         arguments = [keyword.value for keyword in call.keywords if keyword.arg in keyword_names]
     return sink, arguments
+
+
+def _function_parameters(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    parameters = [
+        argument.arg
+        for argument in [
+            *node.args.posonlyargs,
+            *node.args.args,
+            *node.args.kwonlyargs,
+        ]
+    ]
+    if node.args.vararg:
+        parameters.append(node.args.vararg.arg)
+    if node.args.kwarg:
+        parameters.append(node.args.kwarg.arg)
+    return parameters
+
+
+def _function_parameter_origins(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> dict[str, set[str]]:
+    parameters = _function_parameters(function)
+    origins = {parameter: {parameter} for parameter in parameters}
+    for _ in range(len(function.body) + 1):
+        changed = False
+        for statement in ast.walk(function):
+            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                continue
+            value = statement.value
+            propagated = set().union(*(
+                origins.get(name, set())
+                for name in _expression_names(value)
+            ))
+            if not propagated:
+                continue
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
+                for name in _ast_assigned_names(target):
+                    if not propagated.issubset(origins.get(name, set())):
+                        origins.setdefault(name, set()).update(propagated)
+                        changed = True
+        if not changed:
+            break
+    return origins
+
+
+def _function_sanitized_values(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> dict[str, set[str]]:
+    sanitized: dict[str, set[str]] = {}
+    for _ in range(len(function.body) + 1):
+        changed = False
+        for statement in ast.walk(function):
+            if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                continue
+            value = statement.value
+            sinks = _project_sanitizer_sinks(value)
+            if isinstance(value, ast.Name):
+                sinks = sanitized.get(value.id, set())
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            for target in targets:
+                for name in _ast_assigned_names(target):
+                    if sinks:
+                        if sanitized.get(name) != sinks:
+                            sanitized[name] = set(sinks)
+                            changed = True
+                    elif name in sanitized:
+                        del sanitized[name]
+                        changed = True
+        if not changed:
+            break
+    return sanitized
+
+
+def _call_argument_for_parameter(
+    call: ast.Call,
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    parameter: str,
+) -> ast.AST | None:
+    for keyword in call.keywords:
+        if keyword.arg == parameter:
+            return keyword.value
+    parameters = _function_parameters(function)
+    if parameter not in parameters:
+        return None
+    bound_offset = (
+        1
+        if isinstance(call.func, ast.Attribute)
+        and parameters
+        and parameters[0] in {"self", "cls"}
+        else 0
+    )
+    index = parameters.index(parameter) - bound_offset
+    return call.args[index] if 0 <= index < len(call.args) else None
 
 
 def _cross_file_python_findings(
@@ -2039,73 +2385,28 @@ def _cross_file_python_findings(
         parsed[path] = (tree, relative_path)
         module_paths[_python_module_name(root, path)] = path
 
-    if len(parsed) < 2:
+    if not parsed:
         return []
+    if len(parsed) < 2:
+        return _class_attribute_taint_findings(sources, parsed)
 
-    summaries: dict[tuple[Path, str], list[tuple[str, str, int, str]]] = {}
+    function_nodes = {
+        (path, node.name): node
+        for path, (tree, _) in parsed.items()
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    import_maps: dict[Path, tuple[dict[str, str], dict[str, tuple[str, str]]]] = {}
     for path, (tree, _) in parsed.items():
-        for function in (
-            node for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        ):
-            params = {
-                argument.arg
-                for argument in [
-                    *function.args.posonlyargs,
-                    *function.args.args,
-                    *function.args.kwonlyargs,
-                ]
-            }
-            if function.args.vararg:
-                params.add(function.args.vararg.arg)
-            if function.args.kwarg:
-                params.add(function.args.kwarg.arg)
-            parameter_origins = {parameter: {parameter} for parameter in params}
-            for _ in range(len(function.body) + 1):
-                changed = False
-                for statement in ast.walk(function):
-                    if isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                        value = statement.value
-                        origins = set().union(*(
-                            parameter_origins.get(name, set())
-                            for name in _expression_names(value)
-                        ))
-                        if origins:
-                            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-                            for target in targets:
-                                for name in _ast_assigned_names(target):
-                                    if not origins.issubset(parameter_origins.get(name, set())):
-                                        parameter_origins.setdefault(name, set()).update(origins)
-                                        changed = True
-                if not changed:
-                    break
-
-            sink_summaries = []
-            for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
-                try:
-                    name = ast.unparse(call.func)
-                    call_code = ast.get_source_segment(sources[path][1], call) or ast.unparse(call)
-                except (AttributeError, ValueError):
-                    continue
-                sink, args = _sink_arguments(call, name)
-                if not sink:
-                    continue
-                used_names = set().union(*(_expression_names(arg) for arg in args))
-                used_params = set().union(*(
-                    parameter_origins.get(name, set())
-                    for name in used_names
-                ))
-                for parameter in used_params:
-                    sink_summaries.append((parameter, sink, call.lineno, call_code))
-            if sink_summaries:
-                summaries[(path, function.name)] = sink_summaries
-
-    results = []
-    for caller_path, (tree, caller_relative) in parsed.items():
-        current_module = _python_module_name(root, caller_path)
+        current_module = _python_module_name(root, path)
+        if path.name == "__init__.py":
+            current_module = f"{current_module}.__init__"
         module_aliases: dict[str, str] = {}
         function_aliases: dict[str, tuple[str, str]] = {}
-        for imported in (item for item in ast.walk(tree) if isinstance(item, (ast.Import, ast.ImportFrom))):
+        for imported in (
+            item for item in ast.walk(tree)
+            if isinstance(item, (ast.Import, ast.ImportFrom))
+        ):
             if isinstance(imported, ast.Import):
                 for alias in imported.names:
                     module_aliases[alias.asname or alias.name.split(".")[0]] = (
@@ -2127,12 +2428,182 @@ def _cross_file_python_findings(
                     module_aliases[alias.asname or alias.name] = (
                         f"{imported_module}.{alias.name}"
                     )
+        import_maps[path] = module_aliases, function_aliases
 
+    def resolve_project_call(path: Path, call: ast.Call) -> tuple[Path, str] | None:
+        tree, _ = parsed[path]
+        module_aliases, function_aliases = import_maps[path]
+        if isinstance(call.func, ast.Name):
+            name = call.func.id
+            if name in function_aliases:
+                module, function_name = function_aliases[name]
+                target_path = module_paths.get(module)
+                return (target_path, function_name) if target_path else None
+            if (path, name) in function_nodes:
+                return path, name
+        if isinstance(call.func, ast.Attribute):
+            if isinstance(call.func.value, ast.Name):
+                module = module_aliases.get(call.func.value.id)
+                target_path = module_paths.get(module or "")
+                if target_path:
+                    return target_path, call.func.attr
+            try:
+                call_name = ast.unparse(call.func)
+            except (AttributeError, ValueError):
+                return None
+            if call_name.count(".") >= 1:
+                module, function_name = call_name.rsplit(".", 1)
+                target_path = module_paths.get(module)
+                if target_path:
+                    return target_path, function_name
+        return None
+
+    summaries: dict[
+        tuple[Path, str],
+        list[tuple[str, str, Path, int, str, tuple[tuple[Path, str], ...]]],
+    ] = {}
+    for path, (tree, _) in parsed.items():
+        for function in (
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ):
+            params = {
+                argument.arg
+                for argument in [
+                    *function.args.posonlyargs,
+                    *function.args.args,
+                    *function.args.kwonlyargs,
+                ]
+            }
+            if function.args.vararg:
+                params.add(function.args.vararg.arg)
+            if function.args.kwarg:
+                params.add(function.args.kwarg.arg)
+            parameter_origins = {parameter: {parameter} for parameter in params}
+            parameter_sanitizers: dict[str, set[str]] = {}
+            for _ in range(len(function.body) + 1):
+                changed = False
+                for statement in ast.walk(function):
+                    if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                        value = statement.value
+                        origins = set().union(*(
+                            parameter_origins.get(name, set())
+                            for name in _expression_names(value)
+                        ))
+                        if origins:
+                            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                            for target in targets:
+                                for name in _ast_assigned_names(target):
+                                    if not origins.issubset(parameter_origins.get(name, set())):
+                                        parameter_origins.setdefault(name, set()).update(origins)
+                                        changed = True
+                            sanitized = _project_sanitizer_sinks(value)
+                            if isinstance(value, ast.Name):
+                                sanitized = parameter_sanitizers.get(value.id, set())
+                            for target in targets:
+                                for name in _ast_assigned_names(target):
+                                    if sanitized:
+                                        if parameter_sanitizers.get(name) != sanitized:
+                                            parameter_sanitizers[name] = set(sanitized)
+                                            changed = True
+                                    elif name in parameter_sanitizers:
+                                        del parameter_sanitizers[name]
+                                        changed = True
+                if not changed:
+                    break
+
+            sink_summaries = []
+            for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
+                try:
+                    name = ast.unparse(call.func)
+                    call_code = ast.get_source_segment(sources[path][1], call) or ast.unparse(call)
+                except (AttributeError, ValueError):
+                    continue
+                sink, args = _sink_arguments(call, name)
+                if not sink:
+                    continue
+                args = [
+                    argument
+                    for argument in args
+                    if not _project_sanitized_for_sink(argument, sink)
+                ]
+                used_names = set().union(*(_expression_names(arg) for arg in args))
+                used_params = set().union(*(
+                    parameter_origins.get(name, set())
+                    for name in used_names
+                    if sink not in parameter_sanitizers.get(name, set())
+                ))
+                for parameter in used_params:
+                    sink_summaries.append((
+                        parameter,
+                        sink,
+                        path,
+                        call.lineno,
+                        call_code,
+                        ((path, function.name),),
+                    ))
+            if sink_summaries:
+                summaries[(path, function.name)] = sink_summaries
+
+    max_depth = max(8, len(function_nodes) + 1)
+    for _ in range(max_depth):
+        additions: dict[
+            tuple[Path, str],
+            list[tuple[str, str, Path, int, str, tuple[tuple[Path, str], ...]]],
+        ] = {}
+        for caller_key, function in function_nodes.items():
+            path, _ = caller_key
+            parameter_origins = _function_parameter_origins(function)
+            parameter_sanitizers = _function_sanitized_values(function)
+            for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
+                callee_key = resolve_project_call(path, call)
+                if callee_key is None:
+                    continue
+                callee_function = function_nodes.get(callee_key)
+                if callee_function is None:
+                    continue
+                for callee_summary in summaries.get(callee_key, []):
+                    parameter, sink, sink_path, sink_line, sink_code, chain = callee_summary
+                    if caller_key in chain or len(chain) >= max_depth:
+                        continue
+                    argument = _call_argument_for_parameter(
+                        call,
+                        callee_function,
+                        parameter,
+                    )
+                    if _project_sanitized_for_sink(argument, sink) or any(
+                        sink in parameter_sanitizers.get(name, set())
+                        for name in _expression_names(argument)
+                    ):
+                        continue
+                    source_params = set().union(*(
+                        parameter_origins.get(name, set())
+                        for name in _expression_names(argument)
+                    ))
+                    for source_parameter in source_params:
+                        propagated = (
+                            source_parameter,
+                            sink,
+                            sink_path,
+                            sink_line,
+                            sink_code,
+                            (caller_key, *chain),
+                        )
+                        if propagated not in summaries.get(caller_key, []):
+                            additions.setdefault(caller_key, []).append(propagated)
+        if not additions:
+            break
+        for key, items in additions.items():
+            summaries.setdefault(key, []).extend(items)
+
+    results = []
+    for caller_path, (tree, caller_relative) in parsed.items():
         for function in (
             node for node in ast.walk(tree)
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         ):
             tainted_sources: dict[str, tuple[int, str]] = {}
+            source_sanitizers: dict[str, set[str]] = {}
             for _ in range(len(function.body) + 1):
                 changed = False
                 for statement in ast.walk(function):
@@ -2155,74 +2626,45 @@ def _cross_file_python_findings(
                         )
                     if source is None:
                         continue
+                    sanitized_sinks = _project_sanitizer_sinks(value)
+                    if isinstance(value, ast.Name):
+                        sanitized_sinks = source_sanitizers.get(value.id, set())
                     targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
                     for target in targets:
                         for name in _ast_assigned_names(target):
                             if tainted_sources.get(name) != source:
                                 tainted_sources[name] = source
                                 changed = True
+                            if sanitized_sinks:
+                                if source_sanitizers.get(name) != sanitized_sinks:
+                                    source_sanitizers[name] = set(sanitized_sinks)
+                                    changed = True
+                            elif name in source_sanitizers:
+                                del source_sanitizers[name]
+                                changed = True
                 if not changed:
                     break
 
             for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
-                try:
-                    call_name = ast.unparse(call.func)
-                except (AttributeError, ValueError):
+                target_key = resolve_project_call(caller_path, call)
+                if target_key is None:
                     continue
-                target_module = ""
-                target_function = ""
-                if isinstance(call.func, ast.Name) and call.func.id in function_aliases:
-                    target_module, target_function = function_aliases[call.func.id]
-                elif isinstance(call.func, ast.Attribute):
-                    base = call.func.value
-                    suffix = call.func.attr
-                    if isinstance(base, ast.Name) and base.id in module_aliases:
-                        target_module = module_aliases[base.id]
-                        target_function = suffix
-                    elif call_name.count(".") >= 1:
-                        target_module, target_function = call_name.rsplit(".", 1)
-                target_path = module_paths.get(target_module)
-                if target_path is None:
-                    continue
-                target_sinks = summaries.get((target_path, target_function), [])
+                target_path, target_function = target_key
+                target_sinks = summaries.get(target_key, [])
                 if not target_sinks:
                     continue
-                target_parameters = next(
-                        node for node in ast.walk(parsed[target_path][0])
-                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                        and node.name == target_function
-                    ).args
-                target_params = [
-                    argument.arg
-                    for argument in [
-                        *target_parameters.posonlyargs,
-                        *target_parameters.args,
-                        *target_parameters.kwonlyargs,
-                    ]
-                ]
-                bound_offset = (
-                    1
-                    if isinstance(call.func, ast.Attribute)
-                    and target_params
-                    and target_params[0] in {"self", "cls"}
-                    else 0
-                )
+                target_node = function_nodes[target_key]
                 try:
                     call_code = ast.get_source_segment(sources[caller_path][1], call) or ast.unparse(call)
                 except (AttributeError, ValueError):
                     call_code = ast.unparse(call)
-                for parameter, sink, sink_line, sink_code in target_sinks:
-                    argument = next(
-                        (
-                            keyword.value for keyword in call.keywords
-                            if keyword.arg == parameter
-                        ),
-                        None,
-                    )
-                    if argument is None and parameter in target_params:
-                        argument_index = target_params.index(parameter) - bound_offset
-                        if 0 <= argument_index < len(call.args):
-                            argument = call.args[argument_index]
+                for parameter, sink, sink_path, sink_line, sink_code, sink_chain in target_sinks:
+                    argument = _call_argument_for_parameter(call, target_node, parameter)
+                    if _project_sanitized_for_sink(argument, sink) or (
+                        isinstance(argument, ast.Name)
+                        and sink in source_sanitizers.get(argument.id, set())
+                    ):
+                        continue
                     source = next(
                         (
                             tainted_sources[name]
@@ -2237,12 +2679,13 @@ def _cross_file_python_findings(
                             ast.get_source_segment(sources[caller_path][1], argument)
                             or ast.unparse(argument),
                         )
-                    if source is None or caller_path == target_path:
+                    if source is None or caller_path == sink_path:
                         continue
 
-                    target_relative = parsed[target_path][1]
+                    sink_relative = parsed[sink_path][1]
                     issue_names = {
                         "sql": "SQL Injection Riski",
+                        "orm": "ORM Injection Riski",
                         "command": "Command Injection Riski",
                         "path": "Olası Path Traversal",
                         "ssrf": "Olası SSRF",
@@ -2250,11 +2693,22 @@ def _cross_file_python_findings(
                         "redirect": "Olası Open Redirect",
                     }
                     source_line, source_code = source
-                    chain = (
-                        f"{caller_relative}:{source_line} ({source_code}) -> "
-                        f"{caller_relative}:{call.lineno} ({call_code}) -> "
-                        f"{target_relative}:{sink_line} ({sink_code})"
-                    )
+                    function_chain = [
+                        (caller_path, function.name),
+                        *sink_chain,
+                    ]
+                    chain_files = [
+                        parsed[path][1]
+                        for path, _function_name in function_chain
+                    ]
+                    if not chain_files or chain_files[-1] != sink_relative:
+                        chain_files.append(sink_relative)
+                    chain_steps = [
+                        f"{parsed[path][1]}:{function_name}"
+                        for path, function_name in function_chain
+                    ]
+                    chain_steps.append(f"{sink_relative}:{sink_line} ({sink_code})")
+                    chain = " -> ".join(chain_steps)
                     try:
                         function_context = ast.get_source_segment(
                             sources[caller_path][1], function
@@ -2262,26 +2716,223 @@ def _cross_file_python_findings(
                     except (AttributeError, ValueError):
                         function_context = ast.unparse(function)
                     results.append({
-                        "file": f"{caller_relative} -> {target_relative}",
+                        "file": f"{caller_relative} -> {sink_relative}",
                         "abs_path": str(caller_path),
                         "line": call.lineno,
                         "is_binary": False,
                         "issue": (
                             f"{issue_names[sink]} (Çapraz Dosya Veri Akışı: "
-                            f"{caller_relative} -> {target_relative})"
+                            f"{' -> '.join(chain_files)})"
                         ),
                         "code": call_code[:500],
                         "context": (
                             "Çapraz dosya veri akışı:\n"
                             f"Kaynak {caller_relative}:{source_line}: {source_code}\n"
                             f"Çağrı {caller_relative}:{call.lineno}: {call_code}\n"
-                            f"Hedef sink {target_relative}:{sink_line}: {sink_code}"
+                            f"Fonksiyon zinciri: {' -> '.join(chain_steps)}"
+                            f"\nHedef sink {sink_relative}:{sink_line}: {sink_code}"
                         ),
                         "function_context": function_context[:1500],
                         "call_chain": chain,
                         "encoding": "utf-8",
                     })
+    results.extend(_class_attribute_taint_findings(sources, parsed))
     return results
+
+
+def _class_attribute_taint_findings(
+    sources: dict[Path, tuple[str, str]],
+    parsed: dict[Path, tuple[ast.Module, str]],
+) -> list[dict]:
+    findings = []
+    issue_names = {
+        "sql": "SQL Injection Riski",
+        "orm": "ORM Injection Riski",
+        "command": "Command Injection Riski",
+        "path": "Olası Path Traversal",
+        "ssrf": "Olası SSRF",
+        "code": "Tehlikeli Kod Çalıştırma Riski",
+        "redirect": "Olası Open Redirect",
+        "ssti": "Olası SSTI",
+        "deserialize": "Güvensiz Deserialization",
+        "xml": "XXE Riski",
+    }
+
+    for path, (tree, relative_path) in parsed.items():
+        source_text = sources[path][1]
+        for class_node in (
+            node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+        ):
+            methods = [
+                node for node in class_node.body
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+            attribute_sources: dict[
+                str,
+                list[tuple[str, int, str, set[str]]],
+            ] = {}
+            for method in methods:
+                local_sources: dict[str, tuple[int, str]] = {}
+                local_sanitizers: dict[str, set[str]] = {}
+                handler = (
+                    method.name in {"handler", "async_handler"}
+                    or method.name.endswith(("_handler", "_endpoint", "_route"))
+                    or any(
+                        re.search(
+                            r"\b(?:route|api_route|get|post|put|patch|delete)\b",
+                            ast.unparse(decorator),
+                            re.IGNORECASE,
+                        )
+                        for decorator in method.decorator_list
+                    )
+                )
+                for argument in _function_parameters(method):
+                    if argument in {"self", "cls"}:
+                        continue
+                    if handler or re.search(
+                        r"(?:user_input|request_data|payload|input_value)",
+                        argument,
+                        re.IGNORECASE,
+                    ):
+                        argument_node = next(
+                            (
+                                item for item in [
+                                    *method.args.posonlyargs,
+                                    *method.args.args,
+                                    *method.args.kwonlyargs,
+                                ]
+                                if item.arg == argument
+                            ),
+                            None,
+                        )
+                        local_sources[argument] = (
+                            getattr(argument_node, "lineno", method.lineno),
+                            f"parametre {argument}",
+                        )
+
+                for _ in range(len(method.body) + 1):
+                    changed = False
+                    for statement in ast.walk(method):
+                        if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                            continue
+                        value = statement.value
+                        source = next(
+                            (
+                                local_sources[name]
+                                for name in _expression_names(value)
+                                if name in local_sources
+                            ),
+                            None,
+                        )
+                        if source is None and _is_external_input(value):
+                            source = (
+                                getattr(value, "lineno", statement.lineno),
+                                ast.get_source_segment(source_text, value)
+                                or ast.unparse(value),
+                            )
+                        if source is None:
+                            continue
+                        sanitized_sinks = _project_sanitizer_sinks(value)
+                        if isinstance(value, ast.Name):
+                            sanitized_sinks = local_sanitizers.get(value.id, set())
+                        targets = (
+                            statement.targets
+                            if isinstance(statement, ast.Assign)
+                            else [statement.target]
+                        )
+                        for target in targets:
+                            if (
+                                isinstance(target, ast.Attribute)
+                                and isinstance(target.value, ast.Name)
+                                and target.value.id == "self"
+                            ):
+                                attr = f"self.{target.attr}"
+                                item = (
+                                    method.name,
+                                    source[0],
+                                    source[1],
+                                    set(sanitized_sinks),
+                                )
+                                values = attribute_sources.setdefault(attr, [])
+                                if item not in values:
+                                    values.append(item)
+                                    changed = True
+                            for name in _ast_assigned_names(target):
+                                if local_sources.get(name) != source:
+                                    local_sources[name] = source
+                                    changed = True
+                                if sanitized_sinks:
+                                    if local_sanitizers.get(name) != sanitized_sinks:
+                                        local_sanitizers[name] = set(sanitized_sinks)
+                                        changed = True
+                                elif name in local_sanitizers:
+                                    del local_sanitizers[name]
+                                    changed = True
+                    if not changed:
+                        break
+
+            if not attribute_sources:
+                continue
+            for method in methods:
+                for call in (item for item in ast.walk(method) if isinstance(item, ast.Call)):
+                    try:
+                        resolved_name = ast.unparse(call.func)
+                    except (AttributeError, ValueError):
+                        continue
+                    sink, arguments = _sink_arguments(call, resolved_name)
+                    if not sink:
+                        continue
+                    for argument in arguments:
+                        if _project_sanitized_for_sink(argument, sink):
+                            continue
+                        for attribute in _expression_attributes(argument):
+                            for (
+                                setter_name,
+                                source_line,
+                                source_code,
+                                sanitized_sinks,
+                            ) in attribute_sources.get(
+                                attribute,
+                                [],
+                            ):
+                                if sink in sanitized_sinks:
+                                    continue
+                                call_code = (
+                                    ast.get_source_segment(source_text, call)
+                                    or ast.unparse(call)
+                                )
+                                try:
+                                    function_context = (
+                                        ast.get_source_segment(source_text, method)
+                                        or ast.unparse(method)
+                                    )
+                                except (AttributeError, ValueError):
+                                    function_context = ast.unparse(method)
+                                findings.append({
+                                    "file": relative_path,
+                                    "abs_path": str(path),
+                                    "line": call.lineno,
+                                    "is_binary": False,
+                                    "issue": (
+                                        f"{issue_names[sink]} (Sınıf İçi Veri Akışı: "
+                                        f"{class_node.name}.{setter_name} -> "
+                                        f"{class_node.name}.{method.name})"
+                                    ),
+                                    "code": call_code[:500],
+                                    "context": (
+                                        "Sınıf içi taint akışı:\n"
+                                        f"Kaynak {relative_path}:{source_line}: {source_code}\n"
+                                        f"Hedef sink {relative_path}:{call.lineno}: {call_code}"
+                                    ),
+                                    "function_context": function_context[:1500],
+                                    "call_chain": (
+                                        f"{relative_path}:{class_node.name}.{setter_name} -> "
+                                        f"{relative_path}:{class_node.name}.{method.name} -> "
+                                        f"{relative_path}:{call.lineno} ({call_code})"
+                                    ),
+                                    "encoding": "utf-8",
+                                })
+    return findings
 
 
 # ---------------------------------------------------------------------------
