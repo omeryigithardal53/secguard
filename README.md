@@ -65,3 +65,8 @@ Statik analiz kuralları, dolaylı veri akışı senaryoları, yanlış pozitif 
 ```bash
 pytest -v
 ```
+
+## Geliştirici ve Lisans
+
+* **Geliştirici:** Ömer Yiğit Hardal ([@omeryigithardal53](https://github.com/omeryigithardal53))
+* **Lisans:** MIT License — Telif bildirimi için `LICENSE` dosyasına bakın.

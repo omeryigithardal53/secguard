@@ -3,6 +3,7 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
+authors = [{ name = "Ömer Yiğit Hardal" }]
 name = "secguard"
 version = "0.1.0"
 description = "Hybrid AI-assisted security scanner for source code and dependencies"
