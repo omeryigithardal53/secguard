@@ -24,6 +24,18 @@ from secguard.reporter import (
 from secguard.dependency_scanner import scan_dependencies
 
 app = typer.Typer(add_completion=False, no_args_is_help=True, help="SecGuard — Yapay Zeka Destekli Statik Kod Güvenliği (SAST) CLI Aracı")
+
+from importlib.metadata import version as _pkg_version
+
+def _version_cb(v: bool) -> None:
+    if v:
+        typer.echo("SecGuard v" + _pkg_version("secguard"))
+        raise typer.Exit()
+
+@app.callback()
+def _main_cb(version: bool = typer.Option(False, "--version", "-V", callback=_version_cb, is_eager=True, help="Surum bilgisini gosterir.")) -> None:
+    pass
+
 console = Console()
 diagnostic_console = Console(stderr=True)
 SEVERITY_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
