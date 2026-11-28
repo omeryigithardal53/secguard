@@ -867,3 +867,238 @@ def test_sarif_results_include_rule_and_physical_location():
     assert result["ruleId"]
     assert result["level"] == "error"
     assert result["locations"][0]["physicalLocation"]["region"]["startLine"] == 7
+
+
+@pytest.mark.parametrize("expression", ['"md" + "5"', '"5dm"[::-1]'])
+def test_hashlib_new_resolves_folded_weak_hash_names(tmp_path, expression):
+    target = tmp_path / "weak_hash.py"
+    target.write_text(
+        "import hashlib\n"
+        f"algorithm = {expression}\n"
+        "hashlib.new(algorithm)\n"
+    )
+    findings = scan_directory(str(target))
+    assert any("Zayıf Kriptografik Hash" in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'options = {"debug": True, "host": "0.0.0.0"}\napp.run(**options)\n',
+        'options = {}\noptions.update({"debug": True})\napp.run(**options)\n',
+        'options = {"debug": True, "name": request.args["name"]}\napp.run(**options)\n',
+    ],
+)
+def test_app_run_expanded_static_options_are_checked(tmp_path, source):
+    target = tmp_path / "server.py"
+    target.write_text(source)
+    findings = scan_directory(str(target))
+    assert any("Güvensiz Sunucu Yapılandırması" in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        'import subprocess\ndef run():\n    subprocess.run(["sh", "-c", input()])\n',
+        'import subprocess\ndef run():\n    command = ["bash", "-c", input()]\n    subprocess.Popen(command)\n',
+        'import os\ndef run(request):\n    values = {}\n    values["command"] = request.args["cmd"]\n    os.system(values["command"])\n',
+        'import os\ndef run(request):\n    values = {}\n    values.update({"command": request.args["cmd"]})\n    os.system(values["command"])\n',
+        'import os\ndef run(request):\n    source = {"command": request.args["cmd"]}\n    values = {}\n    values.update(source)\n    os.system(values["command"])\n',
+    ],
+)
+def test_subprocess_shell_vectors_with_user_input_are_detected(tmp_path, source):
+    target = tmp_path / "command.py"
+    target.write_text(source)
+    findings = scan_directory(str(target))
+    assert any("Command Injection" in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("import numpy as np\nnp.load('data.npy', allow_pickle=True)\n", "numpy.load allow_pickle=True"),
+        ("import yaml\nyaml.load_all(data, Loader=yaml.Loader)\n", "YAML Deserialization"),
+        ("import yaml\nyaml.load(data, Loader=yaml.SafeLoader)\n", None),
+    ],
+)
+def test_numpy_and_yaml_deserialization_rules(tmp_path, source, expected):
+    target = tmp_path / "deserialize.py"
+    target.write_text(source)
+    findings = scan_directory(str(target))
+    if expected is None:
+        assert not any("YAML Deserialization" in item["issue"] for item in findings)
+    else:
+        assert any(expected in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def run(code):\n    compiled = compile(code, '<input>', 'exec')\n    exec(compiled)\n",
+        "import types\ndef run(code):\n    types.FunctionType(compile(code, '<input>', 'exec'), {})\n",
+    ],
+)
+def test_compiled_untrusted_code_execution_is_detected(tmp_path, source):
+    target = tmp_path / "compile_exec.py"
+    target.write_text(source)
+    findings = scan_directory(str(target))
+    assert any("compile çıktısı" in item["issue"] for item in findings)
+
+
+def test_manual_authorization_jwt_decode_is_detected_without_jwt_library(tmp_path):
+    target = tmp_path / "jwt.py"
+    target.write_text(
+        "import base64, json\n"
+        "def parse(request):\n"
+        '    token = request.headers.get("Authorization").split()[1]\n'
+        "    payload = base64.urlsafe_b64decode(token.split('.')[1])\n"
+        "    return json.loads(payload)\n"
+    )
+    findings = scan_directory(str(target))
+    assert any("Doğrulanmamış JWT" in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        (
+            "import jinja2\ndef render(request):\n"
+            "    env = jinja2.Environment()\n"
+            "    return env.from_string(request.args['template']).render()\n",
+            "SSTI",
+        ),
+        (
+            "from pathlib import Path\n"
+            "def read(request):\n"
+            "    return (Path('/srv/data') / request.args['name']).read_text()\n",
+            "Path Traversal",
+        ),
+        (
+            "import requests\ndef fetch(request):\n"
+            "    client = requests.Session()\n"
+            "    return client.get(request.args['url'])\n",
+            "SSRF",
+        ),
+        (
+            "def redirect(request, response):\n"
+            '    response.headers["Location"] = request.args["next"]\n',
+            "Open Redirect",
+        ),
+        (
+            "def redirect(request):\n"
+            '    headers = {"Location": request.args["next"]}\n',
+            "Open Redirect",
+        ),
+        (
+            "def unpack(archive, destination):\n"
+            "    for member in archive.getmembers():\n"
+            "        target = destination / member.name\n"
+            "        with open(target, 'wb') as output:\n"
+            "            output.write(archive.extractfile(member).read())\n",
+            "Tar Slip",
+        ),
+    ],
+)
+def test_indirect_python_object_taint_patterns(tmp_path, source, expected):
+    target = tmp_path / "taint.py"
+    target.write_text(source)
+    findings = scan_directory(str(target))
+    assert any(expected in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import os, hashlib\nhashlib.new(os.environ['HASH_ALGORITHM'])\n",
+        "def lookup(cursor, user_id):\n"
+        "    cursor.execute('SELECT * FROM users WHERE id = ?', (user_id,))\n",
+        "import yaml\nyaml.safe_load(data)\n",
+        "import hmac\nhmac.compare_digest(expected, supplied)\n",
+    ],
+)
+def test_safe_indirect_python_patterns_are_not_reported(tmp_path, source):
+    target = tmp_path / "safe.py"
+    target.write_text(source)
+    findings = scan_directory(str(target))
+    issues = "\n".join(item["issue"] for item in findings)
+    assert "Zayıf Kriptografik Hash" not in issues
+    assert "SQL Injection" not in issues
+    assert "YAML Deserialization" not in issues
+    assert "Command Injection" not in issues
+
+
+@pytest.mark.parametrize(
+    "key, expression",
+    [
+        ("SECRET_KEY", '"terces"[::-1]'),
+        ("API_KEY", '"yek-ipa"[::-1]'),
+        ("TOKEN", '"nekot"[::-1]'),
+        ("PASSWORD", '"drowssap"[::-1]'),
+    ],
+)
+def test_config_update_reports_folded_hardcoded_secrets(tmp_path, key, expression):
+    target = tmp_path / "config.py"
+    target.write_text(f"config.update({{{key!r}: {expression}}})\n")
+
+    findings = scan_directory(str(target))
+
+    assert any("Hardcoded Secret / API Key" in item["issue"] for item in findings)
+
+
+def test_environ_update_is_excluded_from_config_update_secret_rule(tmp_path):
+    target = tmp_path / "config.py"
+    target.write_text('import os\nos.environ.update({"SECRET_KEY": "hardcoded-value"})\n')
+
+    findings = scan_directory(str(target))
+
+    assert not any("Hardcoded Secret / API Key" in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    "client",
+    ["requests.Session()", "httpx.Client()"],
+)
+def test_module_level_http_clients_are_tracked_in_route_functions(tmp_path, client):
+    target = tmp_path / "routes.py"
+    target.write_text(
+        f"import requests, httpx\nhttp = {client}\n"
+        "def route(request):\n"
+        "    return http.get(request.args['url'])\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert any("SSRF" in item["issue"] for item in findings)
+
+
+def test_flask_three_tuple_location_header_is_open_redirect(tmp_path):
+    target = tmp_path / "routes.py"
+    target.write_text(
+        "def route(request):\n"
+        '    return "redirecting", 302, {"Location": request.args["next"]}\n'
+    )
+
+    findings = scan_directory(str(target))
+
+    assert any("Open Redirect" in item["issue"] for item in findings)
+
+
+@pytest.mark.parametrize(
+    "sink",
+    [
+        "send_file(Path('/srv/files') / request.args['name'])",
+        "send_from_directory('/srv/files', Path('/srv/files') / request.args['name'])",
+        "open(Path('/srv/files') / request.args['name'])",
+    ],
+)
+def test_path_division_is_flagged_when_passed_directly_to_file_sinks(tmp_path, sink):
+    target = tmp_path / "download.py"
+    target.write_text(
+        "from pathlib import Path\n"
+        "def download(request):\n"
+        f"    return {sink}\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert any("Path Traversal" in item["issue"] for item in findings)

@@ -93,6 +93,7 @@ def get_scan_stats() -> dict:
 
 SQL_KEYWORDS = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\b", re.IGNORECASE)
 SENSITIVE_LOG_NAME = re.compile(r"(?i)(?:pass(?:word|wd)?|pwd|secret|token|credential|api[_-]?key)")
+_STATIC_UNKNOWN = object()
 
 
 def R(name: str, pattern: str, exclude: str | None = None):
@@ -857,6 +858,8 @@ def _python_rule_scan_lines(
 def _apply_known_secrets(lines: list[str], line_issues: dict[int, str]) -> None:
     for idx, line in enumerate(lines):
         lineno = idx + 1
+        if _OS_ENVIRON_UPDATE.search(line):
+            continue
         text = line[:MAX_LINE_LEN]
         for name, pat in KNOWN_SECRET_RULES:
             if pat.search(text):
@@ -868,7 +871,7 @@ def _apply_generic_secrets(lines: list[str], ext: str, line_issues: dict[int, st
     allow_unquoted = ext in UNQUOTED_SECRET_EXTENSIONS
     for idx, line in enumerate(lines):
         lineno = idx + 1
-        if lineno in line_issues:
+        if lineno in line_issues or _OS_ENVIRON_UPDATE.search(line):
             continue
         issue = _secret_issue(line, allow_unquoted) or _uri_issue(line)
         if issue:
@@ -877,6 +880,7 @@ def _apply_generic_secrets(lines: list[str], ext: str, line_issues: dict[int, st
 
 _HISTORY_SECRET_TOKEN = re.compile(r"(?<![\w])([A-Za-z0-9_+/=-]{24,})(?![\w])")
 _SUPPRESSION_MARKER = re.compile(r"(?:#|//)\s*secguard:\s*ignore\b", re.IGNORECASE)
+_OS_ENVIRON_UPDATE = re.compile(r"\b(?:os\.)?environ\.update\s*\(", re.IGNORECASE)
 
 
 def _has_suppression_comment(line: str, suffix: str) -> bool:
@@ -1095,6 +1099,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         vulnerable_params: dict[str, dict[str, set[str]]] | None = None,
         function_parameters: dict[str, list[str]] | None = None,
         collect_summaries: bool = False,
+        has_jwt_decode: bool = False,
     ):
         self.ast_findings: list[tuple[int, str]] = []
         self.aliases: dict[str, str] = {}
@@ -1117,6 +1122,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.sanitized_sinks: dict[str, set[str]] = {}
         self.dynamic_url_vars: set[str] = set()
         self.template_vars: set[str] = set()
+        self.static_values: dict[str, object] = {}
+        self.module_static_values: dict[str, object] = {}
+        self.module_session_clients: dict[str, str] = {}
+        self.dict_tainted_values: dict[str, dict[object, set[tuple[int, str]]]] = {}
+        self.module_dict_tainted_values: dict[
+            str, dict[object, set[tuple[int, str]]]
+        ] = {}
+        self.session_clients: dict[str, str] = {}
+        self.template_env_vars: set[str] = set()
+        self.compiled_vars: set[str] = set()
+        self.jwt_token_vars: set[str] = set()
+        self.base64_decoded_jwt_vars: set[str] = set()
+        self.shell_command_vectors: set[str] = set()
+        self.has_jwt_decode = has_jwt_decode
 
     def _record_vulnerable_param(self, taint: tuple[int, str] | None, sink: str):
         if not self.collect_summaries or not taint or not self.current_function:
@@ -1145,6 +1164,14 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 return self.tainted_origins[node.id]
             taint = self._taint_info(node, sink)
             return {taint} if taint else set()
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            name = node.value.id
+            key = self._constant_value(node.slice)
+            values = self.dict_tainted_values.get(name, {})
+            if key is not _STATIC_UNKNOWN and key in values:
+                return set(values[key])
+            if values:
+                return {taint for taints in values.values() for taint in taints}
         return {
             taint
             for child in ast.iter_child_nodes(node)
@@ -1404,6 +1431,16 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             if node.id in self.tainted_vars and node.id not in self.sanitized_vars:
                 return self.tainted_vars[node.id]
             return None
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            key = self._constant_value(node.slice)
+            values = self.dict_tainted_values.get(node.value.id, {})
+            taints = (
+                values.get(key, set())
+                if key is not _STATIC_UNKNOWN
+                else {taint for entries in values.values() for taint in entries}
+            )
+            if taints:
+                return next(iter(taints))
         for child in ast.iter_child_nodes(node):
             taint = self._taint_info(child, sink)
             if taint:
@@ -1416,6 +1453,54 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if isinstance(target, (ast.Tuple, ast.List)):
             return [name for elt in target.elts for name in self._target_names(elt)]
         return []
+
+    def _track_session_client(self, name: str, value: ast.AST):
+        resolved = self._resolve_name(value.func) if isinstance(value, ast.Call) else ""
+        if resolved in {"requests.Session", "httpx.Client"}:
+            self.session_clients[name] = (
+                "requests" if resolved == "requests.Session" else "httpx"
+            )
+        elif isinstance(value, ast.Name) and value.id in self.session_clients:
+            self.session_clients[name] = self.session_clients[value.id]
+        else:
+            self.session_clients.pop(name, None)
+
+        if not self.current_function:
+            if name in self.session_clients:
+                self.module_session_clients[name] = self.session_clients[name]
+            else:
+                self.module_session_clients.pop(name, None)
+
+    def _check_config_update_secrets(self, node: ast.Call):
+        if not isinstance(node.func, ast.Attribute) or node.func.attr != "update":
+            return
+        receiver = self._resolve_name(node.func.value)
+        if receiver in {"os.environ", "environ"}:
+            return
+
+        sensitive_keys = {"SECRET_KEY", "API_KEY", "TOKEN", "PASSWORD"}
+        entries = self._static_dictionary(node.args[0]) if node.args else {}
+        for key, value in (entries or {}).items():
+            resolved_value = value if isinstance(value, str) else _STATIC_UNKNOWN
+            if (
+                isinstance(key, str)
+                and key.upper() in sensitive_keys
+                and isinstance(resolved_value, str)
+                and resolved_value
+                and not _is_placeholder(resolved_value)
+            ):
+                self.ast_findings.append((node.lineno, "Hardcoded Secret / API Key"))
+
+        for keyword in node.keywords:
+            resolved_value = self._constant_value(keyword.value)
+            if (
+                keyword.arg
+                and keyword.arg.upper() in sensitive_keys
+                and isinstance(resolved_value, str)
+                and resolved_value
+                and not _is_placeholder(resolved_value)
+            ):
+                self.ast_findings.append((node.lineno, "Hardcoded Secret / API Key"))
 
     def _update_taint(self, target: ast.AST, value: ast.AST):
         taint = self._taint_info(value)
@@ -1470,6 +1555,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def _is_dynamic_string(self, node: ast.AST | None) -> bool:
         if node is None or self._is_constant_string(node):
+            return False
+        if self._constant_value(node) is not _STATIC_UNKNOWN:
             return False
         if self._taint_infos(node):
             return True
@@ -1526,6 +1613,14 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         old_path_vars = self.path_vars
         old_tainted_paths = self.tainted_paths
         old_validated_paths = self.validated_paths
+        old_static_values = self.static_values
+        old_dict_tainted_values = self.dict_tainted_values
+        old_session_clients = self.session_clients
+        old_template_env_vars = self.template_env_vars
+        old_compiled_vars = self.compiled_vars
+        old_jwt_token_vars = self.jwt_token_vars
+        old_base64_decoded_jwt_vars = self.base64_decoded_jwt_vars
+        old_shell_command_vectors = self.shell_command_vectors
         old_current_function = self.current_function
         old_current_parameters = self.current_parameters
         self.tainted_vars = {}
@@ -1540,6 +1635,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.path_vars = set()
         self.tainted_paths = {}
         self.validated_paths = set()
+        self.static_values = {
+            name: value.copy() if isinstance(value, dict) else value
+            for name, value in self.module_static_values.items()
+        }
+        self.dict_tainted_values = {
+            name: {key: set(taints) for key, taints in values.items()}
+            for name, values in self.module_dict_tainted_values.items()
+        }
+        self.session_clients = self.module_session_clients.copy()
+        self.template_env_vars = set()
+        self.compiled_vars = set()
+        self.jwt_token_vars = set()
+        self.base64_decoded_jwt_vars = set()
+        self.shell_command_vectors = set()
 
         parameters = [
             *node.args.posonlyargs,
@@ -1586,6 +1695,14 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.path_vars = old_path_vars
             self.tainted_paths = old_tainted_paths
             self.validated_paths = old_validated_paths
+            self.static_values = old_static_values
+            self.dict_tainted_values = old_dict_tainted_values
+            self.session_clients = old_session_clients
+            self.template_env_vars = old_template_env_vars
+            self.compiled_vars = old_compiled_vars
+            self.jwt_token_vars = old_jwt_token_vars
+            self.base64_decoded_jwt_vars = old_base64_decoded_jwt_vars
+            self.shell_command_vectors = old_shell_command_vectors
             self.current_function = old_current_function
             self.current_parameters = old_current_parameters
 
@@ -1698,6 +1815,221 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             return f"{parent}.{node.attr}" if parent else node.attr
         return ""
 
+    def _constant_value(self, node: ast.AST | None):
+        if node is None:
+            return _STATIC_UNKNOWN
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            return self.static_values.get(node.id, _STATIC_UNKNOWN)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = self._constant_value(node.left)
+            right = self._constant_value(node.right)
+            if isinstance(left, (str, bytes, tuple, list)) and type(left) is type(right):
+                try:
+                    return left + right
+                except (TypeError, ValueError):
+                    return _STATIC_UNKNOWN
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            value = self._constant_value(node.operand)
+            if isinstance(value, int):
+                return -value if isinstance(node.op, ast.USub) else value
+        if isinstance(node, ast.Subscript):
+            value = self._constant_value(node.value)
+            key = self._constant_value(node.slice)
+            if value is not _STATIC_UNKNOWN and key is not _STATIC_UNKNOWN:
+                try:
+                    return value[key]
+                except (KeyError, IndexError, TypeError):
+                    return _STATIC_UNKNOWN
+        if isinstance(node, ast.Slice):
+            lower = self._constant_value(node.lower)
+            upper = self._constant_value(node.upper)
+            step = self._constant_value(node.step)
+            if all(value is _STATIC_UNKNOWN or isinstance(value, int) for value in (lower, upper, step)):
+                return slice(
+                    None if lower is _STATIC_UNKNOWN else lower,
+                    None if upper is _STATIC_UNKNOWN else upper,
+                    None if step is _STATIC_UNKNOWN else step,
+                )
+        if isinstance(node, ast.Dict):
+            result = {}
+            for key_node, value_node in zip(node.keys, node.values):
+                if key_node is None:
+                    continue
+                key = self._constant_value(key_node)
+                value = self._constant_value(value_node)
+                if key is _STATIC_UNKNOWN or value is _STATIC_UNKNOWN:
+                    continue
+                try:
+                    result[key] = value
+                except TypeError:
+                    continue
+            return result
+        return _STATIC_UNKNOWN
+
+    def _static_dictionary(self, node: ast.AST | None) -> dict | None:
+        value = self._constant_value(node)
+        return value if isinstance(value, dict) else None
+
+    def _set_static_assignment(self, target: ast.AST, value: ast.AST):
+        static_value = self._constant_value(value)
+        for name in self._target_names(target):
+            if static_value is _STATIC_UNKNOWN:
+                self.static_values.pop(name, None)
+            else:
+                self.static_values[name] = (
+                    static_value.copy() if isinstance(static_value, dict) else static_value
+                )
+            if not self.current_function:
+                if static_value is _STATIC_UNKNOWN:
+                    self.module_static_values.pop(name, None)
+                else:
+                    self.module_static_values[name] = (
+                        static_value.copy() if isinstance(static_value, dict) else static_value
+                    )
+            if isinstance(value, ast.Dict):
+                per_key = {}
+                for key_node, value_node in zip(value.keys, value.values):
+                    key = self._constant_value(key_node)
+                    if key is _STATIC_UNKNOWN:
+                        continue
+                    taints = self._taint_infos(value_node)
+                    if taints:
+                        per_key[key] = set(taints)
+                self.dict_tainted_values[name] = per_key
+                if not self.current_function:
+                    self.module_dict_tainted_values[name] = {
+                        key: set(taints) for key, taints in per_key.items()
+                    }
+
+        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
+            key = self._constant_value(target.slice)
+            if key is not _STATIC_UNKNOWN:
+                mapping = self.static_values.get(target.value.id)
+                if not isinstance(mapping, dict):
+                    mapping = {}
+                    self.static_values[target.value.id] = mapping
+                value_constant = self._constant_value(value)
+                if value_constant is _STATIC_UNKNOWN:
+                    mapping.pop(key, None)
+                else:
+                    mapping[key] = value_constant
+                taints = self._taint_infos(value)
+                per_key = self.dict_tainted_values.setdefault(target.value.id, {})
+                if taints:
+                    per_key[key] = set(taints)
+                else:
+                    per_key.pop(key, None)
+                if not self.current_function:
+                    self.module_static_values[target.value.id] = mapping.copy()
+                    self.module_dict_tainted_values[target.value.id] = {
+                        item_key: set(item_taints)
+                        for item_key, item_taints in per_key.items()
+                    }
+
+    def _update_tainted_dictionary(self, node: ast.Call):
+        if not isinstance(node.func, ast.Attribute) or node.func.attr != "update":
+            return
+        receiver = node.func.value
+        if not isinstance(receiver, ast.Name):
+            return
+        values = node.args[0] if node.args else next(
+            (keyword.value for keyword in node.keywords if keyword.arg == "other"),
+            None,
+        )
+        mapping = self._static_dictionary(values)
+        if mapping is None and not isinstance(values, ast.Dict):
+            return
+        current = self.static_values.get(receiver.id)
+        if not isinstance(current, dict):
+            current = {}
+            self.static_values[receiver.id] = current
+        per_key = self.dict_tainted_values.setdefault(receiver.id, {})
+        if isinstance(values, ast.Dict):
+            for key_node, value_node in zip(values.keys, values.values):
+                key = self._constant_value(key_node)
+                if key is _STATIC_UNKNOWN:
+                    continue
+                value = self._constant_value(value_node)
+                if value is _STATIC_UNKNOWN:
+                    current.pop(key, None)
+                else:
+                    current[key] = value
+                taints = self._taint_infos(value_node)
+                if taints:
+                    per_key[key] = set(taints)
+                else:
+                    per_key.pop(key, None)
+        elif mapping is not None:
+            source_taints = (
+                self.dict_tainted_values.get(values.id, {})
+                if isinstance(values, ast.Name)
+                else {}
+            )
+            for key, value in mapping.items():
+                current[key] = value
+                per_key.pop(key, None)
+            for key, taints in source_taints.items():
+                per_key[key] = set(taints)
+        if not self.current_function:
+            self.module_static_values[receiver.id] = current.copy()
+            self.module_dict_tainted_values[receiver.id] = {
+                key: set(taints) for key, taints in per_key.items()
+            }
+
+    def _expanded_keywords(self, node: ast.Call) -> dict[str, object]:
+        values = {}
+        for keyword in node.keywords:
+            if keyword.arg is not None:
+                values[keyword.arg] = self._constant_value(keyword.value)
+                continue
+            mapping = self._static_dictionary(keyword.value)
+            if mapping:
+                values.update(mapping)
+        return values
+
+    def _references_authorization_token(self, node: ast.AST | None) -> bool:
+        try:
+            expression = ast.unparse(node) if node is not None else ""
+        except (AttributeError, ValueError):
+            expression = ""
+        if re.search(r"authorization|bearer", expression, re.IGNORECASE):
+            return True
+        return any(
+            isinstance(child, ast.Name) and child.id in self.jwt_token_vars
+            for child in ast.walk(node)
+        ) if node is not None else False
+
+    def _is_manual_jwt_payload(self, node: ast.AST | None) -> bool:
+        if node is None or self.has_jwt_decode:
+            return False
+        decoders = {
+            "base64.b64decode",
+            "base64.urlsafe_b64decode",
+        }
+        for child in ast.walk(node):
+            if (
+                isinstance(child, ast.Call)
+                and self._resolve_name(child.func) in decoders
+                and child.args
+                and self._references_authorization_token(child.args[0])
+            ):
+                return True
+            if isinstance(child, ast.Name) and child.id in self.base64_decoded_jwt_vars:
+                return True
+        return False
+
+    def _contains_compiled_code(self, node: ast.AST | None) -> bool:
+        if node is None:
+            return False
+        return any(
+            isinstance(child, ast.Name) and child.id in self.compiled_vars
+            or isinstance(child, ast.Call)
+            and self._resolve_name(child.func) in {"compile", "builtins.compile"}
+            for child in ast.walk(node)
+        )
+
     @staticmethod
     def _is_constant_string(node: ast.AST | None) -> bool:
         return (
@@ -1706,7 +2038,13 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         )
 
     def _contains_sql(self, node: ast.AST) -> bool:
+        folded = self._constant_value(node)
+        if isinstance(folded, str) and SQL_KEYWORDS.search(folded):
+            return True
         for child in ast.walk(node):
+            folded_child = self._constant_value(child)
+            if isinstance(folded_child, str) and SQL_KEYWORDS.search(folded_child):
+                return True
             if isinstance(child, ast.Constant) and isinstance(child.value, str):
                 if SQL_KEYWORDS.search(child.value):
                     return True
@@ -1715,6 +2053,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         return False
 
     def visit_Assign(self, node: ast.Assign):
+        for target_node in node.targets:
+            self._set_static_assignment(target_node, node.value)
         is_dynamic_sql = self._is_dynamic_sql(node.value)
         contains_sql = self._contains_sql(node.value)
         is_dynamic_url = self._is_dynamic_url(node.value)
@@ -1728,6 +2068,71 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     self.dynamic_url_vars.add(name)
                 else:
                     self.dynamic_url_vars.discard(name)
+                self._track_session_client(name, node.value)
+
+                is_environment = (
+                    isinstance(node.value, ast.Call)
+                    and self._resolve_name(node.value.func)
+                    in {"Environment", "jinja2.Environment"}
+                )
+                if is_environment:
+                    self.template_env_vars.add(name)
+                elif isinstance(node.value, ast.Name) and node.value.id in self.template_env_vars:
+                    self.template_env_vars.add(name)
+                else:
+                    self.template_env_vars.discard(name)
+
+                is_compiled = (
+                    isinstance(node.value, ast.Call)
+                    and self._resolve_name(node.value.func) in {"compile", "builtins.compile"}
+                )
+                if is_compiled:
+                    self.compiled_vars.add(name)
+                elif isinstance(node.value, ast.Name) and node.value.id in self.compiled_vars:
+                    self.compiled_vars.add(name)
+                else:
+                    self.compiled_vars.discard(name)
+
+                is_shell_vector = False
+                if isinstance(node.value, (ast.List, ast.Tuple)) and len(node.value.elts) >= 3:
+                    shell_name = self._constant_value(node.value.elts[0])
+                    shell_flag = self._constant_value(node.value.elts[1])
+                    is_shell_vector = (
+                        isinstance(shell_name, str)
+                        and shell_name in {"sh", "bash", "/bin/sh", "/bin/bash", "cmd"}
+                        and isinstance(shell_flag, str)
+                        and shell_flag in {"-c", "/c"}
+                    )
+                if is_shell_vector:
+                    self.shell_command_vectors.add(name)
+                elif isinstance(node.value, ast.Name) and node.value.id in self.shell_command_vectors:
+                    self.shell_command_vectors.add(name)
+                else:
+                    self.shell_command_vectors.discard(name)
+
+                is_jwt_token = self._references_authorization_token(node.value)
+                if is_jwt_token:
+                    self.jwt_token_vars.add(name)
+                elif isinstance(node.value, ast.Name) and node.value.id in self.jwt_token_vars:
+                    self.jwt_token_vars.add(name)
+                else:
+                    self.jwt_token_vars.discard(name)
+
+                is_jwt_base64 = (
+                    isinstance(node.value, ast.Call)
+                    and self._resolve_name(node.value.func) in {
+                        "base64.b64decode",
+                        "base64.urlsafe_b64decode",
+                    }
+                    and bool(node.value.args)
+                    and self._references_authorization_token(node.value.args[0])
+                ) or self._is_manual_jwt_payload(node.value)
+                if is_jwt_base64:
+                    self.base64_decoded_jwt_vars.add(name)
+                elif isinstance(node.value, ast.Name) and node.value.id in self.base64_decoded_jwt_vars:
+                    self.base64_decoded_jwt_vars.add(name)
+                else:
+                    self.base64_decoded_jwt_vars.discard(name)
         for target_node in node.targets:
             self._update_taint(target_node, node.value)
             for name in self._target_names(target_node):
@@ -1757,6 +2162,34 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             for target_node in node.targets:
                 if isinstance(target_node, ast.Name):
                     self.path_vars.add(target_node.id)
+
+        if isinstance(node.value, ast.Dict):
+            for key_node, value_node in zip(node.value.keys, node.value.values):
+                if (
+                    isinstance(key_node, ast.Constant)
+                    and key_node.value == "Location"
+                    and self._taint_infos(value_node, "ssrf")
+                ):
+                    self.ast_findings.append((
+                        node.lineno,
+                        "Olası Open Redirect (Dinamik Location başlığı)",
+                    ))
+                    break
+
+        for target_node in node.targets:
+            if (
+                isinstance(target_node, ast.Subscript)
+                and isinstance(target_node.value, ast.Attribute)
+                and target_node.value.attr == "headers"
+                and isinstance(target_node.slice, ast.Constant)
+                and target_node.slice.value == "Location"
+                and self._taint_infos(node.value, "ssrf")
+            ):
+                self.ast_findings.append((
+                    node.lineno,
+                    "Olası Open Redirect (Dinamik Location başlığı)",
+                ))
+                break
 
         if isinstance(node.value, ast.Constant) and node.value.value is True:
             for target_node in node.targets:
@@ -1792,8 +2225,23 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_AnnAssign(self, node: ast.AnnAssign):
         if node.value is not None:
+            self._set_static_assignment(node.target, node.value)
             self._update_taint(node.target, node.value)
+            resolved_value = (
+                self._resolve_name(node.value.func)
+                if isinstance(node.value, ast.Call)
+                else ""
+            )
             for name in self._target_names(node.target):
+                self._track_session_client(name, node.value)
+                if resolved_value in {"Environment", "jinja2.Environment"}:
+                    self.template_env_vars.add(name)
+                if resolved_value in {"compile", "builtins.compile"}:
+                    self.compiled_vars.add(name)
+                if self._references_authorization_token(node.value):
+                    self.jwt_token_vars.add(name)
+                if self._is_manual_jwt_payload(node.value):
+                    self.base64_decoded_jwt_vars.add(name)
                 is_dynamic_template = (
                     isinstance(node.value, ast.Call)
                     and self._is_jinja_template_factory(node.value.func)
@@ -1839,6 +2287,104 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 self.sanitized_vars.discard(node.target.id)
         self.generic_visit(node)
 
+    def visit_For(self, node: ast.For):
+        member_names = set(self._target_names(node.target))
+        if member_names:
+            body_nodes = [child for statement in node.body for child in ast.walk(statement)]
+
+            def refers_to_member_name(candidate: ast.AST) -> bool:
+                return any(
+                    isinstance(item, ast.Attribute)
+                    and item.attr == "name"
+                    and isinstance(item.value, ast.Name)
+                    and item.value.id in member_names
+                    for item in ast.walk(candidate)
+                )
+
+            path_names = set()
+            has_member_path = any(
+                (
+                    isinstance(child, ast.BinOp)
+                    and isinstance(child.op, ast.Div)
+                    or isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "joinpath"
+                )
+                and refers_to_member_name(child)
+                for child in body_nodes
+            )
+            for child in body_nodes:
+                if isinstance(child, (ast.Assign, ast.AnnAssign)):
+                    value = child.value
+                    if value is not None and refers_to_member_name(value):
+                        targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+                        path_names.update(
+                            name
+                            for target in targets
+                            for name in self._target_names(target)
+                        )
+
+            writes_member_path = False
+            for child in body_nodes:
+                if not isinstance(child, ast.Call):
+                    continue
+                if isinstance(child.func, ast.Name) and child.func.id in {"open", "io.open"}:
+                    file_arg = child.args[0] if child.args else None
+                    mode = self._constant_value(child.args[1]) if len(child.args) > 1 else "r"
+                    if (
+                        file_arg is not None
+                        and (refers_to_member_name(file_arg) or any(
+                            isinstance(item, ast.Name) and item.id in path_names
+                            for item in ast.walk(file_arg)
+                        ))
+                        and isinstance(mode, str)
+                        and any(flag in mode for flag in "wax")
+                    ):
+                        writes_member_path = True
+                elif isinstance(child.func, ast.Attribute) and child.func.attr in {
+                    "write", "write_text", "write_bytes",
+                }:
+                    writes_member_path = True
+
+            validated = any(
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "is_relative_to"
+                for child in body_nodes
+            ) and any(
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and child.func.attr == "resolve"
+                for child in body_nodes
+            )
+            if has_member_path and writes_member_path and not validated:
+                self.ast_findings.append((
+                    node.lineno,
+                    "Olası Tar Slip (tar member.name hedef dizine doğrulamasız yazılıyor)",
+                ))
+        self.generic_visit(node)
+
+    def visit_Return(self, node: ast.Return):
+        returned = node.value
+        if (
+            isinstance(returned, ast.Tuple)
+            and len(returned.elts) == 3
+            and isinstance(returned.elts[2], ast.Dict)
+        ):
+            headers = returned.elts[2]
+            for key, value in zip(headers.keys, headers.values):
+                if (
+                    isinstance(key, ast.Constant)
+                    and key.value == "Location"
+                    and self._taint_infos(value, "ssrf")
+                ):
+                    self.ast_findings.append((
+                        node.lineno,
+                        "Olası Open Redirect (Dinamik Flask tuple Location başlığı)",
+                    ))
+                    break
+        self.generic_visit(node)
+
     def visit_Compare(self, node: ast.Compare):
         for comp in node.comparators:
             if isinstance(comp, ast.Attribute) and comp.attr == "parents":
@@ -1876,6 +2422,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call):
         func_name = self._resolve_name(node.func)
+        self._update_tainted_dictionary(node)
+        self._check_config_update_secrets(node)
         self._visit_summarized_call(node, func_name)
 
         if (
@@ -1961,6 +2509,11 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             )
             if is_command_sanitized:
                 pass
+            elif (
+                func_name in {"exec", "eval", "builtins.exec", "builtins.eval"}
+                and self._contains_compiled_code(command_arg)
+            ):
+                pass
             elif command_taint:
                 self.ast_findings.append((
                     node.lineno,
@@ -1972,8 +2525,9 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if func_name in {"hashlib.md5", "hashlib.sha1"}:
             self.ast_findings.append((node.lineno, f"Zayıf Kriptografik Hash ({func_name})"))
         elif func_name == "hashlib.new" and node.args:
-            if isinstance(node.args[0], ast.Constant) and str(node.args[0].value).lower() in {"md5", "sha1"}:
-                self.ast_findings.append((node.lineno, f"Zayıf Kriptografik Hash (hashlib.new '{node.args[0].value}')"))
+            algorithm = self._constant_value(node.args[0])
+            if isinstance(algorithm, str) and algorithm.lower() in {"md5", "sha1"}:
+                self.ast_findings.append((node.lineno, f"Zayıf Kriptografik Hash (hashlib.new '{algorithm}')"))
 
         if func_name in {"render_template_string", "flask.render_template_string"} and node.args:
             if self._is_dynamic_string(node.args[0]):
@@ -2000,6 +2554,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 self.ast_findings.append((
                     node.lineno,
                     "Olası SSTI (Dinamik jinja2.Template(...).render(...))",
+                ))
+
+        if isinstance(node.func, ast.Attribute) and node.func.attr == "from_string":
+            receiver = node.func.value
+            dynamic_template = (
+                isinstance(receiver, ast.Name)
+                and receiver.id in self.template_env_vars
+                or isinstance(receiver, ast.Call)
+                and self._resolve_name(receiver.func) in {"Environment", "jinja2.Environment"}
+            )
+            if node.args and dynamic_template and self._is_dynamic_string(node.args[0]):
+                self.ast_findings.append((
+                    node.lineno,
+                    "Olası SSTI (Dinamik jinja2.Environment.from_string)",
                 ))
 
         orm_query_args: list[ast.AST] = []
@@ -2035,17 +2603,32 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 "XXE Riski (Güvensiz Standart XML Parser)",
             ))
 
-        if func_name in {"send_file", "flask.send_file"} and (node.args or node.keywords):
+        if func_name in {
+            "send_file", "flask.send_file",
+            "send_from_directory", "flask.send_from_directory",
+        } and (node.args or node.keywords):
+            is_send_from_directory = func_name.endswith("send_from_directory")
             path_arg = node.args[0] if node.args else next(
-                (kw.value for kw in node.keywords if kw.arg in {"path_or_file", "filename"}),
+                (kw.value for kw in node.keywords if kw.arg in {
+                    "path_or_file", "filename", "path",
+                }),
                 None,
             )
+            if is_send_from_directory:
+                path_arg = (
+                    node.args[1]
+                    if len(node.args) > 1
+                    else next(
+                        (kw.value for kw in node.keywords if kw.arg in {"path", "filename"}),
+                        None,
+                    )
+                )
             path_taint = self._taint_info(path_arg, "path")
             if path_taint:
                 self._record_vulnerable_params(path_arg, "path")
                 self._add_path_finding(
                     path_taint[0],
-                    f"Olası Path Traversal (send_file; kaynak satır {path_taint[0]})",
+                    f"Olası Path Traversal ({func_name}; kaynak satır {path_taint[0]})",
                 )
         elif func_name in {"open", "io.open"} and (node.args or node.keywords):
             arg0 = node.args[0] if node.args else next(
@@ -2063,9 +2646,16 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 self._add_path_finding(self.tainted_paths[arg0.id])
 
         http_methods = {"get", "post", "put", "delete", "patch", "head", "request"}
+        session_package = (
+            self.session_clients.get(node.func.value.id)
+            if isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            else None
+        )
         is_http_call = (
             func_name in {"urllib.request.urlopen"}
             or (func_name.startswith(("requests.", "httpx.")) and func_name.split(".")[-1] in http_methods)
+            or session_package is not None and node.func.attr in http_methods
         )
         if is_http_call:
             verify_disabled = any(
@@ -2074,7 +2664,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             )
             url_arg = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
             if url_arg is None:
-                method = func_name.split(".")[-1]
+                method = node.func.attr if session_package else func_name.split(".")[-1]
                 url_index = 1 if method == "request" and len(node.args) > 1 else 0
                 url_arg = node.args[url_index] if len(node.args) > url_index else None
             dynamic_url = self._is_dynamic_url(url_arg)
@@ -2107,14 +2697,15 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 self.ast_findings.append((node.lineno, "Olası Open Redirect (Doğrulanmamış Yönlendirme)"))
 
         if func_name == "run" or func_name.endswith(".run"):
+            expanded = self._expanded_keywords(node)
             has_debug = any(
                 kw.arg == "debug" and isinstance(kw.value, ast.Constant) and kw.value.value is True
                 for kw in node.keywords
-            )
+            ) or expanded.get("debug") is True
             has_all_ifaces = any(
                 kw.arg == "host" and isinstance(kw.value, ast.Constant) and kw.value.value == "0.0.0.0"
                 for kw in node.keywords
-            )
+            ) or expanded.get("host") == "0.0.0.0"
             if has_debug and has_all_ifaces:
                 self.ast_findings.append((node.lineno, "Güvensiz Sunucu Yapılandırması (debug=True ve host=0.0.0.0)"))
             elif has_debug:
@@ -2122,7 +2713,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             elif has_all_ifaces:
                 self.ast_findings.append((node.lineno, "Tüm Ağ Arayüzlerine Açık Sunucu (host=0.0.0.0)"))
 
-        if func_name == "yaml.load":
+        if func_name in {"yaml.load", "yaml.load_all"}:
             safe_loaders = {"yaml.SafeLoader", "yaml.CSafeLoader", "SafeLoader", "CSafeLoader"}
             has_safe_loader = any(
                 kw.arg == "Loader"
@@ -2134,7 +2725,38 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 for kw in node.keywords
             )
             if not has_safe_loader:
-                self.ast_findings.append((node.lineno, "Güvensiz YAML Deserialization (yaml.load)"))
+                self.ast_findings.append((node.lineno, f"Güvensiz YAML Deserialization ({func_name})"))
+
+        if func_name in {"numpy.load", "np.load"} and any(
+            keyword.arg == "allow_pickle"
+            and isinstance(self._constant_value(keyword.value), bool)
+            and self._constant_value(keyword.value) is True
+            for keyword in node.keywords
+        ):
+            self.ast_findings.append((
+                node.lineno,
+                "Güvensiz Deserialization (numpy.load allow_pickle=True)",
+            ))
+
+        if func_name in {"json.loads", "ujson.loads", "orjson.loads"} and node.args:
+            if self._is_manual_jwt_payload(node.args[0]):
+                self.ast_findings.append((
+                    node.lineno,
+                    "Doğrulanmamış JWT (Authorization token base64 ile çözülüp JSON olarak kullanılıyor)",
+                ))
+
+        if func_name in {"types.FunctionType", "FunctionType"} and node.args:
+            if self._contains_compiled_code(node.args[0]):
+                self.ast_findings.append((
+                    node.lineno,
+                    "Dinamik Kod Çalıştırma (compile çıktısı FunctionType ile çalıştırılıyor)",
+                ))
+        if func_name in {"exec", "builtins.exec", "eval", "builtins.eval"} and node.args:
+            if self._contains_compiled_code(node.args[0]):
+                self.ast_findings.append((
+                    node.lineno,
+                    "Dinamik Kod Çalıştırma (compile çıktısı çalıştırılıyor)",
+                ))
 
         if func_name in {"random.randint", "random.choice", "random.random", "random.randrange", "random.getrandbits"}:
             self.ast_findings.append((node.lineno, f"Zayıf Rastgelelik ({func_name} - Güvenlik Amaçlıysa Riskli)"))
@@ -2178,6 +2800,52 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                             f"Command Injection Riski ({func_name} shell=True{source_suffix})",
                         ))
 
+        subprocess_commands = {
+            "subprocess.run", "subprocess.Popen", "subprocess.call",
+            "subprocess.check_output", "subprocess.check_call",
+        }
+        if func_name in subprocess_commands:
+            argv = node.args[0] if node.args else next(
+                (keyword.value for keyword in node.keywords if keyword.arg in {"args", "cmd"}),
+                None,
+            )
+            is_shell_vector = (
+                isinstance(argv, (ast.List, ast.Tuple))
+                and len(argv.elts) >= 3
+                or isinstance(argv, ast.Name)
+                and argv.id in self.shell_command_vectors
+            )
+            if is_shell_vector and isinstance(argv, (ast.List, ast.Tuple)):
+                shell_name = self._constant_value(argv.elts[0])
+                shell_flag = self._constant_value(argv.elts[1])
+                valid_shells = {"sh", "bash", "/bin/sh", "/bin/bash", "cmd"}
+                valid_flags = {"-c", "/c"}
+                if isinstance(shell_name, str) and shell_name in valid_shells and isinstance(
+                    shell_flag, str
+                ) and shell_flag in valid_flags:
+                    command_values = argv.elts[2:]
+                    command_taints = {
+                        taint
+                        for item in command_values
+                        for taint in self._taint_infos(item, "command")
+                    }
+                    if command_taints:
+                        self._record_vulnerable_params(argv, "command")
+                        source_line = min(taint[0] for taint in command_taints)
+                        self.ast_findings.append((
+                            node.lineno,
+                            f"Command Injection Riski ({func_name} shell vector; kaynak satır {source_line})",
+                        ))
+            elif is_shell_vector and argv is not None:
+                command_taints = self._taint_infos(argv, "command")
+                if command_taints:
+                    self._record_vulnerable_params(argv, "command")
+                    source_line = min(taint[0] for taint in command_taints)
+                    self.ast_findings.append((
+                        node.lineno,
+                        f"Command Injection Riski ({func_name} shell vector; kaynak satır {source_line})",
+                    ))
+
         self.generic_visit(node)
 
     def visit_JoinedStr(self, node: ast.JoinedStr):
@@ -2195,6 +2863,33 @@ def _function_parameter_map(tree: ast.AST) -> dict[str, list[str]]:
                 argument.arg for argument in [*node.args.posonlyargs, *node.args.args]
             ]
     return parameters
+
+
+def _tree_has_jwt_decode(tree: ast.AST) -> bool:
+    jwt_modules = {"jwt"}
+    decode_functions = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "jwt":
+                    jwt_modules.add(alias.asname or "jwt")
+        elif isinstance(node, ast.ImportFrom) and node.module == "jwt":
+            for alias in node.names:
+                if alias.name == "decode":
+                    decode_functions.add(alias.asname or alias.name)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id in decode_functions:
+            return True
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "decode"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in jwt_modules
+        ):
+            return True
+    return False
 
 
 def _summary_snapshot(summaries: dict[str, dict[str, set[str]]]) -> tuple:
@@ -2229,10 +2924,12 @@ def _parse_python(content: str) -> tuple[list[tuple[int, str]], bool]:
     except (SyntaxError, ValueError, RecursionError):
         return [], False
     function_parameters = _function_parameter_map(tree)
+    has_jwt_decode = _tree_has_jwt_decode(tree)
     summaries = _collect_vulnerable_param_summaries(tree, function_parameters)
     visitor = PythonSecurityASTVisitor(
         vulnerable_params=summaries,
         function_parameters=function_parameters,
+        has_jwt_decode=has_jwt_decode,
     )
     visitor.visit(tree)
     for var_name, lineno in visitor.tainted_paths.items():

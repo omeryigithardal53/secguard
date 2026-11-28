@@ -1,0 +1,21 @@
+version: "3.8"
+services:
+  web:
+    image: python:3.7-slim
+    build: .
+    ports:
+      - "80:5000"
+    environment:
+      - DEBUG=1
+      - SECRET_KEY=hardcoded-insecure-key-12345
+      - DB_PASSWORD=admin123
+    volumes:
+      - /:/hostfs:ro          # host root mount
+      - ./data:/app/data
+    privileged: true          # privileged container
+    network_mode: host
+    user: "0:0"               # root
+    security_opt:
+      - apparmor:unconfined
+    cap_add:
+      - ALL

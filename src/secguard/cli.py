@@ -11,7 +11,7 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from secguard.scanner import scan_directory, scan_git_history
 from secguard.web_scanner import scan_url
-from secguard.patcher import apply_patch, preview_patch
+from secguard.patcher import apply_patches, preview_patches
 from secguard.config import detect_provider_from_key, save_config, load_config
 from secguard.ai_engine import analyze_finding, analyze_findings, analyze_url_report
 from secguard.reporter import (
@@ -23,7 +23,7 @@ from secguard.reporter import (
 )
 from secguard.dependency_scanner import scan_dependencies
 
-app = typer.Typer(help="SecGuard - Yapay Zeka Destekli Güvenlik Tarayıcı")
+app = typer.Typer(add_completion=False, no_args_is_help=True, help="SecGuard — Yapay Zeka Destekli Statik Kod Güvenliği (SAST) CLI Aracı")
 console = Console()
 diagnostic_console = Console(stderr=True)
 SEVERITY_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
@@ -182,11 +182,52 @@ def _verify_pytest(target: str) -> subprocess.CompletedProcess:
     )
 
 
+def _isolate_failed_test_patches(
+    target: str,
+    originals: dict[Path, str],
+    patches_by_file: dict[Path, list[dict]],
+) -> list[str]:
+    for file_path, content in originals.items():
+        file_path.write_text(content, encoding="utf-8")
+
+    rejected = []
+    for file_path, patches in patches_by_file.items():
+        for patch in sorted(
+            patches,
+            key=lambda item: int(item.get("line", 0) or 0),
+            reverse=True,
+        ):
+            before_patch = file_path.read_text(encoding="utf-8")
+            applied, status = apply_patches(
+                str(file_path),
+                [patch],
+                backup=False,
+            )
+            if not applied:
+                rejected.append(f"{file_path.name}: {status}")
+                continue
+            try:
+                result = _verify_pytest(target)
+            except OSError as error:
+                result = None
+                reason = f"pytest çalıştırılamadı: {error}"
+            else:
+                reason = (
+                    (result.stdout + "\n" + result.stderr).strip()[-1000:]
+                    if result is not None
+                    else "pytest sonucu alınamadı"
+                )
+            if result is None or result.returncode != 0:
+                file_path.write_text(before_patch, encoding="utf-8")
+                rejected.append(f"{file_path.name}: {reason}")
+    return rejected
+
+
 @app.command()
 def config(
     model: str | None = typer.Option(None, "--model", "-m", help="İsteğe bağlı özel model adı")
 ):
-    """API anahtarını girerek yapay zeka sağlayıcısını otomatik yapılandırır."""
+    """API anahtarını ve yapay zeka sağlayıcısını yapılandırır."""
     console.print("\n[bold cyan]SecGuard Hızlı Kurulum[/bold cyan]")
     api_key = typer.prompt(
         "Groq, Gemini veya OpenRouter API Key yapıştırın (Yerel Ollama için boş bırakıp Enter'a basın)",
@@ -234,7 +275,7 @@ def config(
     )
 
 
-app.command("setup")(config)
+app.command("setup", hidden=True)(config)
 
 
 @app.command()
@@ -277,7 +318,7 @@ def scan(
         help="Belirtilen seviyede veya üzerindeki bulguda çıkış kodu 1 döndür",
     ),
 ):
-    """Kaynak kodu ve PyPI/npm bağımlılıklarını güvenlik açıklarına karşı tarar."""
+    """Kaynak kodları ve bağımlılıkları güvenlik açıklarına karşı tarar."""
     if report_format not in {"table", "json", "sarif", "text", "md"}:
         raise typer.BadParameter(
             "table, json veya sarif değerlerinden biri olmalı.",
@@ -457,7 +498,7 @@ def scan(
 
     verified_count = 0
     verified_findings = []
-    patched_files: set[str] = set()
+    patches_by_file: dict[Path, list[dict]] = {}
     ai_verdicts = {}
     ai_elapsed = 0.0
 
@@ -485,19 +526,6 @@ def scan(
             continue
         is_dependency = item.get("is_dependency", False)
         is_history = item.get("is_history", False)
-        if (
-            fix
-            and not is_dependency
-            and not is_history
-            and not item.get("is_binary")
-            and item["abs_path"] in patched_files
-            and item["code"]
-        ):
-            current_text = Path(item["abs_path"]).read_text(encoding="utf-8", errors="ignore")
-            if item["code"] not in current_text:
-                console.print(f"[dim]Atlandı (önceki yama ile çözüldü): {item['file']}:{item['line']}[/dim]\n")
-                continue
-
         if is_dependency or is_history:
             verdict = item
         else:
@@ -505,6 +533,8 @@ def scan(
 
         if verdict and not is_dependency:
             verdict = dict(verdict)
+            if not verdict.get("fixed_code") and verdict.get("suggested_fix"):
+                verdict["fixed_code"] = verdict["suggested_fix"]
             for code_key in ("fix", "fixed_code"):
                 code = verdict.get(code_key)
                 if isinstance(code, str):
@@ -551,34 +581,34 @@ def scan(
                 elif item.get("is_binary"):
                     console.print("[dim]Binary/APK dosyalar için otomatik kaynak kod yaması uygulanamaz.[/dim]")
                 elif typer.confirm(f"\nBu düzeltme {item['file']} dosyasına uygulansın mı?"):
-                    target_file = Path(item["abs_path"])
-                    snapshot_before = target_file.read_text(encoding="utf-8")
-
-                    patched, status_msg = apply_patch(
-                        item["abs_path"],
-                        verdict.get("vulnerable_code", ""),
-                        verdict["fixed_code"],
-                    )
-
-                    if patched:
-                        # Yama sonrası doğrulama: aynı bulgu dosyada hâlâ duruyor mu?
-                        recheck = scan_directory(item["abs_path"])
-                        still_vulnerable = any(
-                            r["issue"] == item["issue"] and r["code"] == item["code"]
-                            for r in recheck
-                        )
-                        if still_vulnerable:
-                            target_file.write_text(snapshot_before, encoding="utf-8")
-                            console.print(
-                                "[bold yellow]Doğrulama başarısız (zafiyet kapanmadı); yama geri alındı (rollback).[/bold yellow]"
-                            )
-                        else:
-                            patched_files.add(item["abs_path"])
-                            console.print(f"[bold green]{status_msg}[/bold green]")
-                    else:
-                        console.print(f"[bold yellow]{status_msg}[/bold yellow]")
+                    if (
+                        isinstance(verdict.get("fixed_code"), str)
+                        and verdict["fixed_code"].strip()
+                        and verdict.get("patch_applicable") is not False
+                    ):
+                        target_file = Path(item["abs_path"])
+                        patches_by_file.setdefault(target_file, []).append({
+                            "line": item.get("line", 0),
+                            "vulnerable_code": verdict.get("vulnerable_code") or item.get("code", ""),
+                            "fixed_code": verdict.get("fixed_code", ""),
+                        })
             if table_mode:
                 console.print()
+
+    for target_file, patches in patches_by_file.items():
+        applied_indexes, status_msg = apply_patches(
+            str(target_file),
+            patches,
+        )
+        if applied_indexes:
+            console.print(
+                f"[bold green]{target_file.name}: {status_msg} "
+                f"({len(applied_indexes)}/{len(patches)} yama)[/bold green]"
+            )
+        else:
+            console.print(
+                f"[bold yellow]{target_file.name}: {status_msg}[/bold yellow]"
+            )
 
     if verified_count == 0 and table_mode:
         console.print("[bold green]Yapay zeka incelemesi tamamlandı: Gerçek bir zafiyet bulunmadı (yanlış alarmlar elendi).[/bold green]")
@@ -605,7 +635,7 @@ def fix_command(
         help="Belirtilen seviyede veya üzerindeki bulguda çıkış kodu 1 döndür",
     ),
 ):
-    """Güvenlik yamalarını üret, unified diff göster ve isteğe bağlı uygula."""
+    """Güvenlik yamaları üretir, diff gösterir ve isteğe bağlı uygular."""
     fail_on = _validate_fail_on(fail_on)
     if verify_tests and not apply:
         raise typer.BadParameter("--verify-tests için --apply da verilmelidir.")
@@ -624,21 +654,47 @@ def fix_command(
         console.print("[green]Yamalanacak bulgu bulunamadı.[/green]")
         return
 
-    try:
-        verdicts = analyze_findings(candidates, local=local)
-    except Exception as error:
-        console.print(f"[bold red]AI analiz hatası:[/bold red] {error}")
-        raise typer.Exit(code=1)
+    verdicts: list[dict | None] = [None] * len(candidates)
+    missing_indexes = []
+    for index, finding in enumerate(candidates):
+        fixed_code = finding.get("fixed_code") or finding.get("suggested_fix")
+        if type(finding.get("is_vulnerable")) is bool and (
+            not finding["is_vulnerable"]
+            or (
+                isinstance(fixed_code, str)
+                and fixed_code.strip()
+                and finding.get("patch_applicable") is not False
+            )
+        ):
+            cached = dict(finding)
+            cached["fixed_code"] = fixed_code or ""
+            cached["suggested_fix"] = fixed_code or ""
+            verdicts[index] = cached
+        else:
+            missing_indexes.append(index)
+
+    if missing_indexes:
+        try:
+            new_verdicts = analyze_findings(
+                [candidates[index] for index in missing_indexes],
+                local=local,
+            )
+        except Exception as error:
+            console.print(f"[bold red]AI analiz hatası:[/bold red] {error}")
+            raise typer.Exit(code=1)
+        for index, verdict in zip(missing_indexes, new_verdicts):
+            verdicts[index] = verdict
 
     verified = []
     patches_applied: dict[Path, str] = {}
+    patches_by_file: dict[Path, list[dict]] = {}
     patch_failed = False
     for finding, verdict in zip(candidates, verdicts):
         if not verdict or verdict.get("is_vulnerable") is not True:
             continue
         item = {**finding, **verdict}
         verified.append(item)
-        fixed_code = item.get("fixed_code")
+        fixed_code = item.get("fixed_code") or item.get("suggested_fix")
         vulnerable_code = item.get("vulnerable_code") or finding.get("code", "")
         if (
             not isinstance(fixed_code, str)
@@ -656,16 +712,20 @@ def fix_command(
             console.print(f"[yellow]Hedef dosya bulunamadı:[/yellow] {finding.get('file')}")
             patch_failed = patch_failed or apply
             continue
-        preview_ok, diff = preview_patch(
+        patches_by_file.setdefault(file_path, []).append({
+            "line": finding.get("line", 0),
+            "vulnerable_code": str(vulnerable_code),
+            "fixed_code": fixed_code,
+        })
+
+    for file_path, patches in patches_by_file.items():
+        preview_indexes, diff = preview_patches(
             str(file_path),
-            str(vulnerable_code),
-            fixed_code,
+            patches,
+            validate=not apply,
         )
-        if not preview_ok:
-            console.print(
-                f"[yellow]Yama önizlemesi oluşturulamadı:[/yellow] "
-                f"{finding.get('file')}:{finding.get('line')} — {diff}"
-            )
+        if not preview_indexes:
+            console.print(f"[yellow]Yama önizlemesi oluşturulamadı:[/yellow] {diff}")
             patch_failed = patch_failed or apply
             continue
         if diff:
@@ -674,15 +734,17 @@ def fix_command(
             continue
 
         original_content = file_path.read_text(encoding="utf-8")
-        patched, status = apply_patch(
+        applied_indexes, status = apply_patches(
             str(file_path),
-            str(vulnerable_code),
-            fixed_code,
+            patches,
             backup=False,
         )
-        if patched:
+        if applied_indexes:
             patches_applied.setdefault(file_path, original_content)
-            console.print(f"[green]{status}[/green]")
+            console.print(
+                f"[green]{file_path.name}: {status} "
+                f"({len(applied_indexes)}/{len(patches)} yama)[/green]"
+            )
         else:
             patch_failed = True
             console.print(f"[yellow]Yama uygulanmadı:[/yellow] {status}")
@@ -694,16 +756,22 @@ def fix_command(
             test_result = None
             console.print(f"[red]pytest çalıştırılamadı:[/red] {error}")
         if test_result is None or test_result.returncode != 0:
-            for file_path, original_content in patches_applied.items():
-                file_path.write_text(original_content, encoding="utf-8")
+            rejected = _isolate_failed_test_patches(
+                target,
+                patches_applied,
+                patches_by_file,
+            )
             console.print(
-                "[bold yellow]pytest başarısız; bu komutun uyguladığı yamalar geri alındı.[/bold yellow]"
+                "[bold yellow]Toplu pytest doğrulaması başarısız; yamalar tek tek "
+                "denenerek başarısız olanlar geri alındı.[/bold yellow]"
             )
             if test_result is not None:
                 details = (test_result.stdout + "\n" + test_result.stderr).strip()
                 if details:
                     console.print(details[-6000:], markup=False, highlight=False)
-            patch_failed = True
+            for rejection in rejected:
+                console.print(f"[yellow]Geri alındı:[/yellow] {rejection}")
+            patch_failed = patch_failed or bool(rejected)
         else:
             console.print("[green]pytest başarılı; yamalar korundu.[/green]")
 
@@ -716,54 +784,6 @@ def fix_command(
         raise typer.Exit(code=1)
 
 
-@app.command()
-def url(target_url: str = typer.Argument(..., help="Taranacak web sitesi veya link (örn: https://example.com)")):
-    """Canlı bir web sitesini veya linki güvenlik açıklarına karşı denetler."""
-    console.print(f"[bold cyan]Web güvenlik taraması başlatılıyor:[/bold cyan] {target_url}\n")
-
-    with console.status("HTTP başlıkları, SSL ve hassas dizinler kontrol ediliyor..."):
-        try:
-            report = scan_url(target_url)
-        except ConnectionError as e:
-            console.print(f"[bold red]Bağlantı Hatası:[/bold red] {e}")
-            raise typer.Exit(code=1)
-
-    console.print(f"[bold]Hedef URL:[/bold] {report['final_url']} (Durum Kodu: {report['status_code']})")
-    console.print(f"[bold]SSL/HTTPS Durumu:[/bold] {'[green]Geçerli[/green]' if report['ssl_valid'] else '[bold red]GÜVENSİZ / GEÇERSİZ[/bold red]'}")
-
-    if report["redirects"]:
-        console.print(f"[yellow]Yönlendirme Zinciri:[/yellow] {' -> '.join(report['redirects'])}")
-
-    if report["exposed_files"]:
-        console.print(f"[bold red]KRİTİK SIZINTI (Açık Dosyalar):[/bold red] {', '.join(report['exposed_files'])}")
-
-    if report["info_leaks"]:
-        console.print(f"[yellow]Bilgi İfşası Başlıkları:[/yellow] {', '.join(report['info_leaks'])}")
-
-    if report["missing_headers"]:
-        console.print("\n[bold yellow]Eksik Güvenlik Başlıkları:[/bold yellow]")
-        for h in report["missing_headers"]:
-            console.print(f"  • {h}")
-
-    if load_config():
-        with console.status("Yapay zeka risk değerlendirmesi hazırlıyor..."):
-            try:
-                ai_verdict = analyze_url_report(report)
-            except Exception as e:
-                console.print(f"\n[bold red]AI Bağlantı Hatası:[/bold red] {e}")
-                raise typer.Exit(code=1)
-
-        if ai_verdict:
-            console.print()
-            console.print(
-                Panel(
-                    f"[bold]Risk Seviyesi:[/bold] {ai_verdict['risk_level']}\n\n"
-                    f"[bold]Özet:[/bold] {ai_verdict['summary']}\n\n"
-                    f"[bold green]Çözüm Önerileri:[/bold green]\n{ai_verdict['recommendations']}",
-                    title="SecGuard AI Web Güvenlik Raporu",
-                    border_style="cyan",
-                )
-            )
 
 
 if __name__ == "__main__":

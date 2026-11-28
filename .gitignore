@@ -3,9 +3,17 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .env
 .env.*
 !.env.example
 build/
 dist/
 *.bak
+*.sarif
+*.tmp
+*.temp
+report.json
+results.json

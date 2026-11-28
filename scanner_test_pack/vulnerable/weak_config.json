@@ -1,5 +1,0 @@
-{
-  "debug": false,
-  "cors_allowed_origins": ["https://trusted-domain.com"],
-  "note": "synthetic test config; do not use in production"
-}

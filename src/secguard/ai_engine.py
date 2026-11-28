@@ -19,7 +19,7 @@ LOCAL_BASE_URL = "http://localhost:11434/v1"
 LOCAL_API_KEY = "ollama"
 LOCAL_TAGS_URL = "http://localhost:11434/api/tags"
 DEFAULT_LOCAL_MODEL = "qwen2.5-coder:3b"
-MIN_CLOUD_REQUEST_INTERVAL = 0.35
+MIN_CLOUD_REQUEST_INTERVAL = 0.15
 rate_limit_until = 0.0
 _rate_limit_lock = threading.Lock()
 _rate_limit_notice_until = 0.0
@@ -65,7 +65,7 @@ Yanıtını SADECE aşağıdaki JSON formatında ver:
 """
 
 BATCH_SYSTEM_PROMPT = """
-Adayları ayrı ayrı değerlendir; yalnızca JSON dizisi döndür.
+Adayları ayrı ayrı değerlendir; kısa, doğrudan ve yalnızca JSON dizisi döndür.
 Güvenli aday için tam olarak {"index": 0, "is_vulnerable": false} üret.
 Zafiyet için {"index": 0, "is_vulnerable": true, "severity": "HIGH",
 "title": "...", "description": "...", "fix": "..."} alanlarını üret.
@@ -745,12 +745,17 @@ def _call_chat_completion(
         options.update({"max_tokens": 512, "timeout": 120.0})
     else:
         normalized_model = model.lower()
+        if "gpt-oss" in normalized_model or "qwen" in normalized_model:
+            options.update({
+                "reasoning_effort": "low",
+                "max_tokens": max_tokens or 500,
+            })
         if "gpt-oss" in normalized_model:
-            options.update({"reasoning_effort": "low", "max_tokens": 500})
+            options.setdefault("max_tokens", max_tokens or 500)
         elif "qwen3" in normalized_model:
             options.update({
                 "extra_body": {"reasoning_format": "hidden"},
-                "max_tokens": 500,
+                "max_tokens": max_tokens or 500,
             })
         elif max_tokens is not None:
             options["max_tokens"] = max_tokens
@@ -771,12 +776,34 @@ def _call_chat_completion(
                 response_format={"type": "json_object"},
             )
         except Exception as error:
+            if (
+                "reasoning_effort" in options
+                and _reasoning_effort_unsupported(error)
+            ):
+                retry_options = {**options}
+                retry_options.pop("reasoning_effort", None)
+                response = client.chat.completions.create(
+                    **retry_options,
+                    response_format={"type": "json_object"},
+                )
+                return (response.choices[0].message.content or "").strip()
             if _is_local_fallback_error(error) or (
                 local and getattr(error, "status_code", None) in {404, 500}
             ):
                 raise
             response = client.chat.completions.create(**retry_options)
     except Exception as error:
+        if (
+            "reasoning_effort" in options
+            and _reasoning_effort_unsupported(error)
+        ):
+            retry_options = {**options}
+            retry_options.pop("reasoning_effort", None)
+            response = client.chat.completions.create(
+                **retry_options,
+                response_format={"type": "json_object"},
+            )
+            return (response.choices[0].message.content or "").strip()
         if _is_local_fallback_error(error) or (
             local and getattr(error, "status_code", None) in {404, 500}
         ):
@@ -785,6 +812,16 @@ def _call_chat_completion(
             **options,
         )
     return (response.choices[0].message.content or "").strip()
+
+
+def _reasoning_effort_unsupported(error: Exception) -> bool:
+    if getattr(error, "status_code", None) != 400:
+        return False
+    message = str(error).casefold()
+    return "reasoning_effort" in message and any(
+        phrase in message
+        for phrase in ("unsupported", "not support", "unknown", "invalid", "parameter")
+    )
 
 
 def _is_local_fallback_error(error: Exception) -> bool:
@@ -995,6 +1032,21 @@ def _completion_requester(cfg: dict, local: bool):
                     raise
                 status_code = getattr(error, "status_code", None)
                 retry_after = _retry_after_seconds(error) if status_code == 429 else None
+                if (
+                    status_code == 429
+                    and retry_after is not None
+                    and retry_after <= 3
+                    and not short_rate_retry_used
+                ):
+                    short_rate_retry_used = True
+                    wait_seconds, scheduled = _schedule_shared_rate_limit(retry_after)
+                    if scheduled and _claim_rate_limit_notice():
+                        print(
+                            f"Bulut AI rate limit (HTTP 429); "
+                            f"{wait_seconds:g} saniye beklenip aynı model yeniden denenecek."
+                        )
+                    _wait_for_shared_rate_limit()
+                    continue
                 should_recover_model = (
                     status_code in {400, 404}
                     or status_code == 429
@@ -1015,29 +1067,6 @@ def _completion_requester(cfg: dict, local: bool):
                                 f"Groq HTTP {status_code}; {previous_model} yerine "
                                 f"aktif model {next_model} deneniyor."
                             )
-                        continue
-
-                if status_code == 429:
-                    if retry_after is not None and retry_after <= 10 and not short_rate_retry_used:
-                        short_rate_retry_used = True
-                        delay = retry_after
-                        wait_seconds, scheduled = _schedule_shared_rate_limit(delay)
-                        if scheduled and _claim_rate_limit_notice():
-                            print(
-                                f"Bulut AI rate limit (HTTP 429); "
-                                f"{wait_seconds:g} saniye ortak bekleme uygulanıyor."
-                            )
-                        _wait_for_shared_rate_limit()
-                        continue
-                    if retry_after is None and attempt < 3:
-                        delay = 2 ** (attempt + 1)
-                        wait_seconds, scheduled = _schedule_shared_rate_limit(delay)
-                        if scheduled and _claim_rate_limit_notice():
-                            print(
-                                f"Bulut AI rate limit (HTTP 429); "
-                                f"{wait_seconds:g} saniye ortak bekleme uygulanıyor."
-                            )
-                        _wait_for_shared_rate_limit()
                         continue
 
                 if not _is_local_fallback_error(error):
@@ -1148,45 +1177,61 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
     )
 
 
-def _read_finding_code_window(finding: dict) -> str:
+def _read_finding_code_window(
+    finding: dict,
+    source_text: str | None = None,
+) -> str:
     try:
         target_line = max(1, int(finding.get("line", 1)))
     except (TypeError, ValueError):
         target_line = 1
 
-    context = str(finding.get("context", "")).splitlines()
-    if context:
-        first_line = max(1, target_line - 6)
-        window = "\n".join(
-            f"{first_line + offset}: {line[:300]}"
-            for offset, line in enumerate(context[:13])
-        )
-        function_context = str(finding.get("function_context", ""))
-        call_chain = str(finding.get("call_chain", ""))
-        if function_context:
-            window += f"\nSurrounding function:\n{function_context[:900]}"
-        if call_chain:
-            window += f"\nCross-file call chain:\n{call_chain[:900]}"
-        return window
-
     abs_path = finding.get("abs_path")
     if abs_path and not finding.get("is_binary"):
-        start_line = max(1, target_line - 6)
-        end_line = target_line + 6
+        start_line = max(1, target_line - 12)
+        end_line = target_line + 12
         try:
-            window = []
-            source_text, _ = decode_source_bytes(Path(abs_path).read_bytes())
-            with io.StringIO(source_text) as source_file:
-                for line_number, raw_line in enumerate(source_file, start=1):
-                    if start_line <= line_number <= end_line:
-                        window.append(f"{line_number}: {raw_line.rstrip()[:300]}")
-                    if line_number >= end_line:
-                        break
+            if source_text is None:
+                source_text, _ = decode_source_bytes(Path(abs_path).read_bytes())
+            lines = source_text.splitlines()
+            import_lines = [
+                f"{number}: {line[:180]}"
+                for number, line in enumerate(lines[:20], start=1)
+                if re.match(
+                    r"^\s*(?:from\s+\S+\s+import\b|import\s+|"
+                    r"(?:const|let|var)\s+.*\s+from\s+|require\s*\(|"
+                    r"<\?php|use\s+[\w\\]+;)",
+                    line,
+                )
+            ][:8]
+            window = [
+                f"{number}: {lines[number - 1][:180]}"
+                for number in range(start_line, min(end_line, len(lines)) + 1)
+            ]
+            sections = []
+            if import_lines:
+                sections.append("Imports: " + " | ".join(import_lines))
             if window:
-                return "\n".join(window)
+                sections.append("Source: " + " | ".join(window))
+            function_context = str(finding.get("function_context", ""))
+            call_chain = str(finding.get("call_chain", ""))
+            if function_context:
+                sections.append(f"Function: {function_context[:500]}")
+            if call_chain:
+                sections.append(f"Call chain: {call_chain[:500]}")
+            if sections:
+                return "\n".join(sections)[:3200]
         except OSError:
             pass
 
+    context = str(finding.get("context", "")).splitlines()
+    if context:
+        first_line = max(1, target_line - 12)
+        window = "\n".join(
+            f"{first_line + offset}: {line[:180]}"
+            for offset, line in enumerate(context[:25])
+        )
+        return window[:3200]
     return str(finding.get("code", ""))[:300]
 
 
@@ -1203,11 +1248,19 @@ def _batch_context_size(findings: list[dict], windows: list[str]) -> int:
 
 def _render_batch_context(findings: list[dict], windows: list[str]) -> str:
     blocks = []
-    remaining = 2200
-    for index, (finding, window) in enumerate(zip(findings, windows)):
+    remaining = min(12000, max(3200, len(findings) * 750))
+    for position, (finding, window) in enumerate(zip(findings, windows)):
+        index = position
         separator = "\n\n" if blocks else ""
         header = _batch_context_header(index, finding)
-        available = max(0, remaining - len(separator) - len(header) - 1)
+        remaining_findings = len(findings) - position
+        available = max(
+            0,
+            min(
+                remaining - len(separator) - len(header) - 1,
+                max(250, remaining // max(1, remaining_findings) - len(header) - 1),
+            ),
+        )
         block = f"{header}\n{window[:available]}"
         blocks.append(block)
         remaining -= len(separator) + len(block)
@@ -1219,13 +1272,10 @@ def _analyze_finding_batch(
     local: bool = False,
     context_windows: list[str] | None = None,
 ) -> list[dict | None]:
-    if local:
-        return [analyze_finding(finding, local=True) for finding in findings]
-
-    cfg = load_config()
+    cfg = _local_config() if local else load_config()
     if not cfg:
         raise RuntimeError("Yapay zeka ayarları bulunamadı. Önce 'secguard config' komutunu çalıştırın.")
-    request_completion, state = _completion_requester(cfg, local=False)
+    request_completion, state = _completion_requester(cfg, local=local)
 
     if context_windows is None:
         context_windows = [_read_finding_code_window(finding) for finding in findings]
@@ -1243,7 +1293,7 @@ def _analyze_finding_batch(
         for index, finding in enumerate(findings)
     ]
     user_content = (
-        "Kod pencereleri (en fazla 2200 karakter):\n"
+        "Kompakt kod pencereleri (en fazla 12.000 karakter):\n"
         f"```\n{labeled_context}\n```\n"
         "İndeksli bulgular:\n"
         f"{json.dumps(batch_items, ensure_ascii=False)}"
@@ -1253,11 +1303,12 @@ def _analyze_finding_batch(
             {"role": "system", "content": BATCH_SYSTEM_PROMPT},
             {"role": "user", "content": user_content},
         ],
-        max_tokens=650,
+        max_tokens=min(1800, 240 + 110 * len(findings)),
     )
 
     parsed = _extract_json_list(raw_text)
     indexed_results = {}
+    source_cache: dict[str, str] = {}
     if parsed is not None:
         for result in parsed:
             if not isinstance(result, dict):
@@ -1276,6 +1327,7 @@ def _analyze_finding_batch(
                         "explanation": "",
                         "vulnerable_code": "",
                         "fixed_code": "",
+                        "suggested_fix": "",
                         "cwe": "",
                     }
                 continue
@@ -1286,8 +1338,11 @@ def _analyze_finding_batch(
             fix = result.get("fix")
             issue = str(findings[index].get("issue", ""))
             language = _detect_language(findings[index].get("file", ""))
+            abs_path = str(findings[index].get("abs_path") or "")
+            if abs_path and abs_path not in source_cache:
+                source_cache[abs_path] = _read_full_source(findings[index])
             clean_fix = (
-                _clean_patch_text(fix, _read_full_source(findings[index]), language)
+                _clean_patch_text(fix, source_cache.get(abs_path, ""), language)
                 if isinstance(fix, str)
                 else fix
             )
@@ -1322,6 +1377,7 @@ def _analyze_finding_batch(
                     "severity": severity.upper(),
                     "explanation": description,
                     "fixed_code": clean_fix,
+                    "suggested_fix": clean_fix,
                     "vulnerable_code": findings[index].get("code", ""),
                     "cwe": "",
                     "patch_applicable": not clean_fix.startswith(
@@ -1333,10 +1389,10 @@ def _analyze_finding_batch(
     for index, finding in enumerate(findings):
         verdict = indexed_results.get(index)
         if verdict is None:
-            verdict = analyze_finding(
-                finding,
-                local=bool(local or state["using_local"]),
-            )
+            verdicts.append(None)
+            continue
+        if verdict.get("is_vulnerable") and verdict.get("fixed_code"):
+            verdict.setdefault("suggested_fix", verdict["fixed_code"])
         verdicts.append(_apply_finding_policy(finding, verdict))
     return verdicts
 
@@ -1346,32 +1402,66 @@ def analyze_findings(findings: list[dict], local: bool = False) -> list[dict | N
     if not findings:
         return []
 
-    context_windows = [_read_finding_code_window(finding) for finding in findings]
-    batch_indexes = []
-    current = []
-    for index, finding in enumerate(findings):
-        candidate = [*current, index]
-        candidate_findings = [findings[item] for item in candidate]
-        candidate_windows = [context_windows[item] for item in candidate]
-        if current and (
-            len(candidate) > 8
-            or _batch_context_size(candidate_findings, candidate_windows) > 2200
-        ):
-            batch_indexes.append(current)
-            current = [index]
-        else:
-            current = candidate
-    if current:
-        batch_indexes.append(current)
-
     results: list[dict | None] = [None] * len(findings)
+    uncached_indexes = []
+    for index, finding in enumerate(findings):
+        fixed_code = finding.get("fixed_code") or finding.get("suggested_fix")
+        if type(finding.get("is_vulnerable")) is bool and (
+            not finding["is_vulnerable"]
+            or (
+                isinstance(fixed_code, str)
+                and fixed_code.strip()
+                and finding.get("patch_applicable") is not False
+            )
+        ):
+            verdict = {
+                key: value
+                for key, value in finding.items()
+                if key in {
+                    "is_vulnerable", "severity", "title", "explanation",
+                    "vulnerable_code", "cwe", "patch_applicable",
+                }
+            }
+            verdict["fixed_code"] = fixed_code or ""
+            verdict["suggested_fix"] = fixed_code or ""
+            results[index] = _apply_finding_policy(finding, verdict)
+        else:
+            uncached_indexes.append(index)
+
+    grouped_indexes: dict[str, list[int]] = {}
+    for index in uncached_indexes:
+        finding = findings[index]
+        file_key = str(finding.get("abs_path") or finding.get("file") or index)
+        grouped_indexes.setdefault(file_key, []).append(index)
+
+    batch_indexes = []
+    for indexes in grouped_indexes.values():
+        for start in range(0, len(indexes), 15):
+            batch_indexes.append(indexes[start:start + 15])
+    source_cache: dict[str, str] = {}
+    windows = {}
+    for index in uncached_indexes:
+        finding = findings[index]
+        abs_path = str(finding.get("abs_path") or "")
+        if abs_path and abs_path not in source_cache:
+            try:
+                source_cache[abs_path], _ = decode_source_bytes(
+                    Path(abs_path).read_bytes()
+                )
+            except OSError:
+                source_cache[abs_path] = ""
+        windows[index] = _read_finding_code_window(
+            finding,
+            source_cache.get(abs_path) if abs_path else None,
+        )
+
     with ThreadPoolExecutor(max_workers=1 if local else 2) as executor:
         futures = {
             executor.submit(
                 _analyze_finding_batch,
                 [findings[index] for index in indexes],
                 local,
-                [context_windows[index] for index in indexes],
+                [windows[index] for index in indexes],
             ): indexes
             for indexes in batch_indexes
         }

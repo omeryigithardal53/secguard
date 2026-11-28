@@ -1,10 +1,11 @@
 import json
 import subprocess
+from types import SimpleNamespace
 
 from typer.testing import CliRunner
 
 from secguard import ai_engine, cli
-from secguard.patcher import apply_patch
+from secguard.patcher import apply_patch, apply_patches as apply_file_patches
 from secguard.reporter import render_json_report, render_sarif_report
 from secguard.scanner import scan_directory, scan_git_history
 
@@ -56,6 +57,270 @@ def test_fix_apply_writes_validated_patch(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     assert target.read_text() == "value = str(input())\n"
     assert "Düzeltildi" in result.output
+
+
+def test_fix_reuses_triage_patch_and_applies_file_patches_once(tmp_path, monkeypatch):
+    target = tmp_path / "example.py"
+    target.write_text("first = input()\nsecond = input()\n")
+    findings = [
+        {
+            **_finding(target, "first = input()"),
+            "line": 1,
+            "is_vulnerable": True,
+            "severity": "HIGH",
+            "fixed_code": "first = str(input())",
+            "suggested_fix": "first = str(input())",
+            "patch_applicable": True,
+        },
+        {
+            **_finding(target, "second = input()"),
+            "line": 2,
+            "is_vulnerable": True,
+            "severity": "HIGH",
+            "fixed_code": "second = str(input())",
+            "suggested_fix": "second = str(input())",
+            "patch_applicable": True,
+        },
+    ]
+    monkeypatch.setattr(cli, "scan_directory", lambda _target: findings)
+    monkeypatch.setattr(
+        cli,
+        "analyze_findings",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("existing triage fixes must be reused")
+        ),
+    )
+    calls = []
+
+    def apply_spy(file_path, patches, backup=True):
+        calls.append((file_path, list(patches)))
+        return apply_file_patches(file_path, patches, backup=backup)
+
+    monkeypatch.setattr(cli, "apply_patches", apply_spy)
+    result = CliRunner().invoke(
+        cli.app,
+        ["fix", str(target), "--apply", "--local"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert target.read_text() == (
+        "first = str(input())\nsecond = str(input())\n"
+    )
+    assert len(calls) == 1
+    assert len(calls[0][1]) == 2
+
+
+def test_scan_fix_applies_multiple_same_file_patches_without_rescanning(
+    tmp_path,
+    monkeypatch,
+):
+    target = tmp_path / "example.py"
+    target.write_text("first = input()\nsecond = input()\n")
+    findings = [
+        {
+            **_finding(target, "first = input()"),
+            "line": 1,
+        },
+        {
+            **_finding(target, "second = input()"),
+            "line": 2,
+        },
+    ]
+    scan_calls = []
+    monkeypatch.setattr(
+        cli,
+        "scan_directory",
+        lambda _target: scan_calls.append(_target) or findings,
+    )
+    monkeypatch.setattr(
+        cli,
+        "analyze_findings",
+        lambda _findings, local=False: [
+            {
+                "is_vulnerable": True,
+                "severity": "HIGH",
+                "explanation": "Dynamic value.",
+                "vulnerable_code": item["code"],
+                "fixed_code": item["code"].replace("input()", "str(input())"),
+            }
+            for item in _findings
+        ],
+    )
+    calls = []
+
+    def apply_spy(file_path, patches, backup=True):
+        calls.append(list(patches))
+        return apply_file_patches(file_path, patches, backup=backup)
+
+    monkeypatch.setattr(cli, "apply_patches", apply_spy)
+    result = CliRunner().invoke(
+        cli.app,
+        ["scan", str(target), "--fix", "--local", "--no-deps"],
+        input="y\ny\n",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert len(scan_calls) == 1
+    assert len(calls) == 1
+    assert target.read_text() == (
+        "first = str(input())\nsecond = str(input())\n"
+    )
+
+
+def test_analyze_findings_batches_up_to_fifteen_per_file(tmp_path, monkeypatch):
+    target = tmp_path / "batch.py"
+    target.write_text("value = input()\n" * 15)
+    findings = [
+        {
+            "file": target.name,
+            "abs_path": str(target),
+            "line": index + 1,
+            "issue": "Command Injection",
+            "code": "value = input()",
+            "context": "value = input()",
+        }
+        for index in range(15)
+    ]
+    calls = []
+    monkeypatch.setattr(ai_engine, "load_config", lambda: {
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key": "test-key",
+        "model": "qwen-test",
+    })
+
+    def completion_requester(_cfg, local):
+        assert not local
+
+        def request(messages, *, max_tokens=None):
+            calls.append((messages, max_tokens))
+            count = len(findings)
+            return json.dumps([
+                {"index": index, "is_vulnerable": False}
+                for index in range(count)
+            ])
+
+        return request, {"using_local": False}
+
+    monkeypatch.setattr(ai_engine, "_completion_requester", completion_requester)
+
+    verdicts = ai_engine.analyze_findings(findings)
+
+    assert len(verdicts) == 15
+    assert len(calls) == 1
+    assert calls[0][1] == min(1800, 240 + 110 * 15)
+    assert len(json.loads(calls[0][0][1]["content"].split("İndeksli bulgular:\n", 1)[1])) == 15
+
+
+def test_qwen_reasoning_effort_low_is_sent_and_removed_if_unsupported(monkeypatch):
+    calls = []
+
+    class BadRequest(Exception):
+        status_code = 400
+
+    def create(**kwargs):
+        calls.append(kwargs)
+        if "reasoning_effort" in kwargs:
+            raise BadRequest("reasoning_effort is not supported")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="{}"))]
+        )
+
+    client = SimpleNamespace(
+        chat=SimpleNamespace(
+            completions=SimpleNamespace(create=create),
+        )
+    )
+
+    result = ai_engine._call_chat_completion(
+        client,
+        "qwen-reasoner",
+        [{"role": "user", "content": "{}"}],
+        max_tokens=470,
+    )
+
+    assert result == "{}"
+    assert calls[0]["reasoning_effort"] == "low"
+    assert calls[0]["max_tokens"] == 470
+    assert "reasoning_effort" not in calls[1]
+
+
+def test_429_short_retry_reuses_model_then_succeeds(monkeypatch):
+    class RateLimit(Exception):
+        status_code = 429
+        response = SimpleNamespace(headers={"Retry-After": "0.5"})
+
+    class Client:
+        def __init__(self, **_kwargs):
+            pass
+
+    calls = []
+
+    def completion(_client, model, _messages, **_kwargs):
+        calls.append(model)
+        if len(calls) == 1:
+            raise RateLimit()
+        return "ok"
+
+    monkeypatch.setattr(ai_engine, "OpenAI", Client)
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", completion)
+    monkeypatch.setattr(ai_engine, "_wait_for_shared_rate_limit", lambda: None)
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
+    monkeypatch.setattr(ai_engine, "_schedule_shared_rate_limit", lambda delay: (delay, True))
+    monkeypatch.setattr(ai_engine, "_claim_rate_limit_notice", lambda: False)
+    monkeypatch.setattr(ai_engine, "_uses_groq", lambda _cfg: False)
+
+    request, _state = ai_engine._completion_requester({
+        "base_url": "https://example.test/v1",
+        "api_key": "key",
+        "model": "model-a",
+    }, local=False)
+
+    assert request([{"role": "user", "content": "test"}]) == "ok"
+    assert calls == ["model-a", "model-a"]
+
+
+def test_429_long_retry_after_fails_over_without_waiting(monkeypatch):
+    class RateLimit(Exception):
+        status_code = 429
+        response = SimpleNamespace(headers={"Retry-After": "9"})
+
+    class Client:
+        def __init__(self, **_kwargs):
+            pass
+
+    calls = []
+
+    def completion(_client, model, _messages, **_kwargs):
+        calls.append(model)
+        if model == "model-a":
+            raise RateLimit()
+        return "ok"
+
+    monkeypatch.setattr(ai_engine, "OpenAI", Client)
+    monkeypatch.setattr(ai_engine, "_call_chat_completion", completion)
+    monkeypatch.setattr(ai_engine, "_wait_for_shared_rate_limit", lambda: None)
+    monkeypatch.setattr(ai_engine, "_pace_cloud_request", lambda: None)
+    monkeypatch.setattr(
+        ai_engine,
+        "_schedule_shared_rate_limit",
+        lambda _delay: (_ for _ in ()).throw(AssertionError("must fail over without waiting")),
+    )
+    monkeypatch.setattr(ai_engine, "_claim_rate_limit_notice", lambda: False)
+    monkeypatch.setattr(ai_engine, "_uses_groq", lambda _cfg: True)
+    monkeypatch.setattr(
+        ai_engine,
+        "_next_live_groq_model",
+        lambda _cfg, _tried: "model-b",
+    )
+
+    request, _state = ai_engine._completion_requester({
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key": "key",
+        "model": "model-a",
+    }, local=False)
+
+    assert request([{"role": "user", "content": "test"}]) == "ok"
+    assert calls == ["model-a", "model-b"]
 
 
 def test_full_function_patch_replaces_containing_python_function_once(tmp_path):
@@ -169,7 +434,8 @@ def test_fix_invalid_syntax_is_rejected_without_modifying_file(tmp_path, monkeyp
 
     assert result.exit_code == 1
     assert target.read_text() == "const value = input;\n"
-    assert "Tree-sitter sözdizimi hatası" in result.output
+    assert "Tree-sitter" in result.output
+    assert "sözdizimi hatası" in result.output
 
 
 def test_fix_verify_tests_failure_rolls_back_applied_patch(tmp_path, monkeypatch):

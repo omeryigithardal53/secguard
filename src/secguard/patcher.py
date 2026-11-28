@@ -221,11 +221,6 @@ def _tree_sitter_parser(suffix: str):
             return None
         grammar = tree_sitter_typescript
         factory = grammar.language_typescript
-    elif suffix == ".ts":
-        if tree_sitter_typescript is None:
-            return None
-        grammar = tree_sitter_typescript
-        factory = grammar.language_typescript
     elif suffix == ".php":
         grammar = tree_sitter_php
         factory = grammar.language_php
@@ -330,9 +325,27 @@ def _replace_vulnerable_block(
     vulnerable_code: str,
     fixed_code: str,
     suffix: str = "",
+    line_hint: int | None = None,
 ) -> tuple[str | None, str]:
     if vulnerable_code in original_content:
-        match_offset = original_content.index(vulnerable_code)
+        offsets = []
+        offset = 0
+        while True:
+            offset = original_content.find(vulnerable_code, offset)
+            if offset < 0:
+                break
+            offsets.append(offset)
+            offset += len(vulnerable_code)
+        match_offset = (
+            min(
+                offsets,
+                key=lambda candidate: abs(
+                    original_content.count("\n", 0, candidate) + 1 - line_hint
+                ),
+            )
+            if line_hint and len(offsets) > 1
+            else offsets[0]
+        )
         vulnerable_line = original_content.count("\n", 0, match_offset) + 1
         if _function_patch_name(fixed_code, suffix):
             function_content = (
@@ -361,7 +374,10 @@ def _replace_vulnerable_block(
         match_start = -1
         match_end = -1
 
-        for i in range(len(file_lines)):
+        line_order = list(range(len(file_lines)))
+        if line_hint:
+            line_order.sort(key=lambda i: abs(i + 1 - line_hint))
+        for i in line_order:
             if file_lines[i].strip() != vuln_lines[0]:
                 continue
 
@@ -479,65 +495,211 @@ def _tree_sitter_syntax_error(source: str, suffix: str) -> str | None:
     return None
 
 
-def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: bool = True) -> tuple[bool, str]:
-    """Yamayı uygular, sözdizimi doğrular ve geçersiz değişikliği yazmadan reddeder."""
-    target = Path(file_path)
-    if not target.is_file() or not vulnerable_code.strip():
-        return False, "Hedef dosya veya zafiyetli kod bloğu boş."
-
-    try:
-        original_content = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        return False, f"Dosya okunamadı: {error}"
-
-    updated_content, error = _replace_vulnerable_block(
-        original_content,
-        vulnerable_code,
-        fixed_code,
-        target.suffix.lower(),
-    )
-    if updated_content is None:
-        return False, error
-
-    if target.suffix.lower() == ".py":
+def _validate_updated_content(
+    original_content: str,
+    updated_content: str,
+    suffix: str,
+) -> tuple[str | None, str | None]:
+    if suffix == ".py":
         try:
-            orig_tree = ast.parse(original_content)
-            original_undefined = _find_undefined_names(orig_tree)
-        except SyntaxError:
+            original_undefined = _find_undefined_names(ast.parse(original_content))
+        except (SyntaxError, ValueError, RecursionError):
             original_undefined = set()
-
         try:
             tree = ast.parse(updated_content)
-        except SyntaxError as e:
-            return False, f"Yama sözdizimi hatası (SyntaxError: {e.msg}) ürettiği için geri alındı."
-
+        except SyntaxError as error:
+            return None, f"Python SyntaxError: {error.msg}"
         undefined = _find_undefined_names(tree)
         if undefined:
-            updated_content = _inject_missing_imports(updated_content, undefined)
+            updated_content = _inject_missing_imports(
+                updated_content,
+                undefined,
+            )
             try:
                 tree = ast.parse(updated_content)
-            except SyntaxError as e:
-                return False, f"Import ekleme sonrası sözdizimi hatası oluştu, geri alındı ({e.msg})."
-
-            remaining_undefined = _find_undefined_names(tree)
-            newly_undefined = remaining_undefined - original_undefined
+            except SyntaxError as error:
+                return None, f"Import ekleme sonrası SyntaxError: {error.msg}"
+            newly_undefined = _find_undefined_names(tree) - original_undefined
             if newly_undefined:
-                missing_str = ", ".join(sorted(newly_undefined))
-                return False, f"Yama tanımsız isim/eksik import ({missing_str}) içerdiği için geri alındı."
-    else:
-        syntax_error = _tree_sitter_syntax_error(updated_content, target.suffix.lower())
+                missing = ", ".join(sorted(newly_undefined))
+                return None, f"Yeni tanımsız isim/eksik import: {missing}"
+        return updated_content, None
+    syntax_error = _tree_sitter_syntax_error(updated_content, suffix)
+    if syntax_error:
+        return None, syntax_error
+    return updated_content, None
+
+
+def _build_patched_content(
+    original_content: str,
+    patches: list[dict],
+    suffix: str,
+) -> tuple[str, set[int], dict[int, str]]:
+    content = original_content
+    applied: set[int] = set()
+    errors: dict[int, str] = {}
+    ordered = sorted(
+        enumerate(patches),
+        key=lambda pair: int(pair[1].get("line", 0) or 0),
+        reverse=True,
+    )
+    for index, patch in ordered:
+        vulnerable = patch.get("vulnerable_code", "")
+        fixed = patch.get("fixed_code", "")
+        if not isinstance(vulnerable, str) or not isinstance(fixed, str):
+            errors[index] = "Yama kodu geçerli metin değil."
+            continue
+        updated, error = _replace_vulnerable_block(
+            content,
+            vulnerable,
+            fixed,
+            suffix,
+            int(patch.get("line", 0) or 0) or None,
+        )
+        if updated is None:
+            errors[index] = error
+            continue
+        content = updated
+        applied.add(index)
+    return content, applied, errors
+
+
+def preview_patches(
+    file_path: str,
+    patches: list[dict],
+    validate: bool = True,
+) -> tuple[set[int], str]:
+    """Build and syntax-check a set of file patches without writing them."""
+    target = Path(file_path)
+    if not target.is_file() or not patches:
+        return set(), "Hedef dosya veya yama listesi boş."
+    try:
+        original = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        return set(), f"Dosya okunamadı: {error}"
+    updated, applied, errors = _build_patched_content(
+        original,
+        patches,
+        target.suffix.lower(),
+    )
+    if not applied:
+        return set(), "; ".join(errors.values()) or "Uygulanabilir yama bulunamadı."
+    if validate:
+        updated, syntax_error = _validate_updated_content(
+            original,
+            updated,
+            target.suffix.lower(),
+        )
         if syntax_error:
-            return False, f"Yama sözdizimi doğrulamasından geçmedi; geri alındı ({syntax_error})."
+            return set(), f"Dosya yama sonrası doğrulanamadı ({syntax_error})."
+    diff = difflib.unified_diff(
+        original.splitlines(),
+        updated.splitlines(),
+        fromfile=f"a/{target}",
+        tofile=f"b/{target}",
+        lineterm="",
+    )
+    return applied, "\n".join(diff)
+
+
+def apply_patches(
+    file_path: str,
+    patches: list[dict],
+    backup: bool = True,
+) -> tuple[set[int], str]:
+    """Apply a file's patches bottom-to-top with one write and one normal-path validation."""
+    target = Path(file_path)
+    if not target.is_file() or not patches:
+        return set(), "Hedef dosya veya yama listesi boş."
+    try:
+        original = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        return set(), f"Dosya okunamadı: {error}"
+
+    updated, applied, errors = _build_patched_content(
+        original,
+        patches,
+        target.suffix.lower(),
+    )
+    if not applied:
+        return set(), "; ".join(errors.values()) or "Uygulanabilir yama bulunamadı."
+
+    updated, syntax_error = _validate_updated_content(
+        original,
+        updated,
+        target.suffix.lower(),
+    )
+    if syntax_error:
+        accepted: list[int] = []
+        for index, _ in sorted(
+            enumerate(patches),
+            key=lambda pair: int(pair[1].get("line", 0) or 0),
+            reverse=True,
+        ):
+            candidate_indexes = {*accepted, index}
+            candidate_patches = [
+                patch for patch_index, patch in enumerate(patches)
+                if patch_index in candidate_indexes
+            ]
+            candidate, candidate_applied, candidate_errors = _build_patched_content(
+                original,
+                candidate_patches,
+                target.suffix.lower(),
+            )
+            if len(candidate_applied) != len(candidate_indexes):
+                errors[index] = "Yama, diğer değişikliklerle birlikte eşleşmedi."
+                continue
+            candidate, candidate_error = _validate_updated_content(
+                original,
+                candidate,
+                target.suffix.lower(),
+            )
+            if candidate_error is None:
+                accepted = list(candidate_indexes)
+                updated = candidate
+            else:
+                errors[index] = (
+                    f"Yama sözdizimi doğrulamasından geçmedi: {candidate_error}"
+                )
+        if not accepted:
+            return set(), (
+                "Dosya değişmedi; yama(lar) sözdizimi doğrulamasından geçemedi "
+                f"({syntax_error})."
+            )
+        applied = set(accepted)
 
     if backup:
         backup_path = target.with_suffix(target.suffix + ".bak")
         if not backup_path.exists():
             shutil.copy2(target, backup_path)
+    try:
+        target.write_text(updated, encoding="utf-8")
+    except OSError as error:
+        return set(), f"Yama dosyaya yazılamadı: {error}"
 
-    target.write_text(updated_content, encoding="utf-8")
-    status = (
-        f"Düzeltildi! (Yedek: {target.name}.bak)"
-        if backup
-        else "Düzeltildi!"
+    rejected = len(patches) - len(applied)
+    message = "Düzeltildi!"
+    if backup:
+        message += f" (Yedek: {target.name}.bak)"
+    if rejected:
+        message += f" {rejected} yama doğrulama/eşleşme nedeniyle atlandı."
+        details = "; ".join(errors.values())
+        if details:
+            message += f" Ayrıntı: {details}"
+    return applied, message
+
+
+def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: bool = True) -> tuple[bool, str]:
+    """Yamayı uygular, sözdizimi doğrular ve geçersiz değişikliği yazmadan reddeder."""
+    if not vulnerable_code.strip():
+        return False, "Hedef dosya veya zafiyetli kod bloğu boş."
+    applied, message = apply_patches(
+        file_path,
+        [{
+            "line": 0,
+            "vulnerable_code": vulnerable_code,
+            "fixed_code": fixed_code,
+        }],
+        backup=backup,
     )
-    return True, status
+    return 0 in applied, message
