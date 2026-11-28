@@ -1,9 +1,5 @@
 # SecGuard — AI-Assisted SAST CLI Tool
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
-![Python](https://img.shields.io/badge/python-3.10%2B-green)
-![Tests](https://img.shields.io/badge/tests-104%20passed-brightgreen)
-
 **SecGuard**, yazılım projelerinin kaynak kodlarını ve yapılandırma dosyalarını üretim ortamına çıkmadan tarayarak güvenlik zafiyetlerini tespit eden, yanlış alarmları eleyen ve doğrulamalı güvenli kod yamaları üreten komut satırı tabanlı statik kod güvenliği (SAST) aracıdır.
 
 ## Öne Çıkan Özellikler
@@ -20,26 +16,28 @@
 Sanal ortam açmadan doğrudan global `secguard` komutunu kurar:
 
 ```bash
-curl -sSL [https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh](https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh) | bash
+curl -fsSL https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh | bash
 ```
 
-### Seçenek 2: `pipx` ile Doğrudan GitHub Kurulumu (Önerilen)
+Kurulum tamamlandıktan sonra yeni bir terminal açın veya mevcut terminalde `source ~/.zshrc` (Bash için `source ~/.bashrc`) çalıştırın.
+
+### Seçenek 2: `pipx` ile Doğrudan GitHub Kurulumu
 
 ```bash
-pipx install git+[https://github.com/omeryigithardal53/secguard.git](https://github.com/omeryigithardal53/secguard.git)
+pipx install git+https://github.com/omeryigithardal53/secguard.git
 ```
 
 ### Seçenek 3: Geliştirici Kurulumu (Kaynak Koddan)
 
 ```bash
-git clone [https://github.com/omeryigithardal53/secguard.git](https://github.com/omeryigithardal53/secguard.git)
+git clone https://github.com/omeryigithardal53/secguard.git
 cd secguard
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 ```
 
-## Yapılandırma ve Kullanım
+## Kullanım Örnekleri
 
 ```bash
 # API anahtarını (Groq) veya yerel Ollama sağlayıcısını yapılandır
