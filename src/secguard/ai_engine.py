@@ -46,6 +46,8 @@ bulunan importları ekleme.
 PHP kabuk argümanlarında escapeshellarg kullan. eval/exec için sandbox önermeyip
 ast.literal_eval gibi güvenli ayrıştırıcılar kullan. Yamaya ikinci bir tehlikeli komut,
 eval/exec veya RCE satırı ekleme; komutları mümkünse shell=False ile argüman listesi olarak çalıştır.
+DOM XSS düzeltmesinde innerHTML ataması kullanma; metin için textContent, DOM
+düğümleri için createElement() ve appendChild() kullan.
 """
 
 WEB_SYSTEM_PROMPT = """
@@ -78,6 +80,7 @@ kontrolünü kullan. Path(...).resolve() / Path(...).resolve() üretme. Satır n
 önekleri ve kaynakta zaten bulunan importları fix içine koyma.
 PHP kabuk argümanlarında escapeshellarg kullan; eval/exec sandbox önermeyip güvenli
 ayrıştırıcı seç. Yamaya ikinci bir tehlikeli komut/RCE satırı ekleme.
+DOM XSS için innerHTML ataması üretme; textContent veya createElement()/appendChild() kullan.
 Index'i koru; JSON dışında açıklama ekleme.
 """
 
@@ -474,6 +477,11 @@ def _unsafe_patch_feedback(
 ) -> str:
     if not fixed_code.strip():
         return ""
+    if re.search(r"\.innerHTML\s*\+?=", fixed_code, re.IGNORECASE):
+        return (
+            "DOM XSS yaması innerHTML ataması içeremez; metin için textContent, "
+            "DOM düğümleri için createElement() ve appendChild() kullan."
+        )
     if re.search(r"\beval\s*\(", fixed_code):
         return "Yama eval() çalıştırmamalı; bunun yerine ast.literal_eval gibi güvenli bir ayrıştırıcı kullan."
     if re.search(r"\bexec\s*\(", fixed_code):
@@ -641,7 +649,20 @@ def _apply_finding_policy(finding: dict, verdict: dict | None) -> dict | None:
     return result
 
 
-def _safe_patch_fallback(issue: str) -> str:
+def _safe_patch_fallback(issue: str, vulnerable_code: str = "") -> str:
+    if re.search(r"\b(?:DOM\s*)?XSS\b", issue, re.IGNORECASE):
+        safe_code = re.sub(
+            r"\b(?:innerHTML|outerHTML)\b(?=\s*\+?=)",
+            "textContent",
+            vulnerable_code,
+            flags=re.IGNORECASE,
+        )
+        if safe_code != vulnerable_code:
+            return safe_code
+        return (
+            "AI yaması güvenlik doğrulamasından geçmedi; güvenli DOM XSS şablonu: "
+            "element.textContent = untrusted_value;"
+        )
     if "path traversal" in issue.casefold():
         return (
             "AI yaması güvenlik doğrulamasından geçmedi; otomatik uygulamayın. "
@@ -695,7 +716,10 @@ def _preserve_rejected_patch_finding(
     preserved = dict(candidate)
     preserved["severity"] = severity.upper()
     preserved["vulnerable_code"] = aligned_code
-    preserved["fixed_code"] = _safe_patch_fallback(issue)
+    preserved["fixed_code"] = _safe_patch_fallback(issue, aligned_code)
+    preserved["patch_applicable"] = not preserved["fixed_code"].startswith(
+        "AI yaması güvenlik doğrulamasından geçmedi;"
+    )
     return _apply_finding_policy(finding, preserved)
 
 
@@ -1280,7 +1304,10 @@ def _analyze_finding_batch(
             ):
                 continue
             if patch_feedback:
-                clean_fix = _safe_patch_fallback(issue)
+                clean_fix = _safe_patch_fallback(
+                    issue,
+                    findings[index].get("code", ""),
+                )
                 description = (
                     f"{description} AI yaması doğrulamadan geçmedi; "
                     "bulgu korundu ve otomatik uygulanabilir yama üretilmedi."
@@ -1297,6 +1324,9 @@ def _analyze_finding_batch(
                     "fixed_code": clean_fix,
                     "vulnerable_code": findings[index].get("code", ""),
                     "cwe": "",
+                    "patch_applicable": not clean_fix.startswith(
+                        "AI yaması güvenlik doğrulamasından geçmedi;"
+                    ),
                 }
 
     verdicts = []

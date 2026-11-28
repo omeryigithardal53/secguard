@@ -71,6 +71,12 @@ def render_markdown_report(findings: list[dict]) -> str:
             f"- **Önem:** {str(finding.get('severity', 'UNKNOWN')).upper()}",
             f"- **CWE:** {finding.get('cwe') or 'Belirtilmedi'}",
             f"- **Açıklama:** {finding.get('explanation', '')}",
+        ])
+        if finding.get("commit"):
+            lines.append(f"- **Commit:** `{finding['commit']}`")
+        if finding.get("suppressed"):
+            lines.append("- **Durum:** Bastırıldı (`secguard: ignore`)")
+        lines.extend([
             "",
             "### Önerilen yama farkı",
             "",
@@ -133,6 +139,9 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
         }],
     }
     properties = {}
+    if finding.get("commit"):
+        properties["commit"] = str(finding["commit"])
+        properties["isHistoryFinding"] = True
     cwe = finding.get("cwe")
     if cwe:
         properties["cwe"] = str(cwe)
@@ -141,6 +150,11 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
         properties["vulnerabilityIds"] = vulnerability_ids
     if properties:
         result["properties"] = properties
+    if finding.get("suppressed"):
+        result["suppressions"] = [{
+            "kind": "inSource",
+            "justification": "Suppressed by a secguard: ignore comment",
+        }]
 
     vulnerable = str(finding.get("vulnerable_code", ""))
     fixed = str(finding.get("fixed_code", ""))
@@ -186,10 +200,12 @@ def render_text_report(findings: list[dict]) -> str:
         f"Toplam doğrulanmış bulgu: {len(findings)}",
     ]
     for finding in findings:
+        location = f"{finding.get('file', 'Bilinmeyen dosya')}:{finding.get('line', '?')}"
+        if finding.get("commit"):
+            location += f" (commit {finding['commit']})"
         lines.extend([
             "",
-            f"[{str(finding.get('severity', 'UNKNOWN')).upper()}] "
-            f"{finding.get('file', 'Bilinmeyen dosya')}:{finding.get('line', '?')}",
+            f"[{str(finding.get('severity', 'UNKNOWN')).upper()}] {location}",
             f"CWE: {finding.get('cwe') or 'Belirtilmedi'}",
             f"Açıklama: {finding.get('explanation', '')}",
             _patch_diff(finding),
@@ -212,7 +228,7 @@ def _json_finding(finding: dict) -> dict:
     if not fix and finding.get("fixed_version"):
         fix = f"Upgrade to version {finding['fixed_version']}"
 
-    return {
+    result = {
         "file": str(finding.get("file", "unknown")),
         "line": line,
         "severity": str(finding.get("severity", "UNKNOWN")).upper(),
@@ -222,7 +238,12 @@ def _json_finding(finding: dict) -> dict:
             finding.get("description") or finding.get("explanation", "")
         ),
         "fix": str(fix or ""),
+        "suppressed": bool(finding.get("suppressed", False)),
     }
+    if finding.get("commit"):
+        result["commit"] = str(finding["commit"])
+        result["is_history"] = True
+    return result
 
 
 def render_json_report(

@@ -1,8 +1,24 @@
 import ast
 import builtins
+import difflib
 from pathlib import Path
+import re
 import shutil
 import textwrap
+
+try:
+    from tree_sitter import Language, Parser
+    import tree_sitter_c
+    import tree_sitter_javascript
+    import tree_sitter_php
+except ImportError:
+    Language = Parser = None
+    tree_sitter_c = tree_sitter_javascript = tree_sitter_php = None
+
+try:
+    import tree_sitter_typescript
+except ImportError:
+    tree_sitter_typescript = None
 
 COMMON_IMPORTS = {
     "os": "import os",
@@ -117,22 +133,229 @@ def _reindent(code: str, indent: str) -> str:
     return "\n".join(f"{indent}{line}" if line.strip() else "" for line in dedented.splitlines())
 
 
-def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: bool = True) -> tuple[bool, str]:
-    """Yamayı uygular, sözdizimi ve eksik import doğrulaması yapar; hata varsa geri alır."""
-    target = Path(file_path)
-    if not target.exists() or not vulnerable_code.strip():
-        return False, "Hedef dosya veya zafiyetli kod bloğu boş."
-
-    original_content = target.read_text(encoding="utf-8")
-
-    # 1. Aşama: Birebir tam eşleşme
-    if vulnerable_code in original_content:
-        updated_content = original_content.replace(vulnerable_code, fixed_code, 1)
+def _function_patch_name(fixed_code: str, suffix: str) -> str | None:
+    first_line = next(
+        (line.strip() for line in fixed_code.splitlines() if line.strip()),
+        "",
+    )
+    if suffix == ".py":
+        match = re.match(
+            r"^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(",
+            first_line,
+        )
     else:
-        # 2. Aşama: Girinti (indentation) ve boş satır toleranslı eşleşme
+        match = re.match(
+            r"^(?:async\s+)?function\s*\*?\s*&?\s*([A-Za-z_$][\w$]*)\s*\(",
+            first_line,
+            re.IGNORECASE if suffix == ".php" else 0,
+        )
+    return match.group(1) if match else None
+
+
+def _replace_enclosing_python_function(
+    original_content: str,
+    vulnerable_line: int,
+    fixed_code: str,
+) -> str | None:
+    try:
+        original_tree = ast.parse(original_content)
+        patch_tree = ast.parse(textwrap.dedent(fixed_code))
+    except SyntaxError:
+        return None
+
+    original_functions = [
+        node for node in ast.walk(original_tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.lineno < vulnerable_line <= (node.end_lineno or node.lineno)
+    ]
+    if not original_functions:
+        return None
+    original_function = min(
+        original_functions,
+        key=lambda node: (node.end_lineno or node.lineno) - node.lineno,
+    )
+    patch_function = next(
+        (
+            node for node in patch_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ),
+        None,
+    )
+    if patch_function is None or patch_function.name != original_function.name:
+        return None
+
+    original_lines = original_content.splitlines()
+    patch_lines = textwrap.dedent(fixed_code).strip("\n").splitlines()
+    if not patch_lines:
+        return None
+    original_start = original_function.lineno
+    if (
+        patch_lines[0].lstrip().startswith("@")
+        and original_function.decorator_list
+    ):
+        original_start = min(
+            decorator.lineno for decorator in original_function.decorator_list
+        )
+    original_end = original_function.end_lineno or original_function.lineno
+    indent_line = original_lines[original_function.lineno - 1]
+    indent = indent_line[: len(indent_line) - len(indent_line.lstrip())]
+    replacement = _reindent("\n".join(patch_lines), indent).splitlines()
+    updated_lines = (
+        original_lines[: original_start - 1]
+        + replacement
+        + original_lines[original_end:]
+    )
+    return "\n".join(updated_lines) + (
+        "\n" if original_content.endswith("\n") else ""
+    )
+
+
+def _tree_sitter_parser(suffix: str):
+    if Parser is None:
+        return None
+    if suffix in {".js", ".jsx", ".mjs", ".cjs"}:
+        grammar = tree_sitter_javascript
+        factory = grammar.language
+    elif suffix == ".ts":
+        if tree_sitter_typescript is None:
+            return None
+        grammar = tree_sitter_typescript
+        factory = grammar.language_typescript
+    elif suffix == ".ts":
+        if tree_sitter_typescript is None:
+            return None
+        grammar = tree_sitter_typescript
+        factory = grammar.language_typescript
+    elif suffix == ".php":
+        grammar = tree_sitter_php
+        factory = grammar.language_php
+    else:
+        return None
+    try:
+        language = Language(factory())
+        try:
+            return Parser(language)
+        except TypeError:
+            parser = Parser()
+            parser.language = language
+            return parser
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _replace_enclosing_tree_sitter_function(
+    original_content: str,
+    vulnerable_line: int,
+    fixed_code: str,
+    suffix: str,
+) -> str | None:
+    parser = _tree_sitter_parser(suffix)
+    if parser is None:
+        return None
+    original_bytes = original_content.encode("utf-8")
+    patch_source = textwrap.dedent(fixed_code).strip("\n")
+    if suffix == ".php" and not patch_source.lstrip().startswith("<?php"):
+        patch_source = "<?php\n" + patch_source
+    patch_bytes = patch_source.encode("utf-8")
+    original_tree = parser.parse(original_bytes)
+    patch_tree = parser.parse(patch_bytes)
+    if original_tree.root_node.has_error or patch_tree.root_node.has_error:
+        return None
+
+    function_type = "function_definition" if suffix == ".php" else "function_declaration"
+
+    def named_functions(root, source_bytes):
+        pending = [root]
+        while pending:
+            node = pending.pop()
+            if node.type == function_type:
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    name = source_bytes[name_node.start_byte:name_node.end_byte].decode(
+                        "utf-8",
+                        errors="ignore",
+                    )
+                    yield node, name
+            pending.extend(reversed(node.children))
+
+    patch_name = _function_patch_name(fixed_code, suffix)
+    if patch_name is None:
+        return None
+    original_functions = [
+        (node, name)
+        for node, name in named_functions(original_tree.root_node, original_bytes)
+        if name == patch_name
+        and node.start_point.row + 1 < vulnerable_line <= node.end_point.row + 1
+    ]
+    if not original_functions:
+        return None
+    original_function = min(
+        original_functions,
+        key=lambda pair: pair[0].end_point.row - pair[0].start_point.row,
+    )[0]
+    patch_function = next(
+        (
+            node for node, name in named_functions(patch_tree.root_node, patch_bytes)
+            if name == patch_name
+        ),
+        None,
+    )
+    if patch_function is None:
+        return None
+    function_source = patch_bytes[
+        patch_function.start_byte:patch_function.end_byte
+    ].decode("utf-8", errors="ignore")
+
+    line_start = original_bytes.rfind(b"\n", 0, original_function.start_byte) + 1
+    line_prefix = original_bytes[line_start:original_function.start_byte]
+    indent_match = re.match(rb"[ \t]*", line_prefix)
+    indent = indent_match.group(0).decode("utf-8") if indent_match else ""
+    replacement_lines = textwrap.dedent(function_source).strip("\n").splitlines()
+    if not replacement_lines:
+        return None
+    replacement = replacement_lines[0] + "".join(
+        "\n" + (indent + line if line.strip() else "")
+        for line in replacement_lines[1:]
+    )
+    updated_bytes = (
+        original_bytes[:original_function.start_byte]
+        + replacement.encode("utf-8")
+        + original_bytes[original_function.end_byte:]
+    )
+    return updated_bytes.decode("utf-8", errors="ignore")
+
+
+def _replace_vulnerable_block(
+    original_content: str,
+    vulnerable_code: str,
+    fixed_code: str,
+    suffix: str = "",
+) -> tuple[str | None, str]:
+    if vulnerable_code in original_content:
+        match_offset = original_content.index(vulnerable_code)
+        vulnerable_line = original_content.count("\n", 0, match_offset) + 1
+        if _function_patch_name(fixed_code, suffix):
+            function_content = (
+                _replace_enclosing_python_function(
+                    original_content,
+                    vulnerable_line,
+                    fixed_code,
+                )
+                if suffix == ".py"
+                else _replace_enclosing_tree_sitter_function(
+                    original_content,
+                    vulnerable_line,
+                    fixed_code,
+                    suffix,
+                )
+            )
+            if function_content is not None:
+                return function_content, ""
+        return original_content.replace(vulnerable_code, fixed_code, 1), ""
+    else:
         vuln_lines = [line.strip() for line in vulnerable_code.strip().splitlines() if line.strip()]
         if not vuln_lines:
-            return False, "Eşleştirilecek geçerli satır bulunamadı."
+            return None, "Eşleştirilecek geçerli satır bulunamadı."
 
         file_lines = original_content.splitlines()
         match_start = -1
@@ -160,7 +383,26 @@ def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: b
                 break
 
         if match_start == -1:
-            return False, "Otomatik yama eşleşmedi; önerilen kodu elle uygulayabilirsiniz."
+            return None, "Otomatik yama eşleşmedi; önerilen kodu elle uygulayabilirsiniz."
+
+        vulnerable_line = match_start + 1
+        if _function_patch_name(fixed_code, suffix):
+            function_content = (
+                _replace_enclosing_python_function(
+                    original_content,
+                    vulnerable_line,
+                    fixed_code,
+                )
+                if suffix == ".py"
+                else _replace_enclosing_tree_sitter_function(
+                    original_content,
+                    vulnerable_line,
+                    fixed_code,
+                    suffix,
+                )
+            )
+            if function_content is not None:
+                return function_content, ""
 
         first_line = file_lines[match_start]
         base_indent = first_line[: len(first_line) - len(first_line.lstrip())]
@@ -168,9 +410,96 @@ def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: b
 
         new_lines = file_lines[:match_start] + indented_fix.splitlines() + file_lines[match_end:]
         updated_content = "\n".join(new_lines) + ("\n" if original_content.endswith("\n") else "")
+        return updated_content, ""
 
-    # 3. Aşama: Python dosyaları için AST sözdizimi + otomatik import + NameError kontrolü
-    if target.suffix == ".py":
+
+def preview_patch(
+    file_path: str,
+    vulnerable_code: str,
+    fixed_code: str,
+) -> tuple[bool, str]:
+    """Return a unified diff without writing or creating a backup."""
+    target = Path(file_path)
+    if not target.is_file() or not vulnerable_code.strip():
+        return False, "Hedef dosya veya zafiyetli kod bloğu boş."
+    try:
+        original_content = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        return False, f"Dosya okunamadı: {error}"
+    updated_content, error = _replace_vulnerable_block(
+        original_content,
+        vulnerable_code,
+        fixed_code,
+        target.suffix.lower(),
+    )
+    if updated_content is None:
+        return False, error
+    diff = difflib.unified_diff(
+        original_content.splitlines(),
+        updated_content.splitlines(),
+        fromfile=f"a/{target}",
+        tofile=f"b/{target}",
+        lineterm="",
+    )
+    return True, "\n".join(diff)
+
+
+def _tree_sitter_syntax_error(source: str, suffix: str) -> str | None:
+    if Parser is None:
+        return "Tree-sitter kurulu değil; dil sözdizimi doğrulanamadı."
+    if suffix == ".ts":
+        if tree_sitter_typescript is None:
+            return "Tree-sitter TypeScript grammar kurulu değil."
+        grammar = tree_sitter_typescript
+        factory = grammar.language_typescript
+    elif suffix in {".js", ".jsx", ".mjs", ".cjs"}:
+        grammar = tree_sitter_javascript
+        factory = grammar.language
+    elif suffix == ".php":
+        grammar = tree_sitter_php
+        factory = grammar.language_php
+    elif suffix in {".c", ".h"}:
+        grammar = tree_sitter_c
+        factory = grammar.language
+    else:
+        return None
+
+    try:
+        language = Language(factory())
+        try:
+            parser = Parser(language)
+        except TypeError:
+            parser = Parser()
+            parser.language = language
+        tree = parser.parse(source.encode("utf-8"))
+    except (AttributeError, TypeError, ValueError) as error:
+        return f"Tree-sitter ayrıştırıcısı başlatılamadı: {error}"
+    if tree.root_node.has_error:
+        return "Tree-sitter sözdizimi hatası"
+    return None
+
+
+def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: bool = True) -> tuple[bool, str]:
+    """Yamayı uygular, sözdizimi doğrular ve geçersiz değişikliği yazmadan reddeder."""
+    target = Path(file_path)
+    if not target.is_file() or not vulnerable_code.strip():
+        return False, "Hedef dosya veya zafiyetli kod bloğu boş."
+
+    try:
+        original_content = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        return False, f"Dosya okunamadı: {error}"
+
+    updated_content, error = _replace_vulnerable_block(
+        original_content,
+        vulnerable_code,
+        fixed_code,
+        target.suffix.lower(),
+    )
+    if updated_content is None:
+        return False, error
+
+    if target.suffix.lower() == ".py":
         try:
             orig_tree = ast.parse(original_content)
             original_undefined = _find_undefined_names(orig_tree)
@@ -195,6 +524,10 @@ def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: b
             if newly_undefined:
                 missing_str = ", ".join(sorted(newly_undefined))
                 return False, f"Yama tanımsız isim/eksik import ({missing_str}) içerdiği için geri alındı."
+    else:
+        syntax_error = _tree_sitter_syntax_error(updated_content, target.suffix.lower())
+        if syntax_error:
+            return False, f"Yama sözdizimi doğrulamasından geçmedi; geri alındı ({syntax_error})."
 
     if backup:
         backup_path = target.with_suffix(target.suffix + ".bak")
@@ -202,4 +535,9 @@ def apply_patch(file_path: str, vulnerable_code: str, fixed_code: str, backup: b
             shutil.copy2(target, backup_path)
 
     target.write_text(updated_content, encoding="utf-8")
-    return True, f"Düzeltildi! (Yedek: {target.name}.bak)"
+    status = (
+        f"Düzeltildi! (Yedek: {target.name}.bak)"
+        if backup
+        else "Düzeltildi!"
+    )
+    return True, status

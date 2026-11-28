@@ -9,9 +9,9 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
-from secguard.scanner import scan_directory
+from secguard.scanner import scan_directory, scan_git_history
 from secguard.web_scanner import scan_url
-from secguard.patcher import apply_patch
+from secguard.patcher import apply_patch, preview_patch
 from secguard.config import detect_provider_from_key, save_config, load_config
 from secguard.ai_engine import analyze_finding, analyze_findings, analyze_url_report
 from secguard.reporter import (
@@ -26,6 +26,7 @@ from secguard.dependency_scanner import scan_dependencies
 app = typer.Typer(help="SecGuard - Yapay Zeka Destekli Güvenlik Tarayıcı")
 console = Console()
 diagnostic_console = Console(stderr=True)
+SEVERITY_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 
 
 def _normalize_fix_text(value: str) -> str:
@@ -132,6 +133,55 @@ def _is_within_target(path: Path, target: Path) -> bool:
     return True
 
 
+def _validate_fail_on(fail_on: str | None) -> str | None:
+    if fail_on is None:
+        return None
+    normalized = fail_on.upper()
+    if normalized not in SEVERITY_ORDER:
+        raise typer.BadParameter(
+            "critical, high, medium veya low değerlerinden biri olmalı.",
+            param_hint="'--fail-on'",
+        )
+    return normalized
+
+
+def _fail_if_required(findings: list[dict], fail_on: str | None) -> None:
+    threshold = _validate_fail_on(fail_on)
+    if threshold is None:
+        return
+    if any(
+        not finding.get("suppressed")
+        and SEVERITY_ORDER.get(str(finding.get("severity", "")).upper(), 0)
+        >= SEVERITY_ORDER[threshold]
+        for finding in findings
+    ):
+        console.print(
+            f"[bold red]CI eşiği aşıldı:[/bold red] "
+            f"bastırılmamış {threshold} veya daha yüksek önem seviyesinde bulgu var."
+        )
+        raise typer.Exit(code=1)
+
+
+def _pytest_working_directory(target: str) -> Path:
+    path = Path(target).resolve()
+    if path.is_file():
+        path = path.parent
+    for candidate in (path, *path.parents):
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    return Path.cwd()
+
+
+def _verify_pytest(target: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-m", "pytest"],
+        cwd=_pytest_working_directory(target),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 @app.command()
 def config(
     model: str | None = typer.Option(None, "--model", "-m", help="İsteğe bağlı özel model adı")
@@ -210,6 +260,22 @@ def scan(
         "--diff",
         help="Yalnızca Git'te değişmiş dosya ve satırları tara",
     ),
+    history: bool = typer.Option(
+        False,
+        "--history",
+        help="Git commit geçmişine eklenmiş gizli bilgileri tara",
+    ),
+    max_commits: int = typer.Option(
+        50,
+        "--max-commits",
+        min=1,
+        help="--history için incelenecek en fazla commit sayısı",
+    ),
+    fail_on: str | None = typer.Option(
+        None,
+        "--fail-on",
+        help="Belirtilen seviyede veya üzerindeki bulguda çıkış kodu 1 döndür",
+    ),
 ):
     """Kaynak kodu ve PyPI/npm bağımlılıklarını güvenlik açıklarına karşı tarar."""
     if report_format not in {"table", "json", "sarif", "text", "md"}:
@@ -217,6 +283,9 @@ def scan(
             "table, json veya sarif değerlerinden biri olmalı.",
             param_hint="'--format'",
         )
+    fail_on = _validate_fail_on(fail_on)
+    if history and max_commits < 1:
+        raise typer.BadParameter("--max-commits en az 1 olmalı.", param_hint="'--max-commits'")
 
     table_mode = report_format in {"table", "text"}
     show_progress = table_mode or output is not None
@@ -283,10 +352,24 @@ def scan(
         console.print(f"[bold red]Hata:[/bold red] {e}")
         raise typer.Exit(code=1)
 
+    history_findings = []
+    if history:
+        try:
+            history_findings = scan_git_history(target, max_commits=max_commits)
+        except ValueError as error:
+            console.print(f"[bold red]Git geçmişi taranamadı:[/bold red] {error}")
+            raise typer.Exit(code=1)
+        candidates.extend(history_findings)
+
     dependency_findings = [] if no_deps or diff else scan_dependencies(target)
     static_elapsed = time.perf_counter() - static_started
     candidates.extend(dependency_findings)
-    code_candidates = [item for item in candidates if not item.get("is_dependency")]
+    code_candidates = [
+        item for item in candidates
+        if not item.get("is_dependency")
+        and not item.get("is_history")
+        and not item.get("suppressed")
+    ]
     settings = None if local else load_config()
     if local:
         ai_provider = "ollama"
@@ -319,19 +402,37 @@ def scan(
 
     if not ai:
         for item in candidates:
+            if item.get("suppressed"):
+                destination = console if show_progress else diagnostic_console
+                destination.print(
+                    f"[dim][Susturuldu][/dim] {item.get('file', '?')}:{item.get('line', '?')} - "
+                    f"{item.get('issue', 'Güvenlik bulgusu')}"
+                )
+                continue
             if item.get("is_dependency"):
                 display_dependency_finding(item, console if show_progress else diagnostic_console)
             else:
                 destination = console if show_progress else diagnostic_console
+                history_commit = (
+                    f" (commit {item['commit']})"
+                    if item.get("commit")
+                    else ""
+                )
                 destination.print(
-                    f"[yellow][Ön Bulgu][/yellow] {item['file']}:{item['line']} - {item['issue']}"
+                    f"[yellow][Ön Bulgu][/yellow] {item['file']}:{item['line']}"
+                    f"{history_commit} - {item['issue']}"
                 )
         if output is not None or report_format in {"json", "sarif", "md"}:
             if code_candidates and output is not None:
                 console.print(
                     "[yellow]AI doğrulaması kapalı; rapor yalnızca doğrulanmış bağımlılık bulgularını içerir.[/yellow]"
                 )
-            emit_report(dependency_findings)
+            emit_report([
+                *dependency_findings,
+                *history_findings,
+                *(item for item in candidates if item.get("suppressed")),
+            ])
+        _fail_if_required(candidates, fail_on)
         print_timing_summary()
         return
 
@@ -379,10 +480,15 @@ def scan(
             raise typer.Exit(code=1)
 
     for item in candidates:
+        if item.get("suppressed"):
+            verified_findings.append({**item, "suppressed": True})
+            continue
         is_dependency = item.get("is_dependency", False)
+        is_history = item.get("is_history", False)
         if (
             fix
             and not is_dependency
+            and not is_history
             and not item.get("is_binary")
             and item["abs_path"] in patched_files
             and item["code"]
@@ -392,7 +498,7 @@ def scan(
                 console.print(f"[dim]Atlandı (önceki yama ile çözüldü): {item['file']}:{item['line']}[/dim]\n")
                 continue
 
-        if is_dependency:
+        if is_dependency or is_history:
             verdict = item
         else:
             verdict = ai_verdicts.get(id(item))
@@ -414,7 +520,11 @@ def scan(
             lexer = ext if ext in {"py", "js", "php", "json"} else "python"
             destination = console if show_progress else diagnostic_console
 
-            header = f"[{verdict['severity']}] {item['issue']} — {item['file']}:{item['line']}"
+            history_commit = f" (commit {item['commit']})" if item.get("commit") else ""
+            header = (
+                f"[{verdict['severity']}] {item['issue']} — "
+                f"{item['file']}:{item['line']}{history_commit}"
+            )
             if is_dependency:
                 display_dependency_finding(item, destination)
             elif table_mode:
@@ -433,6 +543,10 @@ def scan(
                 if is_dependency:
                     destination.print(
                         "[yellow]Bağımlılık güncellemeleri otomatik uygulanmaz; manifesti elle güncelleyin.[/yellow]"
+                    )
+                elif is_history:
+                    destination.print(
+                        "[yellow]Git geçmişindeki secret otomatik yamalanmadı; anahtarı iptal edin ve geçmişi temizleyin.[/yellow]"
                     )
                 elif item.get("is_binary"):
                     console.print("[dim]Binary/APK dosyalar için otomatik kaynak kod yaması uygulanamaz.[/dim]")
@@ -471,7 +585,135 @@ def scan(
 
     if output is not None or report_format in {"json", "sarif", "md"}:
         emit_report(verified_findings)
+    _fail_if_required(verified_findings, fail_on)
     print_timing_summary(ai_elapsed)
+
+
+@app.command("fix")
+def fix_command(
+    target: str = typer.Argument(".", help="Yamalanacak dosya veya klasör yolu"),
+    apply: bool = typer.Option(False, "--apply", help="Önizlemedeki yamaları dosyalara uygula"),
+    verify_tests: bool = typer.Option(
+        False,
+        "--verify-tests",
+        help="Yamaları uyguladıktan sonra pytest çalıştır; başarısızsa geri al",
+    ),
+    local: bool = typer.Option(False, "--local", help="Analiz için yerel Ollama kullan"),
+    fail_on: str | None = typer.Option(
+        None,
+        "--fail-on",
+        help="Belirtilen seviyede veya üzerindeki bulguda çıkış kodu 1 döndür",
+    ),
+):
+    """Güvenlik yamalarını üret, unified diff göster ve isteğe bağlı uygula."""
+    fail_on = _validate_fail_on(fail_on)
+    if verify_tests and not apply:
+        raise typer.BadParameter("--verify-tests için --apply da verilmelidir.")
+    try:
+        candidates = scan_directory(target)
+    except FileNotFoundError as error:
+        console.print(f"[bold red]Hata:[/bold red] {error}")
+        raise typer.Exit(code=1)
+
+    candidates = [
+        item for item in candidates
+        if not item.get("suppressed")
+        and not item.get("is_binary")
+    ]
+    if not candidates:
+        console.print("[green]Yamalanacak bulgu bulunamadı.[/green]")
+        return
+
+    try:
+        verdicts = analyze_findings(candidates, local=local)
+    except Exception as error:
+        console.print(f"[bold red]AI analiz hatası:[/bold red] {error}")
+        raise typer.Exit(code=1)
+
+    verified = []
+    patches_applied: dict[Path, str] = {}
+    patch_failed = False
+    for finding, verdict in zip(candidates, verdicts):
+        if not verdict or verdict.get("is_vulnerable") is not True:
+            continue
+        item = {**finding, **verdict}
+        verified.append(item)
+        fixed_code = item.get("fixed_code")
+        vulnerable_code = item.get("vulnerable_code") or finding.get("code", "")
+        if (
+            not isinstance(fixed_code, str)
+            or not fixed_code.strip()
+            or item.get("patch_applicable") is False
+        ):
+            console.print(
+                f"[yellow]Uygulanabilir yama yok:[/yellow] "
+                f"{finding.get('file')}:{finding.get('line')}"
+            )
+            continue
+
+        file_path = Path(str(finding.get("abs_path", "")))
+        if not file_path.is_file():
+            console.print(f"[yellow]Hedef dosya bulunamadı:[/yellow] {finding.get('file')}")
+            patch_failed = patch_failed or apply
+            continue
+        preview_ok, diff = preview_patch(
+            str(file_path),
+            str(vulnerable_code),
+            fixed_code,
+        )
+        if not preview_ok:
+            console.print(
+                f"[yellow]Yama önizlemesi oluşturulamadı:[/yellow] "
+                f"{finding.get('file')}:{finding.get('line')} — {diff}"
+            )
+            patch_failed = patch_failed or apply
+            continue
+        if diff:
+            console.print(diff, markup=False, highlight=False)
+        if not apply:
+            continue
+
+        original_content = file_path.read_text(encoding="utf-8")
+        patched, status = apply_patch(
+            str(file_path),
+            str(vulnerable_code),
+            fixed_code,
+            backup=False,
+        )
+        if patched:
+            patches_applied.setdefault(file_path, original_content)
+            console.print(f"[green]{status}[/green]")
+        else:
+            patch_failed = True
+            console.print(f"[yellow]Yama uygulanmadı:[/yellow] {status}")
+
+    if verify_tests and patches_applied:
+        try:
+            test_result = _verify_pytest(target)
+        except OSError as error:
+            test_result = None
+            console.print(f"[red]pytest çalıştırılamadı:[/red] {error}")
+        if test_result is None or test_result.returncode != 0:
+            for file_path, original_content in patches_applied.items():
+                file_path.write_text(original_content, encoding="utf-8")
+            console.print(
+                "[bold yellow]pytest başarısız; bu komutun uyguladığı yamalar geri alındı.[/bold yellow]"
+            )
+            if test_result is not None:
+                details = (test_result.stdout + "\n" + test_result.stderr).strip()
+                if details:
+                    console.print(details[-6000:], markup=False, highlight=False)
+            patch_failed = True
+        else:
+            console.print("[green]pytest başarılı; yamalar korundu.[/green]")
+
+    if not apply and not verified:
+        console.print("[green]AI doğrulamasından geçen yama bulunamadı.[/green]")
+    if apply and not patches_applied and verified:
+        patch_failed = True
+    _fail_if_required(verified, fail_on)
+    if patch_failed:
+        raise typer.Exit(code=1)
 
 
 @app.command()

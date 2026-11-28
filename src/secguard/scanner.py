@@ -3,6 +3,7 @@ import io
 import math
 import re
 import struct
+import subprocess
 import tokenize
 import zipfile
 from pathlib import Path
@@ -15,6 +16,11 @@ try:
 except ImportError:
     Language = Parser = None
     tree_sitter_c = tree_sitter_javascript = tree_sitter_php = None
+
+try:
+    import tree_sitter_typescript
+except ImportError:
+    tree_sitter_typescript = None
 
 # ---------------------------------------------------------------------------
 # Desteklenen uzantılar
@@ -867,6 +873,166 @@ def _apply_generic_secrets(lines: list[str], ext: str, line_issues: dict[int, st
         issue = _secret_issue(line, allow_unquoted) or _uri_issue(line)
         if issue:
             line_issues[lineno] = issue
+
+
+_HISTORY_SECRET_TOKEN = re.compile(r"(?<![\w])([A-Za-z0-9_+/=-]{24,})(?![\w])")
+_SUPPRESSION_MARKER = re.compile(r"(?:#|//)\s*secguard:\s*ignore\b", re.IGNORECASE)
+
+
+def _has_suppression_comment(line: str, suffix: str) -> bool:
+    quote = ""
+    escaped = False
+    hash_comments = {
+        ".py", ".php", ".sh", ".ps1", ".yml", ".yaml", ".env",
+        ".ini", ".conf", ".cfg",
+    }
+    for index, character in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote:
+            if character == "\\":
+                escaped = True
+            elif character == quote:
+                quote = ""
+            continue
+        if character in {"'", '"', "`"}:
+            quote = character
+            continue
+        if line.startswith("//", index):
+            return bool(_SUPPRESSION_MARKER.match(line[index:]))
+        if character == "#" and suffix in hash_comments:
+            return bool(_SUPPRESSION_MARKER.match(line[index:]))
+    return False
+
+
+def _git_history_secret_issue(line: str) -> str | None:
+    for issue, pattern in KNOWN_SECRET_RULES:
+        if pattern.search(line[:MAX_LINE_LEN]):
+            return issue
+    issue = _secret_issue(line, allow_unquoted=True) or _uri_issue(line)
+    if issue:
+        return issue
+    for match in _HISTORY_SECRET_TOKEN.finditer(line[:MAX_LINE_LEN]):
+        token = match.group(1)
+        if not _is_placeholder(token) and _shannon_entropy(token) >= 4.2:
+            return "Yüksek Entropili Gizli Bilgi (Git Geçmişi)"
+    return None
+
+
+def scan_git_history(target_path: str, max_commits: int = 50) -> list[dict]:
+    """Scan added lines in reachable Git patches for secrets and high-entropy tokens."""
+    if max_commits < 1:
+        raise ValueError("max_commits en az 1 olmalı.")
+    target = Path(target_path).resolve()
+    search_path = target if target.is_dir() else target.parent
+    try:
+        repository_root = Path(
+            subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=search_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        ).resolve()
+        relative_target = target.relative_to(repository_root).as_posix()
+        patch = subprocess.run(
+            [
+                "git", "log", "-p", "--no-ext-diff", "--no-renames",
+                f"--max-count={max_commits}", "--", relative_target or ".",
+            ],
+            cwd=repository_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise ValueError(f"Git geçmişi okunamadı: {error}") from error
+
+    findings: list[dict] = []
+    commit = ""
+    file_path = ""
+    new_line = 0
+    for line in patch.splitlines():
+        if line.startswith("commit "):
+            commit = line[7:].split()[0][:12]
+            file_path = ""
+            continue
+        if line.startswith("+++ "):
+            if line.startswith("+++ b/"):
+                file_path = line[6:]
+            else:
+                file_path = ""
+            continue
+        hunk = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", line)
+        if hunk:
+            new_line = int(hunk.group(1))
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            added_line = line[1:]
+            issue = _git_history_secret_issue(added_line)
+            if issue and file_path:
+                findings.append({
+                    "file": file_path,
+                    "abs_path": str(repository_root / file_path),
+                    "line": new_line,
+                    "is_binary": False,
+                    "issue": issue,
+                    "code": added_line[:500],
+                    "context": f"Commit {commit}: {file_path}:{new_line}\n{added_line[:500]}",
+                    "commit": commit,
+                    "severity": "HIGH",
+                    "is_history": True,
+                    "is_vulnerable": True,
+                    "explanation": (
+                        f"Gizli bilgi Git geçmişindeki {commit} commit'inde "
+                        f"{file_path} dosyasına eklenmiş."
+                    ),
+                    "vulnerable_code": added_line,
+                    "fixed_code": "",
+                    "suppressed": False,
+                })
+            new_line += 1
+        elif line.startswith(" "):
+            new_line += 1
+    return findings
+
+
+def _mark_suppressed_findings(findings: list[dict]) -> None:
+    source_cache: dict[Path, list[str]] = {}
+    for finding in findings:
+        finding.setdefault("suppressed", False)
+        if finding.get("is_history") or finding.get("suppressed"):
+            continue
+        path = Path(str(finding.get("abs_path", "")))
+        try:
+            lineno = int(finding.get("line", 0))
+        except (TypeError, ValueError):
+            continue
+        if lineno < 1:
+            continue
+        try:
+            if path not in source_cache:
+                if not path.is_file() or path.stat().st_size > MAX_TEXT_BYTES:
+                    source_cache[path] = []
+                else:
+                    lines, _ = decode_source_bytes(path.read_bytes())
+                    source_cache[path] = lines.splitlines()
+        except (OSError, ValueError):
+            source_cache[path] = []
+            continue
+        source_lines = source_cache[path]
+        if lineno > len(source_lines):
+            continue
+        current_line = source_lines[lineno - 1]
+        previous_line = source_lines[lineno - 2] if lineno > 1 else ""
+        suffix = path.suffix.lower()
+        if _has_suppression_comment(current_line, suffix) or _has_suppression_comment(
+            previous_line,
+            suffix,
+        ):
+            finding["suppressed"] = True
 
 
 def _apply_rules(lines: list[str], rules, ext: str, line_issues: dict[int, str], skip_comments: bool = True) -> None:
@@ -3299,6 +3465,9 @@ def _tree_sitter_parser(ext: str):
         return None
     try:
         language_factory = getattr(grammar, "language", None)
+        if ext == ".ts" and tree_sitter_typescript is not None:
+            grammar = tree_sitter_typescript
+            language_factory = grammar.language_typescript
         if language_factory is None and ext == ".php":
             language_factory = grammar.language_php
         language = Language(language_factory())
@@ -4014,4 +4183,6 @@ def scan_directory(target_path: str) -> list[dict]:
             SCAN_STATS["unsupported"][key] = SCAN_STATS["unsupported"].get(key, 0) + 1
 
     findings.extend(_cross_file_python_findings(root if root.is_dir() else root.parent, python_sources))
-    return _deduplicate_findings(findings)
+    findings = _deduplicate_findings(findings)
+    _mark_suppressed_findings(findings)
+    return findings
