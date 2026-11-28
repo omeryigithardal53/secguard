@@ -1,6 +1,8 @@
 from contextlib import redirect_stdout
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 import time
 import typer
@@ -28,6 +30,106 @@ diagnostic_console = Console(stderr=True)
 
 def _normalize_fix_text(value: str) -> str:
     return value.replace("\\n", "\n")
+
+
+def _git_changed_lines(target: Path) -> dict[Path, set[int]]:
+    target_path = target.resolve()
+    search_path = target_path if target_path.is_dir() else target_path.parent
+    try:
+        repository_root = Path(
+            subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                cwd=search_path,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        ).resolve()
+        has_head = subprocess.run(
+            ["git", "rev-parse", "--verify", "HEAD"],
+            cwd=repository_root,
+            capture_output=True,
+            text=True,
+        ).returncode == 0
+        diff_args = ["git", "diff", "--no-ext-diff", "--no-renames", "--unified=0"]
+        if has_head:
+            diff = subprocess.run(
+                [*diff_args, "HEAD", "--"],
+                cwd=repository_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        else:
+            unstaged = subprocess.run(
+                [*diff_args, "--"],
+                cwd=repository_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            staged = subprocess.run(
+                [*diff_args, "--cached", "--"],
+                cwd=repository_root,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            diff = f"{staged}\n{unstaged}"
+        untracked = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"],
+            cwd=repository_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(f"--diff için Git çalışma ağacı okunamadı: {error}") from error
+
+    changes: dict[Path, set[int]] = {}
+    current_file: Path | None = None
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            current_file = None
+            if line.startswith("+++ b/"):
+                candidate = (repository_root / line[6:]).resolve()
+                if _is_within_target(candidate, target_path):
+                    current_file = candidate
+            continue
+        if current_file is None:
+            continue
+        hunk = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+        if not hunk:
+            continue
+        start = int(hunk.group(1))
+        count = int(hunk.group(2) or 1)
+        if count:
+            changes.setdefault(current_file, set()).update(range(start, start + count))
+
+    for relative_path in untracked:
+        path = (repository_root / relative_path).resolve()
+        if not _is_within_target(path, target_path) or not path.is_file():
+            continue
+        try:
+            line_count = len(path.read_text(encoding="utf-8", errors="ignore").splitlines())
+        except OSError:
+            continue
+        if line_count:
+            changes[path] = set(range(1, line_count + 1))
+
+    if target_path.is_file():
+        return {path: lines for path, lines in changes.items() if path == target_path}
+    return changes
+
+
+def _is_within_target(path: Path, target: Path) -> bool:
+    if target.is_file():
+        return path == target
+    try:
+        path.relative_to(target)
+    except ValueError:
+        return False
+    return True
 
 
 @app.command()
@@ -103,6 +205,11 @@ def scan(
         help="Raporun yazılacağı dosya yolu",
     ),
     no_deps: bool = typer.Option(False, "--no-deps", help="Üçüncü parti bağımlılık taramasını kapat"),
+    diff: bool = typer.Option(
+        False,
+        "--diff",
+        help="Yalnızca Git'te değişmiş dosya ve satırları tara",
+    ),
 ):
     """Kaynak kodu ve PyPI/npm bağımlılıklarını güvenlik açıklarına karşı tarar."""
     if report_format not in {"table", "json", "sarif", "text", "md"}:
@@ -156,12 +263,27 @@ def scan(
 
     static_started = time.perf_counter()
     try:
-        candidates = scan_directory(target)
+        if diff:
+            try:
+                changed_lines = _git_changed_lines(Path(target))
+            except ValueError as error:
+                raise typer.BadParameter(str(error), param_hint="'--diff'") from error
+            candidates = []
+            scan_root = Path(target).resolve()
+            for changed_file, changed_line_numbers in changed_lines.items():
+                for finding in scan_directory(str(changed_file)):
+                    if finding.get("line") not in changed_line_numbers:
+                        continue
+                    if scan_root.is_dir():
+                        finding["file"] = str(changed_file.relative_to(scan_root))
+                    candidates.append(finding)
+        else:
+            candidates = scan_directory(target)
     except FileNotFoundError as e:
         console.print(f"[bold red]Hata:[/bold red] {e}")
         raise typer.Exit(code=1)
 
-    dependency_findings = [] if no_deps else scan_dependencies(target)
+    dependency_findings = [] if no_deps or diff else scan_dependencies(target)
     static_elapsed = time.perf_counter() - static_started
     candidates.extend(dependency_findings)
     code_candidates = [item for item in candidates if not item.get("is_dependency")]

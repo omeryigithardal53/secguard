@@ -1,9 +1,11 @@
 import json
+import subprocess
 
 import pytest
 from typer.testing import CliRunner
 
 from secguard import ai_engine, cli
+from secguard.reporter import render_sarif_report
 from secguard.scanner import scan_directory
 
 
@@ -711,3 +713,157 @@ def test_ai_policy_marks_pickle_ssti_and_orm_critical():
             {"is_vulnerable": True, "severity": "HIGH"},
         )
         assert verdict["severity"] == "CRITICAL"
+
+
+@pytest.mark.parametrize(
+    ("filename", "source", "expected_issue"),
+    [
+        (
+            "route.js",
+            "const q = req.query.id;\ndb.query(q);\n",
+            "SQL Injection (Tree-sitter Taint Akışı)",
+        ),
+        (
+            "route.php",
+            "<?php\n$cmd = $_GET['cmd'];\nsystem($cmd);\n",
+            "Tree-sitter Taint Akışı",
+        ),
+        (
+            "route.c",
+            "void run(int argc, char **argv) {\n"
+            "  char *cmd = argv[1];\n"
+            "  popen(cmd, \"r\");\n"
+            "}\n",
+            "Tree-sitter Taint Akışı",
+        ),
+    ],
+)
+def test_tree_sitter_tracks_taint_in_js_php_and_c(
+    tmp_path, filename, source, expected_issue
+):
+    target = tmp_path / filename
+    target.write_text(source)
+
+    findings = scan_directory(str(target))
+
+    assert any(expected_issue in item["issue"] for item in findings)
+
+
+def test_tree_sitter_tracks_eval_alias_and_respects_html_sanitizer(tmp_path):
+    target = tmp_path / "route.js"
+    target.write_text(
+        "const fn = eval;\n"
+        "fn(req.query.script);\n"
+        "const safe = DOMPurify.sanitize(req.query.html);\n"
+        "element.innerHTML = safe;\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert any("Tree-sitter Taint Akışı" in item["issue"] for item in findings)
+    assert not any("innerHTML" in item["issue"] for item in findings)
+
+
+def test_dockerfile_and_compose_security_rules_are_reported(tmp_path):
+    (tmp_path / "Dockerfile").write_text(
+        "FROM ubuntu:latest\n"
+        "USER root\n"
+        "COPY .env /app/.env\n"
+    )
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n"
+        "  db:\n"
+        "    privileged: true\n"
+        "    ports:\n"
+        '      - "0.0.0.0:5432:5432"\n'
+        "    environment:\n"
+        "      PASSWORD: plaintext\n"
+        "  cache:\n"
+        "    ports:\n"
+        "      - target: 6379\n"
+        "        published: 6379\n"
+        "        host_ip: 0.0.0.0\n"
+    )
+
+    findings = scan_directory(str(tmp_path))
+    issues = [item["issue"] for item in findings]
+
+    assert any("USER yönergesi yok" not in issue and "root" in issue.lower() for issue in issues)
+    assert any("latest" in issue for issue in issues)
+    assert any("gizli anahtar veya ortam dosyası" in issue for issue in issues)
+    assert any("privileged: true" in issue for issue in issues)
+    assert any("portu tüm arayüzlere" in issue for issue in issues)
+    assert any("düz metin gizli bilgi" in issue for issue in issues)
+
+
+def test_dockerfile_ignores_digest_pins_and_env_example(tmp_path):
+    target = tmp_path / "Dockerfile"
+    target.write_text(
+        "FROM ubuntu@sha256:0123456789abcdef\n"
+        "COPY .env.example /app/.env.example\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert not any("etiketsiz veya kontrolsüz" in item["issue"] for item in findings)
+    assert not any("gizli anahtar veya ortam dosyası" in item["issue"] for item in findings)
+
+
+def test_diff_scan_only_scans_changed_lines(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "config", "user.name", "SecGuard Test"], cwd=tmp_path, check=True)
+    target = tmp_path / "sample.py"
+    target.write_text("safe_one()\nsafe_two()\n")
+    subprocess.run(["git", "add", "sample.py"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=tmp_path, check=True)
+    target.write_text("safe_one()\nchanged_two()\n")
+
+    def fake_scan(path):
+        return [
+            {"file": "sample.py", "abs_path": str(path), "line": 1, "issue": "old"},
+            {"file": "sample.py", "abs_path": str(path), "line": 2, "issue": "changed"},
+        ]
+
+    monkeypatch.setattr(cli, "scan_directory", fake_scan)
+    monkeypatch.setattr(cli, "scan_dependencies", lambda _target: [])
+    result = CliRunner().invoke(
+        cli.app,
+        ["scan", str(tmp_path), "--diff", "--no-ai", "--no-deps", "--format", "text"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "sample.py:2 - changed" in result.output
+    assert "sample.py:1 - old" not in result.output
+
+
+def test_scan_sarif_format_emits_sarif_2_1_0(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "scan_directory", lambda _target: [])
+    monkeypatch.setattr(cli, "scan_dependencies", lambda _target: [])
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["scan", str(tmp_path), "--format", "sarif", "--no-ai", "--no-deps"],
+    )
+
+    assert result.exit_code == 0, result.output
+    sarif = json.loads(result.stdout)
+    assert sarif["$schema"].endswith("sarif-2.1.0.json")
+    assert sarif["version"] == "2.1.0"
+    assert "driver" in sarif["runs"][0]["tool"]
+    assert "results" in sarif["runs"][0]
+
+
+def test_sarif_results_include_rule_and_physical_location():
+    report = json.loads(render_sarif_report([{
+        "file": "src/example.py",
+        "line": 7,
+        "issue": "SQL Injection",
+        "severity": "HIGH",
+        "explanation": "Dynamic SQL query",
+    }]))
+
+    result = report["runs"][0]["results"][0]
+    assert result["ruleId"]
+    assert result["level"] == "error"
+    assert result["locations"][0]["physicalLocation"]["region"]["startLine"] == 7

@@ -7,6 +7,15 @@ import tokenize
 import zipfile
 from pathlib import Path
 
+try:
+    from tree_sitter import Language, Parser
+    import tree_sitter_c
+    import tree_sitter_javascript
+    import tree_sitter_php
+except ImportError:
+    Language = Parser = None
+    tree_sitter_c = tree_sitter_javascript = tree_sitter_php = None
+
 # ---------------------------------------------------------------------------
 # Desteklenen uzantılar
 # ---------------------------------------------------------------------------
@@ -3081,12 +3090,31 @@ def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
         )
         if from_match:
             image = from_match.group(1)
-            if image.lower().endswith(":latest"):
+            image_name = image.split("@", 1)[0].rsplit("/", 1)[-1]
+            has_tag = ":" in image_name
+            has_digest = "@" in image
+            if image.lower().endswith(":latest") or (
+                not has_tag and not has_digest and image.lower() != "scratch"
+            ):
                 _add_iac_finding(
                     line_issues,
                     lineno,
-                    "Dockerfile: kontrolsüz :latest temel imajı kullanılıyor",
+                    "Dockerfile: etiketsiz veya kontrolsüz :latest temel imajı kullanılıyor",
                 )
+
+        copy_match = re.match(r"(?i)^(?:COPY|ADD)\s+(.+)$", stripped)
+        if copy_match and re.search(
+            r"(?i)(?:^|[\s\"'])\.env"
+            r"(?:\.(?!example(?:$|[\s\"']))[\w.-]+)?(?=$|[\s\"'])|"
+            r"(?:^|[\s\"'])[^\s\"']+\.pem(?=$|[\s\"'])|"
+            r"(?:^|[\s\"'])id_rsa(?:\.[\w.-]+)?(?=$|[\s\"'])",
+            copy_match.group(1),
+        ):
+            _add_iac_finding(
+                line_issues,
+                lineno,
+                "Dockerfile: gizli anahtar veya ortam dosyası imaja kopyalanıyor",
+            )
 
         secret_directive = re.match(r"(?i)^(?:ENV|ARG)\s+(.+)$", stripped)
         if secret_directive and _docker_secret_assignments(secret_directive.group(1)):
@@ -3143,6 +3171,10 @@ def _is_sensitive_host_path(path: str) -> bool:
 def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
     volumes_indent: int | None = None
     environment_indent: int | None = None
+    ports_indent: int | None = None
+    port_entry_indent: int | None = None
+    port_entry_wildcard = False
+    port_entry_database_port = False
 
     for lineno, line in enumerate(lines, start=1):
         raw = line.split("#", 1)[0].rstrip()
@@ -3157,12 +3189,54 @@ def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
             volumes_indent = None
         if environment_indent is not None and indent <= environment_indent:
             environment_indent = None
+        if ports_indent is not None and indent <= ports_indent:
+            ports_indent = None
+            port_entry_indent = None
+            port_entry_wildcard = False
+            port_entry_database_port = False
+        if key_match and key_match.group(1).lower() == "ports":
+            ports_indent = indent
+            port_entry_indent = None
+            port_entry_wildcard = False
+            port_entry_database_port = False
+        elif ports_indent is not None and indent > ports_indent:
+            if content.startswith("- ") and (
+                port_entry_indent is None or indent == port_entry_indent
+            ):
+                port_entry_indent = indent
+                port_entry_wildcard = False
+                port_entry_database_port = False
+            if key_match and port_entry_indent is not None:
+                port_key = key_match.group(1).lower()
+                port_value = key_match.group(2).strip().strip("\"'")
+                if port_key == "host_ip" and port_value == "0.0.0.0":
+                    port_entry_wildcard = True
+                elif port_key == "published" and port_value in {
+                    "5432", "3306", "27017", "6379"
+                }:
+                    port_entry_database_port = True
+                if port_entry_wildcard and port_entry_database_port:
+                    _add_iac_finding(
+                        line_issues,
+                        lineno,
+                        "Docker Compose: veritabanı/önbellek portu tüm arayüzlere açılıyor",
+                    )
 
         if re.match(r"(?i)^privileged\s*:\s*['\"]?true\b", item):
             _add_iac_finding(line_issues, lineno, "Docker Compose: privileged: true")
         if re.match(r"(?i)^network_mode\s*:\s*['\"]?host\b", item):
             _add_iac_finding(line_issues, lineno, "Docker Compose: network_mode: host")
 
+        if re.search(
+            r"""(?ix)(?:^|["'\s-])0\.0\.0\.0:(?:\d+:)?"""
+            r"""(?:5432|3306|27017|6379)(?:/tcp)?(?:$|["'\s])""",
+            item,
+        ):
+            _add_iac_finding(
+                line_issues,
+                lineno,
+                "Docker Compose: veritabanı/önbellek portu tüm arayüzlere açılıyor",
+            )
         if key_match and key_match.group(1).lower() == "volumes":
             volumes_indent = indent
         elif key_match and key_match.group(1).lower() == "environment":
@@ -3196,6 +3270,204 @@ def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
                 lineno,
                 "Docker Compose: environment içinde düz metin gizli bilgi",
             )
+
+
+_TREE_SITTER_SOURCES = re.compile(
+    r"""(?:\b(?:req|request)\s*\.\s*(?:query|params|body|GET|POST)|"""
+    r"""\bprocess\s*\.\s*argv\b|\bsys\s*\.\s*argv\b|\binput\s*\(|"""
+    r"""\$_(?:GET|POST|REQUEST|COOKIE)\b|\bargv\s*\[)""",
+    re.IGNORECASE,
+)
+_TREE_SITTER_SANITIZERS = re.compile(
+    r"""(?:DOMPurify\s*\.\s*sanitize|escapeHtml|escapeshellarg|"""
+    r"""html\s*\.\s*escape|bleach\s*\.\s*clean|markupsafe\s*\.\s*escape|"""
+    r"""shlex\s*\.\s*quote|defusedxml(?:\.[A-Za-z_]\w*)*)\s*\(""",
+    re.IGNORECASE,
+)
+
+
+def _tree_sitter_parser(ext: str):
+    if Parser is None:
+        return None
+    grammars = {
+        **{suffix: tree_sitter_javascript for suffix in JS_EXTENSIONS},
+        ".php": tree_sitter_php,
+        **{suffix: tree_sitter_c for suffix in C_EXTENSIONS},
+    }
+    grammar = grammars.get(ext)
+    if grammar is None:
+        return None
+    try:
+        language_factory = getattr(grammar, "language", None)
+        if language_factory is None and ext == ".php":
+            language_factory = grammar.language_php
+        language = Language(language_factory())
+        try:
+            return Parser(language)
+        except TypeError:
+            parser = Parser()
+            parser.language = language
+            return parser
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, str], str]:
+    """Track simple source-to-assignment-to-sink flows in supported grammars."""
+    parser = _tree_sitter_parser(ext)
+    if parser is None:
+        return {}
+    tree = parser.parse(content.encode("utf-8", errors="ignore"))
+    root = tree.root_node
+    tainted: set[str] = set()
+    aliases: dict[str, str] = {}
+    findings: dict[tuple[int, int, str], str] = {}
+    source_pattern = _TREE_SITTER_SOURCES
+    sanitizer_pattern = _TREE_SITTER_SANITIZERS
+    is_js = ext in JS_EXTENSIONS
+    is_php = ext == ".php"
+    is_c = ext in C_EXTENSIONS
+
+    def node_text(node) -> str:
+        return content_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
+
+    content_bytes = content.encode("utf-8", errors="ignore")
+
+    def name_from_node(node) -> str:
+        text = node_text(node).strip()
+        match = re.search(r"[\w$]+", text)
+        return match.group(0) if match else ""
+
+    def references_variable(expression: str, name: str) -> bool:
+        return bool(
+            re.search(rf"(?<![\w])\$?{re.escape(name)}(?![\w])", expression)
+        )
+
+    def nodes(node):
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            yield current
+            pending.extend(reversed(current.children))
+
+    for node in nodes(root):
+        node_type = node.type
+        if node_type in {"variable_declarator", "init_declarator", "assignment_expression"}:
+            left = (
+                node.child_by_field_name("name")
+                or node.child_by_field_name("left")
+                or node.child_by_field_name("declarator")
+            )
+            right = (
+                node.child_by_field_name("value")
+                or node.child_by_field_name("right")
+            )
+            if left is not None and right is not None:
+                variable = name_from_node(left)
+                expression = node_text(right)
+                if variable:
+                    if sanitizer_pattern.search(expression):
+                        tainted.discard(variable)
+                    elif source_pattern.search(expression) or any(
+                        references_variable(expression, name) for name in tainted
+                    ):
+                        tainted.add(variable)
+                    else:
+                        tainted.discard(variable)
+
+                    alias = re.fullmatch(r"\s*(eval|Function)\s*", expression)
+                    if alias:
+                        aliases[variable] = alias.group(1)
+                    else:
+                        aliases.pop(variable, None)
+
+        if "call" not in node_type:
+            continue
+        callee = node.child_by_field_name("function")
+        arguments = node.child_by_field_name("arguments")
+        if callee is None:
+            callee = node.child_by_field_name("name")
+        callee_text = node_text(callee).strip() if callee is not None else ""
+        argument_text = node_text(arguments) if arguments is not None else node_text(node)
+        effective_callee = aliases.get(callee_text, callee_text)
+        if sanitizer_pattern.search(f"{effective_callee}({argument_text})"):
+            continue
+        is_tainted = bool(
+            source_pattern.search(argument_text)
+            or any(
+                references_variable(argument_text, name) for name in tainted
+            )
+        )
+
+        issue = None
+        if is_js:
+            if re.search(r"(?:^|\.)(?:eval|Function|exec|execSync|runInNewContext)$", effective_callee):
+                if is_tainted:
+                    issue = "Kod Çalıştırma Riski (Tree-sitter Taint Akışı)"
+            elif re.search(r"(?:^|\.)query$", effective_callee) and is_tainted:
+                issue = "SQL Injection (Tree-sitter Taint Akışı)"
+        elif is_php:
+            if re.search(r"(?:^|::|->)(?:system|exec|shell_exec|passthru|unserialize)$", effective_callee):
+                if is_tainted or effective_callee.endswith("unserialize"):
+                    issue = "Tehlikeli Kod / Komut Çalıştırma (Tree-sitter Taint Akışı)"
+        elif is_c and re.search(r"(?:^|\.)(?:strcpy|sprintf|gets|popen)$", effective_callee):
+            if is_tainted or effective_callee.endswith(".gets") or effective_callee == "gets":
+                issue = "C Güvensiz Sink (Tree-sitter Taint Akışı)"
+
+        if issue:
+            row, column = node.start_point
+            findings[(row + 1, column, issue)] = issue
+
+    if is_js:
+        for node in nodes(root):
+            if node.type not in {"assignment_expression", "augmented_assignment_expression"}:
+                continue
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            if left is None or right is None or "innerHTML" not in node_text(left):
+                continue
+            expression = node_text(right)
+            if sanitizer_pattern.search(expression):
+                continue
+            if source_pattern.search(expression) or any(
+                references_variable(expression, name) for name in tainted
+            ):
+                row, column = node.start_point
+                issue = "XSS (Tree-sitter Taint Akışı: innerHTML)"
+                findings[(row + 1, column, issue)] = issue
+
+    return findings
+
+
+def _remove_sanitized_javascript_xss_findings(
+    content: str,
+    line_issues: dict[int | tuple[int, int, str], str],
+) -> None:
+    safe_variables = set(re.findall(
+        r"""(?:const|let|var)\s+([\w$]+)\s*=\s*"""
+        r"""(?:DOMPurify\s*\.\s*sanitize|escapeHtml)\s*\(""",
+        content,
+        re.IGNORECASE,
+    ))
+    if not safe_variables:
+        return
+    lines = content.splitlines()
+    for key, issue in list(line_issues.items()):
+        if "XSS" not in issue:
+            continue
+        lineno = key[0] if isinstance(key, tuple) else key
+        if not 1 <= lineno <= len(lines):
+            continue
+        sink = re.search(
+            r"""(?:innerHTML|outerHTML|dangerouslySetInnerHTML)\s*\+?=\s*([^;]+)""",
+            lines[lineno - 1],
+            re.IGNORECASE,
+        )
+        if sink and any(
+            re.search(rf"(?<![\w$]){re.escape(name)}(?![\w$])", sink.group(1))
+            for name in safe_variables
+        ):
+            del line_issues[key]
 
 
 # ---------------------------------------------------------------------------
@@ -3269,6 +3541,7 @@ def _scan_text_content(
         _apply_rules(rule_scan_lines, py_rules, ext, line_issues)
     elif ext in JS_EXTENSIONS:
         _scan_javascript_into(lines, line_issues)
+        _remove_sanitized_javascript_xss_findings(content, line_issues)
     elif ext in C_EXTENSIONS:
         _scan_c_memory(lines, line_issues)
         _apply_rules(lines, RULES_BY_EXT[ext], ext, line_issues)
@@ -3276,6 +3549,9 @@ def _scan_text_content(
         _apply_rules(lines, RULES_BY_EXT[ext], ext, line_issues, skip_comments=ext not in {".html", ".log"})
         if ext == ".log":
             _apply_card_numbers(lines, line_issues)
+
+    if ext in JS_EXTENSIONS or ext == ".php" or ext in C_EXTENSIONS:
+        line_issues.update(_tree_sitter_taint_findings(content, ext))
 
     if ext in JS_EXTENSIONS:
         decoded_to_sink = re.compile(
