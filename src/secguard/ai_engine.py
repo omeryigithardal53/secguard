@@ -384,7 +384,11 @@ def _validate_with_feedback(
 
 def _clean_patch_text(fixed_code: str, full_source: str, lang: str) -> str:
     lines = [
-        re.sub(r"^(\s*)\d+:[ \t]?", r"\1", line)
+        re.sub(
+            r"^(\s*)[+-] ",
+            r"\1",
+            re.sub(r"^(\s*)\d+:[ \t]?", r"\1", line),
+        )
         for line in fixed_code.splitlines()
     ]
     if not lang.casefold().startswith("python"):
@@ -613,6 +617,12 @@ def _apply_finding_policy(finding: dict, verdict: dict | None) -> dict | None:
     issue = str(finding.get("issue", ""))
     if result.get("is_vulnerable") and _requires_critical_severity(issue):
         result["severity"] = "CRITICAL"
+    if result.get("is_vulnerable") and re.search(
+        r"(?:zayıf kriptografik hash|weak cryptographic hash).*\b(?:md5|sha1)\b",
+        issue,
+        re.IGNORECASE,
+    ):
+        result["severity"] = "MEDIUM"
     if "cors" in issue.casefold():
         result["title"] = "Güvensiz CORS Yapılandırması"
     return result
@@ -983,6 +993,12 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
 
     lang = _detect_language(finding["file"])
     context = finding.get("context", "")
+    function_context = str(finding.get("function_context", ""))
+    call_chain = str(finding.get("call_chain", ""))
+    if function_context:
+        context = f"{context}\n\nSurrounding function:\n{function_context}"
+    if call_chain:
+        context = f"{context}\n\nCross-file call chain:\n{call_chain}"
     full_source = _read_full_source(finding)
 
     source_excerpt = _read_source_excerpt(finding)
@@ -1037,10 +1053,17 @@ def _read_finding_code_window(finding: dict) -> str:
     context = str(finding.get("context", "")).splitlines()
     if context:
         first_line = max(1, target_line - 6)
-        return "\n".join(
+        window = "\n".join(
             f"{first_line + offset}: {line[:300]}"
             for offset, line in enumerate(context[:13])
         )
+        function_context = str(finding.get("function_context", ""))
+        call_chain = str(finding.get("call_chain", ""))
+        if function_context:
+            window += f"\nSurrounding function:\n{function_context[:900]}"
+        if call_chain:
+            window += f"\nCross-file call chain:\n{call_chain[:900]}"
+        return window
 
     abs_path = finding.get("abs_path")
     if abs_path and not finding.get("is_binary"):

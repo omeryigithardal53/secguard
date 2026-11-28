@@ -173,7 +173,7 @@ JS_PATTERNS = {
         r"""(?i)(`[^`]*\b(SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{|["'][^"']*\b(SELECT|INSERT|UPDATE|DELETE)\b[^"']*["']\s*\+)"""
     ),
     "Command Injection Riski (Child Process)": re.compile(
-        r"""\b(exec|execSync)\s*\((?=.*(?:\+|\$\{))|\bspawn\s*\(.*shell\s*:\s*true"""
+        r"""\bchild_process\.(?:exec|execSync)\s*\(|\b(?:exec|execSync)\s*\((?=.*(?:\+|\$\{))|\bspawn\s*\(.*shell\s*:\s*true"""
     ),
     "Olası Path Traversal (Dinamik Dosya Yolu)": re.compile(
         r"""\b(readFile|readFileSync|writeFile|writeFileSync|createReadStream|sendFile|download)\s*\((?=.*(?:\+|\$\{))"""
@@ -197,6 +197,15 @@ JS_PATTERNS = {
     ),
     "Olası DOM XSS (innerHTML / document.write)": re.compile(
         r"""\.(?:innerHTML|outerHTML)\s*\+?=|\bdocument\.write(?:ln)?\s*\(|\binsertAdjacentHTML\s*\(|dangerouslySetInnerHTML"""
+    ),
+    "Gizlenmiş Dinamik Çağrı (Obfuscated eval)": re.compile(
+        r"""(?:"ev"\s*\+\s*"al"|'ev'\s*\+\s*'al'|\bwindow\s*\[[^\]]+\]|\b__builtins__\s*\[[^\]]+\]|\b(?:const|let|var)\s+\w+\s*=\s*eval\b)"""
+    ),
+    "Kod Çalıştırma Riski (Base64 Çözümleme Sonrası Sink)": re.compile(
+        r"""(?:atob\s*\(|Buffer\.from\s*\([^)]*base64|base64(?:\.b64decode)?\s*\()[\s\S]{0,500}?\b(?:eval|Function|exec|execSync|runInNewContext)\s*\("""
+    ),
+    "Kod Çalıştırma Riski (vm.runInNewContext)": re.compile(
+        r"""\bvm\.runInNewContext\s*\("""
     ),
     "NoSQL Injection Riski (Kullanıcı Girdisi Doğrudan Sorguda)": re.compile(
         r"""\.(?:find|findOne|findOneAndUpdate|updateOne|updateMany|deleteOne|deleteMany|aggregate)\s*\(\s*(?:req\.(?:body|query|params)\b|\{[^}]*req\.(?:body|query|params))|\$where"""
@@ -233,7 +242,11 @@ PHP_RULES = [
       r"(?:SELECT\b[^;]*\bFROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b[^;]*\$[A-Za-z_]",
       r"\bprepare\s*\(|bind_param|bindParam|bindValue"),
     R("Kısıtsız Dosya Yükleme (move_uploaded_file)", r"\bmove_uploaded_file\s*\("),
-    R("Güvensiz Deserialization (unserialize)", r"\bunserialize\s*\(", r"allowed_classes"),
+    R(
+        "Güvensiz Deserialization (Kısıtlamasız unserialize)",
+        r"\bunserialize\s*\(",
+        r"allowed_classes\s*['\"]?\s*=>\s*(?:false|\[)",
+    ),
     R("Olası Open Redirect (Location Başlığı)", r"""\bheader\s*\(\s*["']Location:[^;]*\$"""),
     R("Olası Path Traversal / SSRF (Dinamik Dosya Yolu)",
       r"\b(?:file_get_contents|fopen|readfile|file|fread|file_put_contents|unlink|copy|rename|mkdir|rmdir|show_source|highlight_file|simplexml_load_file)\s*\([^;]*\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b",
@@ -249,8 +262,10 @@ PHP_RULES = [
     R("Hardcoded Credentials (Veritabanı Bağlantısı)",
       r"""\b(?:new\s+mysqli|mysqli_connect|mysql_connect|pg_connect|new\s+PDO)\s*\(\s*[^,)]*,\s*[^,)]*,\s*["'][^"']+["']"""),
     R("TLS Doğrulaması Kapalı (cURL)", r"CURLOPT_SSL_VERIFY(?:PEER|HOST)\s*,\s*(?:false|0)\b"),
+    R("Değişken Ezme Riski (extract($_GET))",
+      r"\bextract\s*\(\s*\$_GET\b"),
     R("Değişken Ezme Riski (extract / parse_str / $$)",
-      r"\bextract\s*\(\s*\$_(?:GET|POST|REQUEST|COOKIE)|\bparse_str\s*\([^,)]*\)\s*;|\$\$\w+"),
+      r"\bextract\s*\(\s*\$_(?:POST|REQUEST|COOKIE)|\bparse_str\s*\([^,)]*\)\s*;|\$\$\w+"),
     R("Hata Gösterimi Açık (display_errors)", r"""\bini_set\s*\(\s*["']display_errors["']\s*,\s*["']?(?:1|on|true)"""),
     R("Güvensiz Çerez (httponly/secure bayrağı yok)", r"\bsetcookie\s*\([^;]*\)\s*;", r"httponly|secure|samesite"),
     R("Güvensiz CORS Yapılandırması", r"Access-Control-Allow-Origin:\s*\*"),
@@ -848,16 +863,23 @@ def _apply_generic_secrets(lines: list[str], ext: str, line_issues: dict[int, st
 def _apply_rules(lines: list[str], rules, ext: str, line_issues: dict[int, str], skip_comments: bool = True) -> None:
     for idx, line in enumerate(lines):
         lineno = idx + 1
-        if lineno in line_issues:
+        minified_line = len(line) > 300
+        if lineno in line_issues and not minified_line:
             continue
         stripped = line.strip()
         if not stripped:
             continue
         if skip_comments and _is_comment(stripped, ext):
             continue
-        text = line[:MAX_LINE_LEN]
+        text = line if minified_line else line[:MAX_LINE_LEN]
         for name, pat, excl in rules:
-            if pat.search(text) and not (excl and excl.search(text)):
+            matches = list(pat.finditer(text)) if minified_line else []
+            if minified_line:
+                if excl and excl.search(text):
+                    continue
+                for match in matches:
+                    line_issues[(lineno, match.start(), name)] = name
+            elif pat.search(text) and not (excl and excl.search(text)):
                 line_issues[lineno] = name
                 break
 
@@ -1034,6 +1056,67 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 return True
         return False
 
+    def _check_missing_authorization(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+        parameters: list[ast.arg],
+    ) -> None:
+        identity_params = {
+            argument.arg
+            for argument in parameters
+            if argument.arg.lower() == "id" or argument.arg.lower().endswith("_id")
+        }
+        if not identity_params:
+            return
+
+        try:
+            function_text = ast.unparse(node)
+        except (AttributeError, ValueError):
+            return
+        access_control = re.compile(
+            r"\b(?:current_user|session|owner|role|permission|login_required|Depends)\b",
+            re.IGNORECASE,
+        )
+        if access_control.search(function_text):
+            return
+
+        operation_methods = {
+            "delete", "delete_one", "delete_many", "remove", "update",
+            "update_one", "update_many", "find_one_and_update", "get",
+            "filter", "filter_by", "fetchone", "fetchall", "execute", "query",
+            "select", "find", "find_one",
+        }
+        for call in (item for item in ast.walk(node) if isinstance(item, ast.Call)):
+            method = (
+                call.func.attr.lower()
+                if isinstance(call.func, ast.Attribute)
+                else call.func.id.lower()
+                if isinstance(call.func, ast.Name)
+                else ""
+            )
+            operation_named = bool(re.search(
+                r"\b(?:delete|remove|update|fetch|select|find|query)\b",
+                node.name,
+                re.IGNORECASE,
+            ))
+            if method not in operation_methods and not operation_named:
+                continue
+            uses_id = any(
+                isinstance(child, ast.Name) and child.id in identity_params
+                for argument in [*call.args, *(keyword.value for keyword in call.keywords)]
+                for child in ast.walk(argument)
+            )
+            if uses_id or operation_named and re.search(
+                r"\b(?:delete|remove|update)\b",
+                node.name,
+                re.IGNORECASE,
+            ):
+                self.ast_findings.append((
+                    call.lineno,
+                    "Olası Eksik Yetki / IDOR Kontrolü",
+                ))
+                return
+
     def _is_source(self, node: ast.AST) -> bool:
         if isinstance(node, ast.Call):
             func_name = self._resolve_name(node.func)
@@ -1206,6 +1289,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             parameters.append(node.args.kwarg)
         self.current_function = node.name
         self.current_parameters = {argument.arg for argument in parameters}
+        self._check_missing_authorization(node, parameters)
         if self.collect_summaries or self._is_external_handler(node):
             external_parameters = parameters
         else:
@@ -1835,18 +1919,381 @@ def _scan_python_ast(content: str) -> list[tuple[int, str]]:
     return _parse_python(content)[0]
 
 
+def _python_module_name(root: Path, file_path: Path) -> str:
+    relative = file_path.relative_to(root).with_suffix("")
+    parts = list(relative.parts)
+    if parts and parts[-1] == "__init__":
+        parts.pop()
+    return ".".join(parts)
+
+
+def _python_import_target(
+    module: str,
+    level: int,
+    current_module: str,
+) -> str:
+    if not level:
+        return module
+    package_parts = current_module.split(".")[:-1]
+    keep = max(0, len(package_parts) - level + 1)
+    prefix = package_parts[:keep]
+    if module:
+        prefix.extend(module.split("."))
+    return ".".join(prefix)
+
+
+def _ast_assigned_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for item in target.elts for name in _ast_assigned_names(item)]
+    return []
+
+
+def _expression_names(node: ast.AST | None) -> set[str]:
+    if node is None:
+        return set()
+    return {item.id for item in ast.walk(node) if isinstance(item, ast.Name)}
+
+
+def _is_external_input(node: ast.AST | None) -> bool:
+    if node is None:
+        return False
+    for item in ast.walk(node):
+        if isinstance(item, ast.Call):
+            name = (
+                item.func.id
+                if isinstance(item.func, ast.Name)
+                else ""
+            )
+            if name in {"input"}:
+                return True
+        if isinstance(item, ast.Attribute):
+            resolved = ast.unparse(item)
+            if resolved == "sys.argv" or re.match(
+                r"(?:flask\.)?request\.[A-Za-z_]\w*",
+                resolved,
+            ):
+                return True
+        if isinstance(item, ast.Subscript):
+            value = ast.unparse(item.value)
+            if value == "sys.argv" or re.match(
+                r"(?:flask\.)?request\.[A-Za-z_]\w*",
+                value,
+            ):
+                return True
+    return False
+
+
+def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.AST]]:
+    lowered = resolved_name.lower()
+    if lowered.endswith((".execute", ".executemany")):
+        sink = "sql"
+        indexes = [0]
+    elif lowered == "os.system" or lowered.endswith(".system"):
+        sink = "command"
+        indexes = [0]
+    elif lowered.startswith("subprocess."):
+        sink = "command"
+        indexes = [0]
+    elif lowered in {"open", "io.open"} or lowered.endswith(".open"):
+        sink = "path"
+        indexes = [0]
+    elif lowered.startswith(("requests.", "httpx.")):
+        sink = "ssrf"
+        indexes = [1 if lowered.endswith(".request") else 0]
+    elif lowered in {"eval", "exec", "builtins.eval", "builtins.exec"}:
+        sink = "code"
+        indexes = [0]
+    elif lowered in {"redirect", "flask.redirect"} or lowered.endswith(".redirect"):
+        sink = "redirect"
+        indexes = [0]
+    else:
+        return "", []
+
+    arguments = [call.args[index] for index in indexes if index < len(call.args)]
+    if not arguments:
+        keyword_names = {
+            "sql": {"sql", "query"},
+            "command": {"args", "cmd", "command"},
+            "path": {"file"},
+            "ssrf": {"url"},
+            "code": {"source", "expression"},
+            "redirect": {"location"},
+        }[sink]
+        arguments = [keyword.value for keyword in call.keywords if keyword.arg in keyword_names]
+    return sink, arguments
+
+
+def _cross_file_python_findings(
+    root: Path,
+    sources: dict[Path, tuple[str, str]],
+) -> list[dict]:
+    parsed: dict[Path, tuple[ast.Module, str]] = {}
+    module_paths: dict[str, Path] = {}
+    for path, (relative_path, content) in sources.items():
+        try:
+            tree = ast.parse(content)
+        except (SyntaxError, ValueError, RecursionError):
+            continue
+        parsed[path] = (tree, relative_path)
+        module_paths[_python_module_name(root, path)] = path
+
+    if len(parsed) < 2:
+        return []
+
+    summaries: dict[tuple[Path, str], list[tuple[str, str, int, str]]] = {}
+    for path, (tree, _) in parsed.items():
+        for function in (
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ):
+            params = {
+                argument.arg
+                for argument in [
+                    *function.args.posonlyargs,
+                    *function.args.args,
+                    *function.args.kwonlyargs,
+                ]
+            }
+            if function.args.vararg:
+                params.add(function.args.vararg.arg)
+            if function.args.kwarg:
+                params.add(function.args.kwarg.arg)
+            parameter_origins = {parameter: {parameter} for parameter in params}
+            for _ in range(len(function.body) + 1):
+                changed = False
+                for statement in ast.walk(function):
+                    if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                        value = statement.value
+                        origins = set().union(*(
+                            parameter_origins.get(name, set())
+                            for name in _expression_names(value)
+                        ))
+                        if origins:
+                            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                            for target in targets:
+                                for name in _ast_assigned_names(target):
+                                    if not origins.issubset(parameter_origins.get(name, set())):
+                                        parameter_origins.setdefault(name, set()).update(origins)
+                                        changed = True
+                if not changed:
+                    break
+
+            sink_summaries = []
+            for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
+                try:
+                    name = ast.unparse(call.func)
+                    call_code = ast.get_source_segment(sources[path][1], call) or ast.unparse(call)
+                except (AttributeError, ValueError):
+                    continue
+                sink, args = _sink_arguments(call, name)
+                if not sink:
+                    continue
+                used_names = set().union(*(_expression_names(arg) for arg in args))
+                used_params = set().union(*(
+                    parameter_origins.get(name, set())
+                    for name in used_names
+                ))
+                for parameter in used_params:
+                    sink_summaries.append((parameter, sink, call.lineno, call_code))
+            if sink_summaries:
+                summaries[(path, function.name)] = sink_summaries
+
+    results = []
+    for caller_path, (tree, caller_relative) in parsed.items():
+        current_module = _python_module_name(root, caller_path)
+        module_aliases: dict[str, str] = {}
+        function_aliases: dict[str, tuple[str, str]] = {}
+        for imported in (item for item in ast.walk(tree) if isinstance(item, (ast.Import, ast.ImportFrom))):
+            if isinstance(imported, ast.Import):
+                for alias in imported.names:
+                    module_aliases[alias.asname or alias.name.split(".")[0]] = (
+                        alias.name if alias.asname else alias.name.split(".")[0]
+                    )
+            else:
+                imported_module = _python_import_target(
+                    imported.module or "",
+                    imported.level,
+                    current_module,
+                )
+                for alias in imported.names:
+                    if alias.name == "*":
+                        continue
+                    function_aliases[alias.asname or alias.name] = (
+                        imported_module,
+                        alias.name,
+                    )
+                    module_aliases[alias.asname or alias.name] = (
+                        f"{imported_module}.{alias.name}"
+                    )
+
+        for function in (
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ):
+            tainted_sources: dict[str, tuple[int, str]] = {}
+            for _ in range(len(function.body) + 1):
+                changed = False
+                for statement in ast.walk(function):
+                    if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                        continue
+                    value = statement.value
+                    source = next(
+                        (
+                            tainted_sources[name]
+                            for name in _expression_names(value)
+                            if name in tainted_sources
+                        ),
+                        None,
+                    )
+                    if source is None and _is_external_input(value):
+                        source = (
+                            getattr(value, "lineno", statement.lineno),
+                            ast.get_source_segment(sources[caller_path][1], value)
+                            or ast.unparse(value),
+                        )
+                    if source is None:
+                        continue
+                    targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                    for target in targets:
+                        for name in _ast_assigned_names(target):
+                            if tainted_sources.get(name) != source:
+                                tainted_sources[name] = source
+                                changed = True
+                if not changed:
+                    break
+
+            for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
+                try:
+                    call_name = ast.unparse(call.func)
+                except (AttributeError, ValueError):
+                    continue
+                target_module = ""
+                target_function = ""
+                if isinstance(call.func, ast.Name) and call.func.id in function_aliases:
+                    target_module, target_function = function_aliases[call.func.id]
+                elif isinstance(call.func, ast.Attribute):
+                    base = call.func.value
+                    suffix = call.func.attr
+                    if isinstance(base, ast.Name) and base.id in module_aliases:
+                        target_module = module_aliases[base.id]
+                        target_function = suffix
+                    elif call_name.count(".") >= 1:
+                        target_module, target_function = call_name.rsplit(".", 1)
+                target_path = module_paths.get(target_module)
+                if target_path is None:
+                    continue
+                target_sinks = summaries.get((target_path, target_function), [])
+                if not target_sinks:
+                    continue
+                target_parameters = next(
+                        node for node in ast.walk(parsed[target_path][0])
+                        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and node.name == target_function
+                    ).args
+                target_params = [
+                    argument.arg
+                    for argument in [
+                        *target_parameters.posonlyargs,
+                        *target_parameters.args,
+                        *target_parameters.kwonlyargs,
+                    ]
+                ]
+                bound_offset = (
+                    1
+                    if isinstance(call.func, ast.Attribute)
+                    and target_params
+                    and target_params[0] in {"self", "cls"}
+                    else 0
+                )
+                try:
+                    call_code = ast.get_source_segment(sources[caller_path][1], call) or ast.unparse(call)
+                except (AttributeError, ValueError):
+                    call_code = ast.unparse(call)
+                for parameter, sink, sink_line, sink_code in target_sinks:
+                    argument = next(
+                        (
+                            keyword.value for keyword in call.keywords
+                            if keyword.arg == parameter
+                        ),
+                        None,
+                    )
+                    if argument is None and parameter in target_params:
+                        argument_index = target_params.index(parameter) - bound_offset
+                        if 0 <= argument_index < len(call.args):
+                            argument = call.args[argument_index]
+                    source = next(
+                        (
+                            tainted_sources[name]
+                            for name in _expression_names(argument)
+                            if name in tainted_sources
+                        ),
+                        None,
+                    )
+                    if source is None and _is_external_input(argument):
+                        source = (
+                            getattr(argument, "lineno", call.lineno),
+                            ast.get_source_segment(sources[caller_path][1], argument)
+                            or ast.unparse(argument),
+                        )
+                    if source is None or caller_path == target_path:
+                        continue
+
+                    target_relative = parsed[target_path][1]
+                    issue_names = {
+                        "sql": "SQL Injection Riski",
+                        "command": "Command Injection Riski",
+                        "path": "Olası Path Traversal",
+                        "ssrf": "Olası SSRF",
+                        "code": "Tehlikeli Kod Çalıştırma Riski",
+                        "redirect": "Olası Open Redirect",
+                    }
+                    source_line, source_code = source
+                    chain = (
+                        f"{caller_relative}:{source_line} ({source_code}) -> "
+                        f"{caller_relative}:{call.lineno} ({call_code}) -> "
+                        f"{target_relative}:{sink_line} ({sink_code})"
+                    )
+                    try:
+                        function_context = ast.get_source_segment(
+                            sources[caller_path][1], function
+                        ) or ast.unparse(function)
+                    except (AttributeError, ValueError):
+                        function_context = ast.unparse(function)
+                    results.append({
+                        "file": f"{caller_relative} -> {target_relative}",
+                        "abs_path": str(caller_path),
+                        "line": call.lineno,
+                        "is_binary": False,
+                        "issue": (
+                            f"{issue_names[sink]} (Çapraz Dosya Veri Akışı: "
+                            f"{caller_relative} -> {target_relative})"
+                        ),
+                        "code": call_code[:500],
+                        "context": (
+                            "Çapraz dosya veri akışı:\n"
+                            f"Kaynak {caller_relative}:{source_line}: {source_code}\n"
+                            f"Çağrı {caller_relative}:{call.lineno}: {call_code}\n"
+                            f"Hedef sink {target_relative}:{sink_line}: {sink_code}"
+                        ),
+                        "function_context": function_context[:1500],
+                        "call_chain": chain,
+                        "encoding": "utf-8",
+                    })
+    return results
+
+
 # ---------------------------------------------------------------------------
 # JavaScript / TypeScript
 # ---------------------------------------------------------------------------
 def _scan_javascript_into(lines: list[str], line_issues: dict[int, str]) -> None:
     for idx, line in enumerate(lines):
         lineno = idx + 1
-        if lineno in line_issues:
-            continue
         stripped = line.strip()
         if _is_comment(stripped, ".js"):
             continue
-        text = line[:MAX_LINE_LEN]
+        text = line if len(line) > 300 else line[:MAX_LINE_LEN]
 
         if re.search(r"\bfor\s*\(\s*(?:let|const|var)?\s*\w+\s+in\s+", text):
             block = "\n".join(lines[idx : min(len(lines), idx + 12)])
@@ -1855,13 +2302,13 @@ def _scan_javascript_into(lines: list[str], line_issues: dict[int, str]) -> None
                 and "__proto__" not in block
                 and "hasOwnProperty" not in block
             ):
-                line_issues[lineno] = "Olası Prototype Pollution (Güvensiz Nesne Birleştirme)"
-                continue
+                line_issues[(lineno, 0, "Olası Prototype Pollution (Güvensiz Nesne Birleştirme)")] = (
+                    "Olası Prototype Pollution (Güvensiz Nesne Birleştirme)"
+                )
 
         for rule_name, pattern in JS_PATTERNS.items():
-            if pattern.search(text):
-                line_issues[lineno] = rule_name
-                break
+            for match in pattern.finditer(text):
+                line_issues[(lineno, match.start(), rule_name)] = rule_name
 
 
 def _scan_javascript(lines: list[str]) -> dict[int, str]:
@@ -1881,6 +2328,14 @@ def _scan_c_memory(lines: list[str], line_issues: dict[int, str]) -> None:
         stripped = line.strip()
         if _is_comment(stripped, ".c"):
             continue
+        for pattern, issue in (
+            (r"\bstrcpy\s*\(", "C Buffer Overflow Riski (strcpy)"),
+            (r"\bsprintf\s*\(", "C Buffer Overflow Riski (sprintf)"),
+            (r"\bgets\s*\(", "C Buffer Overflow Riski (gets)"),
+            (r"\bpopen\s*\(", "C Komut Çalıştırma Riski (popen)"),
+        ):
+            for match in re.finditer(pattern, line):
+                line_issues[(lineno, match.start(), issue)] = issue
         if line.startswith("}"):
             freed.clear()
             continue
@@ -2107,6 +2562,25 @@ def _scan_text_content(
     rule_scan_lines = lines
     secret_scan_lines = lines
     if ext == ".py":
+        obfuscation_rules = (
+            (
+                "Gizlenmiş Dinamik Çağrı (String Birleştirmeli eval)",
+                re.compile(r"""(?:"ev"\s*\+\s*"al"|'ev'\s*\+\s*'al')"""),
+            ),
+            (
+                "Gizlenmiş Dinamik Çağrı (Obfuscated eval)",
+                re.compile(r"""(?:__builtins__|builtins)\s*\[[^\]]+\]|\bgetattr\s*\([^,]+,\s*["'][^"']*(?:ev|al)[^"']*["']"""),
+            ),
+            (
+                "Kod Çalıştırma Riski (Base64 Çözümleme Sonrası Sink)",
+                re.compile(r"""(?:base64\.b64decode|b64decode|atob)\s*\([\s\S]{0,500}?\b(?:eval|exec|os\.system|subprocess\.)\s*\("""),
+            ),
+        )
+        for lineno, line in enumerate(lines, start=1):
+            for issue, pattern in obfuscation_rules:
+                match = pattern.search(line)
+                if match:
+                    line_issues[(lineno, match.start(), issue)] = issue
         secret_scan_lines = _python_rule_scan_lines(content)
         rule_scan_lines = _python_rule_scan_lines(
             content,
@@ -2120,7 +2594,17 @@ def _scan_text_content(
     elif ext == ".py":
         findings, parse_ok = _parse_python(content)
         for lineno, issue in findings:
-            line_issues.setdefault(lineno, issue)
+            if 1 <= lineno <= len(lines) and len(lines[lineno - 1]) > 300:
+                token = re.search(
+                    r"(?:execute|executemany|os\.system|subprocess\.\w+|open|eval|exec|"
+                    r"redirect|render_template_string|send_file|\.md5|\.sha1|"
+                    r"delete|update|filter_by)",
+                    lines[lineno - 1],
+                )
+                offset = token.start() if token else 0
+                line_issues[(lineno, offset, issue)] = issue
+            else:
+                line_issues.setdefault(lineno, issue)
         py_rules = [
             r for r in PY_FALLBACK_RULES
             if not (
@@ -2141,6 +2625,28 @@ def _scan_text_content(
         _apply_rules(lines, RULES_BY_EXT[ext], ext, line_issues, skip_comments=ext not in {".html", ".log"})
         if ext == ".log":
             _apply_card_numbers(lines, line_issues)
+
+    if ext in JS_EXTENSIONS:
+        decoded_to_sink = re.compile(
+            r"""(?:atob\s*\(|Buffer\.from\s*\([^)]*base64|base64(?:\.b64decode)?\s*\()[\s\S]{0,500}?(?P<sink>\b(?:eval|Function|exec|execSync|runInNewContext)\s*\()"""
+        )
+        for match in decoded_to_sink.finditer(content):
+            sink_offset = match.start("sink")
+            lineno = content.count("\n", 0, sink_offset) + 1
+            column = sink_offset - content.rfind("\n", 0, sink_offset) - 1
+            issue = "Kod Çalıştırma Riski (Base64 Çözümleme Sonrası Sink)"
+            line_issues[(lineno, column, issue)] = issue
+
+    if ext == ".py":
+        decoded_to_sink = re.compile(
+            r"""(?:base64\.b64decode|b64decode|atob)\s*\([\s\S]{0,500}?(?P<sink>\b(?:eval|exec|os\.system|subprocess\.)\s*\()"""
+        )
+        for match in decoded_to_sink.finditer(content):
+            sink_offset = match.start("sink")
+            lineno = content.count("\n", 0, sink_offset) + 1
+            column = sink_offset - content.rfind("\n", 0, sink_offset) - 1
+            issue = "Kod Çalıştırma Riski (Base64 Çözümleme Sonrası Sink)"
+            line_issues[(lineno, column, issue)] = issue
 
     if (
         ext in {".yml", ".yaml"}
@@ -2397,6 +2903,53 @@ def _scan_apk_file(file_path: Path, rel_path: str) -> list[dict]:
     return findings
 
 
+def _enclosing_function_context(content: str, lineno: int) -> str:
+    try:
+        tree = ast.parse(content)
+        functions = [
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.lineno <= lineno <= getattr(node, "end_lineno", node.lineno)
+        ]
+        if functions:
+            function = min(
+                functions,
+                key=lambda node: getattr(node, "end_lineno", node.lineno) - node.lineno,
+            )
+            return (ast.get_source_segment(content, function) or ast.unparse(function))[:1500]
+    except (SyntaxError, ValueError, RecursionError):
+        pass
+
+    lines = content.splitlines()
+    if not 1 <= lineno <= len(lines):
+        return ""
+    candidates = []
+    function_patterns = (
+        re.compile(r"\bfunction\b|\b(?:async\s+)?(?!if\b|for\b|while\b|switch\b|catch\b)[\w$]+\s*\([^)]*\)\s*\{|(?:const|let|var)\s+[\w$]+\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>"),
+        re.compile(r"\bfunction\s*&?\s*\$?\w+\s*\("),
+        re.compile(r"^\s*(?:[\w:*&<>]+\s+)+\w+\s*\([^;]*\)\s*\{"),
+    )
+    for index in range(lineno - 1, -1, -1):
+        if any(pattern.search(lines[index]) for pattern in function_patterns):
+            candidates.append(index)
+    if not candidates:
+        return ""
+
+    start = candidates[0]
+    snippet = []
+    depth = 0
+    opened = False
+    for line in lines[start:min(len(lines), start + 80)]:
+        snippet.append(line)
+        depth += line.count("{") - line.count("}")
+        opened = opened or "{" in line
+        if opened and depth <= 0:
+            break
+        if sum(map(len, snippet)) > 1500:
+            break
+    return "\n".join(snippet)[:1500]
+
+
 # ---------------------------------------------------------------------------
 # Ana tarama fonksiyonu
 # ---------------------------------------------------------------------------
@@ -2408,6 +2961,7 @@ def scan_directory(target_path: str) -> list[dict]:
     """
     root = Path(target_path).resolve()
     findings: list[dict] = []
+    python_sources: dict[Path, tuple[str, str]] = {}
 
     SCAN_STATS.clear()
     SCAN_STATS.update({
@@ -2479,13 +3033,22 @@ def scan_directory(target_path: str) -> list[dict]:
 
             count_scanned()
             lines = content.splitlines()
+            if ext == ".py":
+                python_sources[file_path] = (rel_path, content)
             line_issues, parse_ok = _scan_text_content(content, ext, file_path.name)
             if not parse_ok:
                 SCAN_STATS["parse_errors"].append(rel_path)
 
             per_rule: dict[str, int] = {}
-            for lineno in sorted(line_issues):
-                issue = line_issues[lineno]
+            for issue_key in sorted(
+                line_issues,
+                key=lambda key: (key[0], key[1]) if isinstance(key, tuple) else (key, -1),
+            ):
+                if isinstance(issue_key, tuple):
+                    lineno, match_offset, _ = issue_key
+                else:
+                    lineno, match_offset = issue_key, None
+                issue = line_issues[issue_key]
                 per_rule[issue] = per_rule.get(issue, 0) + 1
                 if per_rule[issue] > MAX_FINDINGS_PER_RULE:
                     if per_rule[issue] == MAX_FINDINGS_PER_RULE + 1:
@@ -2493,22 +3056,35 @@ def scan_directory(target_path: str) -> list[dict]:
                     continue
 
                 idx = lineno - 1
-                start = max(0, idx - 6)
-                end = min(len(lines), idx + 7)
-                findings.append({
+                if match_offset is not None and len(lines[idx]) > 300:
+                    start_offset = max(0, match_offset - 250)
+                    end_offset = min(len(lines[idx]), match_offset + 250)
+                    code = lines[idx][start_offset:end_offset]
+                    context = code
+                else:
+                    start = max(0, idx - 6)
+                    end = min(len(lines), idx + 7)
+                    code = lines[idx].strip()[:500] if idx < len(lines) else ""
+                    context = "\n".join(lines[start:end])
+                finding = {
                     "file": rel_path,
                     "abs_path": str(file_path),
                     "line": lineno,
                     "is_binary": False,
                     "issue": issue,
-                    "code": lines[idx].strip()[:500] if idx < len(lines) else "",
-                    "context": "\n".join(lines[start:end]),
+                    "code": code,
+                    "context": context,
                     "encoding": source_encoding,
-                })
+                }
+                function_context = _enclosing_function_context(content, lineno)
+                if function_context:
+                    finding["function_context"] = function_context
+                findings.append(finding)
             continue
 
         if ext not in IGNORED_NON_CODE:
             key = ext or "(uzantısız)"
             SCAN_STATS["unsupported"][key] = SCAN_STATS["unsupported"].get(key, 0) + 1
 
+    findings.extend(_cross_file_python_findings(root if root.is_dir() else root.parent, python_sources))
     return _deduplicate_findings(findings)

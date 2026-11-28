@@ -312,3 +312,116 @@ def test_scan_dependency_scan_runs_unless_disabled(tmp_path, monkeypatch, no_dep
 
     assert result.exit_code == 0, result.output
     assert dependency_scan == ([] if no_deps else [str(tmp_path)])
+
+
+def test_cross_file_user_input_reaches_imported_sql_sink(tmp_path):
+    (tmp_path / "api_handler.py").write_text(
+        "from db_service import load_record\n"
+        "def handler(request):\n"
+        "    record_id = request.args.get('id')\n"
+        "    return load_record(record_id)\n"
+    )
+    (tmp_path / "db_service.py").write_text(
+        "def load_record(record_id):\n"
+        "    query = 'SELECT * FROM records WHERE id = ' + record_id\n"
+        "    cursor.execute(query)\n"
+    )
+
+    findings = scan_directory(str(tmp_path))
+
+    cross_file = next(
+        item for item in findings
+        if "Çapraz Dosya Veri Akışı" in item["issue"]
+    )
+    assert cross_file["file"] == "api_handler.py -> db_service.py"
+    assert "api_handler.py:3" in cross_file["context"]
+    assert "db_service.py:3" in cross_file["context"]
+    assert "cursor.execute(query)" in cross_file["context"]
+    assert cross_file["function_context"].startswith("def handler")
+
+
+def test_cross_file_module_qualified_call_is_followed(tmp_path):
+    (tmp_path / "api_handler.py").write_text(
+        "import db_service\n"
+        "def handler(request):\n"
+        "    value = request.args.get('id')\n"
+        "    return db_service.load_record(value)\n"
+    )
+    (tmp_path / "db_service.py").write_text(
+        "def load_record(value):\n"
+        "    cursor.execute(value)\n"
+    )
+
+    findings = scan_directory(str(tmp_path))
+
+    assert any("Çapraz Dosya Veri Akışı" in item["issue"] for item in findings)
+
+
+def test_external_id_mutation_without_authorization_flags_possible_idor(tmp_path):
+    target = tmp_path / "routes.py"
+    target.write_text(
+        "def delete_record(record_id):\n"
+        "    database.delete(record_id)\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert any(item["issue"] == "Olası Eksik Yetki / IDOR Kontrolü" for item in findings)
+
+
+def test_id_mutation_with_authorization_context_is_not_flagged(tmp_path):
+    target = tmp_path / "routes.py"
+    target.write_text(
+        "def delete_record(record_id, current_user):\n"
+        "    if current_user.id != record_id:\n"
+        "        raise PermissionError()\n"
+        "    database.delete(record_id)\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert not any("Eksik Yetki / IDOR" in item["issue"] for item in findings)
+
+
+def test_minified_javascript_reports_distinct_findings_on_one_line(tmp_path):
+    target = tmp_path / "bundle.js"
+    target.write_text(
+        "const user = req.query.value; eval(user); "
+        "element.innerHTML = user; " + (" " * 320) + "\n"
+    )
+
+    findings = scan_directory(str(target))
+    issues = {item["issue"] for item in findings}
+
+    assert any("eval" in issue or "Code Injection" in issue for issue in issues)
+    assert any("DOM XSS" in issue for issue in issues)
+    assert len([item for item in findings if item["line"] == 1]) >= 2
+    assert all(len(item["context"]) <= 500 for item in findings if item["line"] == 1)
+
+
+def test_string_concatenated_eval_is_detected_as_obfuscation(tmp_path):
+    target = tmp_path / "obfuscated.js"
+    target.write_text('const fn = "ev" + "al"; fn(userInput);\n')
+
+    findings = scan_directory(str(target))
+
+    assert any("Obfuscated eval" in item["issue"] for item in findings)
+
+
+def test_ai_patch_cleanup_strips_git_diff_prefixes():
+    cleaned = ai_engine._clean_patch_text(
+        "+ safeCall();\n- unsafeCall();",
+        "",
+        "JavaScript",
+    )
+
+    assert cleaned == "safeCall();\nunsafeCall();"
+
+
+def test_standalone_md5_or_sha1_findings_are_medium():
+    result = ai_engine._apply_finding_policy(
+        {"issue": "Zayıf Kriptografik Hash (hashlib.md5)"},
+        {"is_vulnerable": True, "severity": "HIGH"},
+    )
+
+    assert result["severity"] == "MEDIUM"
