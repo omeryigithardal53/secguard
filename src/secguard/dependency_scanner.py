@@ -5,7 +5,6 @@ from pathlib import Path
 
 import httpx
 
-
 OSV_QUERY_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_TIMEOUT_SECONDS = 10.0
 IGNORED_DIRECTORIES = {".git", ".venv", "venv", "node_modules", "__pycache__"}
@@ -26,7 +25,7 @@ CVE_OR_GHSA_PATTERN = re.compile(
 
 
 def _warn(message: str) -> None:
-    print(f"Uyarı: {message}", file=sys.stderr)
+    print(f"Warning: {message}", file=sys.stderr)
 
 
 def _manifest_paths(target: Path) -> list[Path]:
@@ -74,7 +73,7 @@ def _requirements_records(path: Path, root: Path, records: list[dict], index: di
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as error:
-        _warn(f"{path} okunamadı: {error}")
+        _warn(f"{path} could not be read: {error}")
         return
 
     relative_path = path.name if root.is_file() else path.relative_to(root).as_posix()
@@ -98,7 +97,7 @@ def _requirements_records(path: Path, root: Path, records: list[dict], index: di
             if is_pinned
             else f"{operator}{requested_version}"
             if operator
-            else "belirtilmemiş"
+            else "unspecified"
         )
         _append_record(records, index, {
             "ecosystem": "PyPI",
@@ -121,10 +120,10 @@ def _package_json_records(path: Path, root: Path, records: list[dict], index: di
         source = path.read_text(encoding="utf-8")
         manifest = json.loads(source)
     except (OSError, UnicodeError) as error:
-        _warn(f"{path} okunamadı: {error}")
+        _warn(f"{path} could not be read: {error}")
         return
     except json.JSONDecodeError as error:
-        _warn(f"{path} geçerli JSON değil; bağımlılıklar atlandı ({error.msg}).")
+        _warn(f"{path} is not valid JSON; dependencies were skipped ({error.msg}).")
         return
 
     if not isinstance(manifest, dict):
@@ -232,14 +231,14 @@ def _package_lock_records(path: Path, root: Path, records: list[dict], index: di
         source = path.read_text(encoding="utf-8")
         manifest = json.loads(source)
     except (OSError, UnicodeError) as error:
-        _warn(f"{path} okunamadı: {error}")
+        _warn(f"{path} could not be read: {error}")
         return
     except json.JSONDecodeError as error:
-        _warn(f"{path} geçerli JSON değil; kilitli bağımlılıklar atlandı ({error.msg}).")
+        _warn(f"{path} is not valid JSON; dependencies were skipped ({error.msg}).")
         return
 
     if not isinstance(manifest, dict):
-        _warn(f"{path} geçerli bir package-lock nesnesi değil; bağımlılıklar atlandı.")
+        _warn(f"{path} is not a valid package-lock object; dependencies were skipped.")
         return
 
     relative_path = path.name if root.is_file() else path.relative_to(root).as_posix()
@@ -386,25 +385,25 @@ def _findings_for_vulnerability(vulnerability: dict, package: dict) -> list[dict
     summary = str(
         vulnerability.get("summary")
         or vulnerability.get("details")
-        or "OSV.dev güvenlik açığı bildirimi."
+        or "OSV.dev vulnerability advisory."
     )
     ids_text = ", ".join(identifiers)
-    issue = f"Bağımlılık zafiyeti: {ids_text}"
+    issue = f"Dependency vulnerability: {ids_text}"
     fixed_code = ""
     if package["version"] is None:
         summary = (
-            f"{summary} Manifestte sürüm sabitlenmemiş ({package['version_spec']}); "
-            f"OSV sorgusu yalnızca {package['name']} paketi ve "
-            f"{package['ecosystem']} ekosistemiyle yapıldı."
+            f"{summary} The manifest does not pin a version "
+            f"({package['version_spec']}); the OSV query used only package "
+            f"{package['name']} in the {package['ecosystem']} ecosystem."
         )
     elif not package.get(
         "version_pinned",
         package["version_spec"] == package["version"],
     ):
         summary = (
-            f"{summary} Manifest sürümü tam sabitlenmemiş "
-            f"({package['version_spec']}); OSV sorgusu alt sınır sürümü "
-            f"{package['version']} üzerinden yapıldı."
+            f"{summary} The manifest version is not fully pinned "
+            f"({package['version_spec']}); the OSV query used lower-bound "
+            f"version {package['version']}."
         )
     if fixed_version:
         fixed_code = (
@@ -412,7 +411,7 @@ def _findings_for_vulnerability(vulnerability: dict, package: dict) -> list[dict
             + fixed_version
             + package["location"]["fixed_code_suffix"]
         )
-        summary = f"{summary} Güvenli sürüm önerisi: {fixed_version}."
+        summary += f" Safe version recommendation: {fixed_version}."
 
     findings = []
     for location in package["locations"]:
@@ -424,7 +423,7 @@ def _findings_for_vulnerability(vulnerability: dict, package: dict) -> list[dict
             "is_dependency": True,
             "package": package["name"],
             "ecosystem": package["ecosystem"],
-            "version": package["version"] or "belirtilmemiş",
+            "version": package["version"] or "unspecified",
             "version_spec": package["version_spec"],
             "vulnerability_ids": identifiers,
             "fixed_version": fixed_version,
@@ -444,7 +443,7 @@ def scan_dependencies(target_path: str | Path) -> list[dict]:
     """Scan supported manifests and query OSV.dev for resolved or ranged packages."""
     root = Path(target_path).resolve()
     if not root.exists():
-        raise FileNotFoundError(f"Hedef yol bulunamadı: {root}")
+        raise FileNotFoundError(f"Target path not found: {root}")
 
     records: list[dict] = []
     record_indexes: dict[tuple[str, str, str | None, str], int] = {}
@@ -478,26 +477,29 @@ def scan_dependencies(target_path: str | Path) -> list[dict]:
         payload = response.json()
         results = payload.get("results") if isinstance(payload, dict) else None
     except httpx.HTTPError as error:
-        _warn(f"OSV.dev bağlantısı başarısız oldu; bağımlılık taraması atlandı ({error}).")
+        _warn(f"OSV.dev connection failed; dependency scan was skipped ({error}).")
         return []
     except (AttributeError, TypeError, ValueError) as error:
-        _warn(f"OSV.dev yanıtı okunamadı; bağımlılık taraması atlandı ({error}).")
+        _warn(f"Could not read OSV.dev response; dependency scan was skipped ({error}).")
         return []
 
     if not isinstance(results, list) or len(results) != len(records):
-        _warn("OSV.dev yanıtı beklenen toplu sonuç biçiminde değil; bağımlılık taraması atlandı.")
+        _warn(
+            "OSV.dev response is not in the expected batch format; "
+            "dependency scan was skipped."
+        )
         return []
 
     findings = []
     for record, result in zip(records, results):
         if not isinstance(result, dict):
-            _warn("OSV.dev toplu yanıtında bozuk bir paket sonucu atlandı.")
+            _warn("A malformed package result in the OSV.dev batch response was skipped.")
             continue
         vulnerabilities = result.get("vulns")
         if vulnerabilities is None:
             vulnerabilities = []
         if not isinstance(vulnerabilities, list):
-            _warn(f"OSV.dev {record['name']} paketi için bozuk vuln listesi atlandı.")
+            _warn(f"Malformed vulnerability list for OSV.dev package {record['name']} was skipped.")
             continue
         for vulnerability in vulnerabilities:
             if not isinstance(vulnerability, dict):

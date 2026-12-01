@@ -1,70 +1,70 @@
 # SecGuard — AI-Assisted SAST CLI Tool
 
-**SecGuard**, yazılım projelerinin kaynak kodlarını ve yapılandırma dosyalarını üretim ortamına çıkmadan tarayarak güvenlik zafiyetlerini tespit eden, yanlış alarmları eleyen ve doğrulamalı güvenli kod yamaları üreten komut satırı tabanlı statik kod güvenliği (SAST) aracıdır.
+**SecGuard** is a command-line Static Application Security Testing (SAST) tool that scans source code and configuration files prior to production deployment to detect security vulnerabilities, filter out false positives, and generate validated remediation patches.
 
-## Öne Çıkan Özellikler
+## Key Features
 
-* **Çok Dilli Statik Analiz:** Python, JavaScript/TypeScript, PHP, C ve Dockerfile hedeflerinde 15+ OWASP Top 10 zafiyet kategorisini (SQLi, Command Injection, SSTI, Path Traversal, SSRF, XXE, Deserialization, Hardcoded Secrets vb.) tespit eder.
-* **Gelişmiş Python AST ve Veri Akışı Analizi:** Sabit string katlama (*constant folding*), sözlük/değişken çözümleme (`**kwargs`) ve dolaylı veri akışı (*taint tracking*) ile gizlenmiş çağrıları yakalarken güvenli kalıpları ayırt eder.
-* **Toplu (Batch) LLM Triyajı ve Otomatik Failover:** Aynı dosyadaki bulguları tek istekte gruplayarak analiz eder; Groq API hız limitlerinde otomatik olarak yedek modele veya yerel **Ollama** modellerine geçiş yapar.
-* **Doğrulamalı Otomatik Yama ve Rollback:** Üretilen güvenli kod yamalarını dosyaya aşağıdan yukarıya tek geçişte uygular; sözdizimi veya test hatası oluşursa değişikliği otomatik geri alır (*rollback*).
-* **DevSecOps ve CI/CD Entegrasyonu:** Git commit geçmişinde sızdırılmış gizli anahtar taraması, `--fail-on` önem eşiği kontrolü, bağımlılık zafiyet denetimi ve GitHub Security uyumlu **SARIF v2.1.0** raporlaması sunar.
+- **Multi-Language Static Analysis:** Detects 15+ OWASP Top 10 vulnerability categories (SQLi, Command Injection, SSTI, Path Traversal, SSRF, XXE, Insecure Deserialization, Hardcoded Secrets, etc.) across Python, JavaScript/TypeScript, PHP, C, and Dockerfile targets.
+- **Advanced Python AST & Data-Flow Analysis:** Resolves obfuscated calls via constant folding, dictionary/variable unpacking (`**kwargs`), and cross-file/intra-class taint tracking while distinguishing safe sanitization patterns.
+- **Batch LLM Triage & Automatic Failover:** Groups findings per file into single batch requests and automatically fails over to fallback models or local **Ollama** instances when Groq API rate limits are reached.
+- **Validated Auto-Patching & Rollback:** Applies verified security patches bottom-up in a single pass and automatically rolls back changes if syntax or test validation fails.
+- **DevSecOps & CI/CD Integration:** Includes Git commit history secret scanning, `--fail-on` severity threshold gating, dependency vulnerability auditing, and GitHub Security-compatible **SARIF v2.1.0** reporting.
 
-## Kurulum
+## Installation
 
-### Seçenek 1: Tek Satır Hızlı Kurulum (Linux / macOS)
-Sanal ortam açmadan doğrudan global `secguard` komutunu kurar:
+### Option 1: One-Line Quick Install (Linux / macOS)
+Installs the global `secguard` CLI directly without manually creating a virtual environment:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh | bash
+curl -fsSL [https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh](https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh) | bash
 ```
 
-Kurulum tamamlandıktan sonra yeni bir terminal açın veya mevcut terminalde `source ~/.zshrc` (Bash için `source ~/.bashrc`) çalıştırın.
+Once installed, open a new terminal or run `source ~/.zshrc` (`source ~/.bashrc` for Bash).
 
-### Seçenek 2: `pipx` ile Doğrudan GitHub Kurulumu
+### Option 2: Direct GitHub Install via `pipx`
 
 ```bash
-pipx install git+https://github.com/omeryigithardal53/secguard.git
+pipx install git+[https://github.com/omeryigithardal53/secguard.git](https://github.com/omeryigithardal53/secguard.git)
 ```
 
-### Seçenek 3: Geliştirici Kurulumu (Kaynak Koddan)
+### Option 3: Developer Install (From Source)
 
 ```bash
-git clone https://github.com/omeryigithardal53/secguard.git
+git clone [https://github.com/omeryigithardal53/secguard.git](https://github.com/omeryigithardal53/secguard.git)
 cd secguard
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 ```
 
-## Kullanım Örnekleri
+## Usage Examples
 
 ```bash
-# API anahtarını (Groq) veya yerel Ollama sağlayıcısını yapılandır
+# Configure API key (Groq) or local Ollama provider
 secguard config
 
-# Bir dosyayı veya proje dizinini tara
+# Scan a file or project directory
 secguard scan path/to/project
 
-# Bulunan açıklar için güvenli yamaları incele ve uygula
+# Review and apply validated patches for detected vulnerabilities
 secguard fix path/to/file.py --apply
 
-# CI/CD hattında HIGH ve üzeri bulgularda süreci durdur + SARIF raporu üret
+# Fail CI/CD pipeline on HIGH+ findings and export a SARIF report
 secguard scan . --fail-on high --format sarif -o secguard-results.sarif
 
-# Git commit geçmişindeki sızdırılmış anahtarları tara
+# Scan Git commit history for leaked secrets
 secguard scan . --git-history
 ```
 
-## Doğrulama ve Testler
+## Verification & Tests
 
-Statik analiz kuralları, dolaylı veri akışı senaryoları, yanlış pozitif korumaları, yama geri alma mekanizması ve CI/CD çıktılarını kapsayan **104 otomatik test** ile doğrulanmıştır:
+Verified with **116 automated tests** covering static analysis rules, indirect data-flow scenarios, false-positive guards, patch rollback mechanisms, and CI/CD outputs:
 
 ```bash
 pytest -v
 ```
 
-## Geliştirici ve Lisans
+## Author & License
 
-* **Geliştirici:** Ömer Yiğit Hardal ([@omeryigithardal53](https://github.com/omeryigithardal53))
-* **Lisans:** MIT License — Telif bildirimi için `LICENSE` dosyasına bakın.
+- **Author:** Ömer Yiğit Hardal ([@omeryigithardal53](https://github.com/omeryigithardal53))
+- **License:** MIT License — See the `LICENSE` file for copyright details.

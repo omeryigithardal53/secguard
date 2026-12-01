@@ -3,7 +3,6 @@ import json
 import re
 from datetime import datetime, timezone
 
-
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
 SARIF_LEVELS = {
@@ -28,7 +27,7 @@ def _patch_diff(finding: dict) -> str:
     vulnerable = str(finding.get("vulnerable_code", ""))
     fixed = str(finding.get("fixed_code", ""))
     if not vulnerable or not fixed or vulnerable == fixed:
-        return "Önerilen yama farkı bulunmuyor."
+        return "No recommended patch diff."
 
     file_path = str(finding.get("file", "file"))
     diff = difflib.unified_diff(
@@ -45,11 +44,13 @@ def render_markdown_report(findings: list[dict]) -> str:
     counts = _severity_counts(findings)
     unknown_count = len(findings) - sum(counts.values())
     lines = [
-        "# SecGuard Güvenlik Raporu",
+        "# SecGuard Security Report",
         "",
-        f"Toplam doğrulanmış bulgu: **{len(findings)}**",
+        f"Total verified findings: **{len(findings)}**",
         "",
-        "| Toplam | Kritik | Yüksek | Orta | Düşük | Belirsiz |",
+        (
+            "| Total | Critical | High | Medium | Low | Unknown |"
+        ),
         "| ---: | ---: | ---: | ---: | ---: | ---: |",
         (
             f"| {len(findings)} | {counts['CRITICAL']} | {counts['HIGH']} | "
@@ -58,27 +59,29 @@ def render_markdown_report(findings: list[dict]) -> str:
     ]
 
     if not findings:
-        lines.extend(["", "Doğrulanmış bulgu bulunamadı."])
+        lines.extend(["", "No verified findings."])
 
     for index, finding in enumerate(findings, start=1):
-        file_path = str(finding.get("file", "Bilinmeyen dosya"))
+        file_path = str(finding.get("file", "Unknown file"))
         line_number = finding.get("line", "?")
         lines.extend([
             "",
-            f"## {index}. {finding.get('issue', 'Güvenlik bulgusu')}",
+            f"## {index}. {finding.get('issue', 'Security finding')}",
             "",
-            f"- **Dosya:** `{file_path}:{line_number}`",
-            f"- **Önem:** {str(finding.get('severity', 'UNKNOWN')).upper()}",
-            f"- **CWE:** {finding.get('cwe') or 'Belirtilmedi'}",
-            f"- **Açıklama:** {finding.get('explanation', '')}",
+            f"- **File:** `{file_path}:{line_number}`",
+            f"- **Severity:** {str(finding.get('severity', 'UNKNOWN')).upper()}",
+            f"- **CWE:** {finding.get('cwe') or 'Not specified'}",
+            f"- **Description:** {finding.get('explanation', '')}",
         ])
         if finding.get("commit"):
             lines.append(f"- **Commit:** `{finding['commit']}`")
         if finding.get("suppressed"):
-            lines.append("- **Durum:** Bastırıldı (`secguard: ignore`)")
+            lines.append(
+                "- **Status:** Suppressed (`secguard: ignore`)"
+            )
         lines.extend([
             "",
-            "### Önerilen yama farkı",
+            "### Recommended patch diff",
             "",
             "```diff",
             _patch_diff(finding),
@@ -92,7 +95,7 @@ def _rule_id(finding: dict) -> str:
     cwe = finding.get("cwe")
     if isinstance(cwe, str) and re.fullmatch(r"CWE-\d+", cwe, re.IGNORECASE):
         return cwe.upper()
-    issue = str(finding.get("issue", "security-finding"))
+    issue = str(finding.get("issue", "Security finding"))
     return re.sub(r"[^A-Za-z0-9._-]+", "-", issue).strip("-") or "security-finding"
 
 
@@ -103,7 +106,7 @@ def _sarif_rule(finding: dict, rule_id: str) -> dict:
         "id": rule_id,
         "name": issue,
         "shortDescription": {"text": issue},
-        "help": {"text": str(finding.get("explanation", issue))},
+        "help": {"text": "Review the finding and apply a secure fix."},
         "defaultConfiguration": {"level": SARIF_LEVELS.get(severity, "warning")},
     }
     cwe = finding.get("cwe")
@@ -118,7 +121,7 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
     severity = str(finding.get("severity", "LOW")).upper()
     file_path = str(finding.get("file", "unknown"))
     issue = str(finding.get("issue", ""))
-    explanation = str(finding.get("explanation", issue))
+    explanation = str(finding.get("explanation") or "No explanation provided.")
     line_number = finding.get("line", 1)
     try:
         line_number = max(1, int(line_number))
@@ -129,7 +132,11 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
         "ruleId": rule_id,
         "level": SARIF_LEVELS.get(severity, "warning"),
         "message": {
-            "text": f"{issue}. {explanation}" if finding.get("is_dependency") else explanation
+            "text": (
+                ". ".join(part for part in (issue, explanation) if part)
+                if finding.get("is_dependency")
+                else explanation
+            )
         },
         "locations": [{
             "physicalLocation": {
@@ -160,7 +167,7 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
     fixed = str(finding.get("fixed_code", ""))
     if vulnerable and fixed and vulnerable != fixed:
         result["fixes"] = [{
-            "description": {"text": "Yapay zeka tarafından önerilen güvenli yama"},
+            "description": {"text": "AI-recommended secure patch"},
             "artifactChanges": [{
                 "artifactLocation": {"uri": file_path.replace("\\", "/")},
                 "replacements": [{
@@ -196,18 +203,21 @@ def render_sarif_report(findings: list[dict]) -> str:
 
 def render_text_report(findings: list[dict]) -> str:
     lines = [
-        "SecGuard Güvenlik Raporu",
-        f"Toplam doğrulanmış bulgu: {len(findings)}",
+        "SecGuard Security Report",
+        f"Total verified findings: {len(findings)}",
     ]
     for finding in findings:
-        location = f"{finding.get('file', 'Bilinmeyen dosya')}:{finding.get('line', '?')}"
+        location = (
+            f"{finding.get('file', 'Unknown file')}:"
+            f"{finding.get('line', '?')}"
+        )
         if finding.get("commit"):
             location += f" (commit {finding['commit']})"
         lines.extend([
             "",
             f"[{str(finding.get('severity', 'UNKNOWN')).upper()}] {location}",
-            f"CWE: {finding.get('cwe') or 'Belirtilmedi'}",
-            f"Açıklama: {finding.get('explanation', '')}",
+            f"CWE: {finding.get('cwe') or 'Not specified'}",
+            f"Description: {finding.get('explanation', '')}",
             _patch_diff(finding),
         ])
     return "\n".join(lines) + "\n"

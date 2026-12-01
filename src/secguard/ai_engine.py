@@ -19,6 +19,7 @@ LOCAL_BASE_URL = "http://localhost:11434/v1"
 LOCAL_API_KEY = "ollama"
 LOCAL_TAGS_URL = "http://localhost:11434/api/tags"
 DEFAULT_LOCAL_MODEL = "qwen2.5-coder:3b"
+PATCH_VALIDATION_FAILED = "Patch validation failed:"
 MIN_CLOUD_REQUEST_INTERVAL = 0.15
 rate_limit_until = 0.0
 _rate_limit_lock = threading.Lock()
@@ -27,61 +28,63 @@ _last_cloud_request_at = 0.0
 _cloud_pacing_lock = threading.Lock()
 
 SYSTEM_PROMPT = """
-Uygulama güvenliği uzmanı olarak yalnızca belirtilen adayı ve çalıştırılabilir kodu değerlendir.
-Yorumlar ve pasif metin zafiyet değildir; verilen programlama diline sadık kal.
-Güvenliyse yalnızca {"is_vulnerable": false} döndür.
-Zafiyet varsa yalnızca JSON döndür: is_vulnerable, severity, cwe, explanation,
-vulnerable_code ve işlevi koruyan fixed_code alanlarını kullan. Açıklama Türkçe
-ve kısa olsun; vulnerable_code kaynakla birebir eşleşsin.
-SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
-pickle.loads/load, SSTI ve ORM enjeksiyonlarını da CRITICAL derecelendir.
-Güvensiz YAML yüklemesinde yaml.safe_load() kullan.
-SSTI düzeltmesinde kullanıcı verisini şablon metni olarak işleme; dosya tabanlı
-şablonlar ve auto-escape kullan. ORM sorgularında string birleştirme yerine parametreleştirme kullan.
-Path Traversal yamasında base_dir = Path(...).resolve() kullan; kullanıcı yolunu
-Path(user_name).name ile sadeleştirip target_path = (base_dir / ...).resolve() oluştur
-ve target_path.is_relative_to(base_dir) ile doğrula. Path(...).resolve() /
-Path(...).resolve() kullanma. Yama koduna satır numarası önekleri veya kaynakta zaten
-bulunan importları ekleme.
-PHP kabuk argümanlarında escapeshellarg kullan. eval/exec için sandbox önermeyip
-ast.literal_eval gibi güvenli ayrıştırıcılar kullan. Yamaya ikinci bir tehlikeli komut,
-eval/exec veya RCE satırı ekleme; komutları mümkünse shell=False ile argüman listesi olarak çalıştır.
-DOM XSS düzeltmesinde innerHTML ataması kullanma; metin için textContent, DOM
-düğümleri için createElement() ve appendChild() kullan.
+Act as an application security expert and evaluate only the specified candidate and executable code.
+Comments and passive text are not vulnerabilities; respect the programming language.
+For safe code, return only {"is_vulnerable": false}.
+For a vulnerability, return only JSON with is_vulnerable, severity, cwe, explanation,
+vulnerable_code, and fixed_code that preserves behavior. Keep the explanation concise
+and make vulnerable_code match the source exactly.
+Rate SQL injection and remote code/command execution as CRITICAL.
+Also rate pickle.loads/load, SSTI, and ORM injection as CRITICAL.
+Use yaml.safe_load() for unsafe YAML loading.
+For SSTI, do not treat user input as template source; use file-based templates and
+auto-escaping. Parameterize ORM queries instead of concatenating strings.
+For Path Traversal, resolve base_dir, sanitize user paths with Path(user_name).name,
+build target_path = (base_dir / ...).resolve(), and verify target_path.is_relative_to(base_dir).
+Do not join already-resolved paths. Do not add line-number prefixes or imports already
+present in the source.
+Use escapeshellarg for PHP shell arguments. Do not recommend sandboxing eval/exec;
+use safe parsers such as ast.literal_eval. Do not add another dangerous command,
+eval/exec, or RCE line to a patch; prefer shell=False and argument lists.
+For DOM XSS, do not use innerHTML; use textContent for text and createElement()/
+appendChild() for DOM nodes.
 """
 
 WEB_SYSTEM_PROMPT = """
-Sen kıdemli bir Web Güvenliği ve Sızma Testi uzmanısın. Sana verilen teknik HTTP/SSL tarama sonuçlarını analiz et.
-Görevin:
-1. Hedef sitenin/linkin genel güvenlik riskini değerlendirmek (özellikle açıkta kalan .env/.git dosyaları, geçersiz SSL veya şüpheli yönlendirmeler varsa bunu kritik olarak vurgula).
-2. Eksik güvenlik başlıklarının pratik riskini özetlemek ve sunucu tarafında (Nginx/Apache/Cloudflare) nasıl kapatılacağını kısaca açıklamak.
+You are a senior web security and penetration testing expert. Analyze the provided
+technical HTTP/SSL scan results.
+Tasks:
+1. Assess the target site's overall security risk. Emphasize exposed .env/.git files,
+invalid SSL, or suspicious redirects as critical.
+2. Summarize the practical risk of missing security headers and briefly explain how
+to configure them server-side (Nginx/Apache/Cloudflare).
 
-Yanıtını SADECE aşağıdaki JSON formatında ver:
+Return ONLY JSON in this format:
 {
     "risk_level": "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
-    "summary": "Hedef linkin güvenlik durumunun net Türkçe özeti",
-    "recommendations": "Yapılması gereken somut düzeltme adımları"
+    "summary": "A concise summary of the target link's security status",
+    "recommendations": "Concrete remediation steps"
 }
 """
 
 BATCH_SYSTEM_PROMPT = """
-Adayları ayrı ayrı değerlendir; kısa, doğrudan ve yalnızca JSON dizisi döndür.
-Güvenli aday için tam olarak {"index": 0, "is_vulnerable": false} üret.
-Zafiyet için {"index": 0, "is_vulnerable": true, "severity": "HIGH",
-"title": "...", "description": "...", "fix": "..."} alanlarını üret.
-description Türkçe ve tek cümle olsun. fix yalnızca değişmesi gereken satırları
-içersin. SQL Injection ve uzaktan kod/komut çalıştırma bulgularını CRITICAL derecelendir.
-pickle.loads/load, SSTI ve ORM enjeksiyonlarını da CRITICAL derecelendir.
-Güvensiz YAML için yaml.safe_load() kullan. SSTI için kullanıcı girdisini şablon
-olarak derleme; dosya tabanlı şablon ve auto-escape kullan. ORM sorgularını parametreleştir.
-Path Traversal için base_dir = Path(...).resolve(); target_path =
-(base_dir / Path(user_name).name).resolve(); ardından target_path.is_relative_to(base_dir)
-kontrolünü kullan. Path(...).resolve() / Path(...).resolve() üretme. Satır numarası
-önekleri ve kaynakta zaten bulunan importları fix içine koyma.
-PHP kabuk argümanlarında escapeshellarg kullan; eval/exec sandbox önermeyip güvenli
-ayrıştırıcı seç. Yamaya ikinci bir tehlikeli komut/RCE satırı ekleme.
-DOM XSS için innerHTML ataması üretme; textContent veya createElement()/appendChild() kullan.
-Index'i koru; JSON dışında açıklama ekleme.
+Evaluate candidates independently. Return a concise, direct JSON array only.
+For a safe candidate, return exactly {"index": 0, "is_vulnerable": false}.
+For a vulnerability, return {"index": 0, "is_vulnerable": true, "severity": "HIGH",
+"title": "...", "description": "...", "fix": "..."}.
+Use one sentence for description. Include only changed lines in fix.
+Rate SQL injection and remote code/command execution as CRITICAL.
+Also rate pickle.loads/load, SSTI, and ORM injection as CRITICAL.
+Use yaml.safe_load() for unsafe YAML. For SSTI, do not compile user input as a
+template; use file-based templates and auto-escaping. Parameterize ORM queries.
+For Path Traversal, resolve base_dir, set target_path =
+(base_dir / Path(user_name).name).resolve(), then verify target_path.is_relative_to(base_dir).
+Do not join already-resolved paths. Do not include line-number prefixes or imports
+already present in the source.
+Use escapeshellarg for PHP shell arguments. Do not recommend sandboxing eval/exec;
+use safe parsers. Do not add another dangerous command or RCE line.
+For DOM XSS, do not use innerHTML; use textContent or createElement()/appendChild().
+Preserve the index and return no prose outside the JSON.
 """
 
 
@@ -94,24 +97,24 @@ def _detect_language(file_label: str) -> str:
         ".cjs": "JavaScript (Node.js CommonJS)",
         ".mjs": "JavaScript (Node.js ES Module)",
         ".ts": "TypeScript (Node.js)",
-        ".json": "JSON yapılandırma",
-        ".yaml": "YAML yapılandırma",
-        ".yml": "YAML yapılandırma",
-        ".ini": "INI yapılandırma",
-        ".conf": "Genel yapılandırma",
-        ".cfg": "Genel yapılandırma",
-        ".env": "Environment yapılandırması",
+        ".json": "JSON configuration",
+        ".yaml": "YAML configuration",
+        ".yml": "YAML configuration",
+        ".ini": "INI configuration",
+        ".conf": "General configuration",
+        ".cfg": "General configuration",
+        ".env": "Environment configuration",
         ".php": "PHP",
         ".sql": "SQL",
         ".sh": "Bash / Shell",
         ".apk": "Android APK (Smali/DEX)",
         ".exe": "Windows PE Binary",
     }
-    return mapping.get(suffix, "Genel Kaynak Kod / Yapılandırma")
+    return mapping.get(suffix, "General source code / configuration")
 
 
 def _read_full_source(finding: dict, max_chars: int = 12000) -> str:
-    """Metin dosyalarında tüm dosya içeriğini okuyarak AI'a tam import/doğrulama görünürlüğü sağlar."""
+    """Read the full text file to give AI visibility into imports and validation context."""
     if finding.get("is_binary"):
         return ""
     abs_path = finding.get("abs_path")
@@ -240,7 +243,7 @@ def _read_source_excerpt_for_findings(
 
 
 def _align_vulnerable_code(snippet: str, *sources: str) -> str | None:
-    """Modelin döndürdüğü zafiyetli bloğu kaynak metindeki birebir girintili haliyle hizalar."""
+    """Align the returned vulnerable block with its exact indentation in the source."""
     if not snippet or not snippet.strip():
         return None
 
@@ -331,16 +334,16 @@ def _validate_with_feedback(
     raw_text: str,
     context: str,
     full_source: str = "",
-    lang: str = "",
+    lang: str = "Python",
     issue: str = "",
 ) -> tuple[dict | None, str]:
-    """Yanıtı doğrular; hata varsa ikinci deneme için geri bildirim döndürür."""
+    """Validate a response and return feedback for one retry when invalid."""
     result = _extract_json_dict(raw_text)
     if result is None:
-        return None, "Yanıt geçerli bir JSON nesnesi değil; yalnızca saf JSON döndür."
+        return None, "Response is not a valid JSON object; return raw JSON only."
 
     if type(result.get("is_vulnerable")) is not bool:
-        return None, "'is_vulnerable' alanı boolean (true/false) olmalı."
+        return None, "'is_vulnerable' must be a boolean (true/false)."
 
     if not result["is_vulnerable"]:
         result.setdefault("severity", "LOW")
@@ -348,15 +351,15 @@ def _validate_with_feedback(
         result.setdefault("vulnerable_code", "")
         result.setdefault("fixed_code", "")
         result.setdefault("cwe", "")
-        return _apply_finding_policy({"issue": issue}, result), ""
+        return _apply_finding_policy({"issue": issue}, result, lang), ""
 
     severity = result.get("severity")
     if not isinstance(severity, str) or severity.upper() not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
-        return None, "'severity' alanı CRITICAL, HIGH, MEDIUM veya LOW olmalı."
+        return None, "'severity' must be CRITICAL, HIGH, MEDIUM, or LOW."
     result["severity"] = severity.upper()
 
     if not all(isinstance(result.get(key), str) for key in ("explanation", "vulnerable_code", "fixed_code")):
-        return None, "'explanation', 'vulnerable_code' ve 'fixed_code' alanları string olmalı."
+        return None, "'explanation', 'vulnerable_code', and 'fixed_code' must be strings."
 
     result.setdefault("cwe", "")
 
@@ -364,8 +367,8 @@ def _validate_with_feedback(
         aligned = _align_vulnerable_code(result["vulnerable_code"], context, full_source)
         if not aligned:
             return None, (
-                "'vulnerable_code' verilen kod bağlamındaki satırlarla birebir eşleşmedi. "
-                "Hedef satırı ve varsa ilgili satırları kod bağlamından aynen kopyala."
+                "'vulnerable_code' does not exactly match lines in the provided code "
+                "context. Copy the target line and relevant lines exactly."
             )
         result["vulnerable_code"] = aligned
         result["fixed_code"] = _clean_patch_text(
@@ -378,7 +381,7 @@ def _validate_with_feedback(
         if patch_feedback:
             return None, patch_feedback
 
-        if lang == "Python" and result["fixed_code"].strip():
+        if lang.casefold().startswith("python") and result["fixed_code"].strip():
             try:
                 ast.parse(result["fixed_code"].lstrip())
             except SyntaxError:
@@ -387,12 +390,15 @@ def _validate_with_feedback(
                     try:
                         ast.parse(patched_preview)
                     except SyntaxError as e:
-                        return None, f"Üretilen 'fixed_code' Python SyntaxError içeriyor ({e.msg}); sözdizimini düzelt."
+                        return None, (
+                            f"Generated 'fixed_code' contains a Python SyntaxError "
+                            f"({e.msg}); correct the syntax."
+                        )
 
-    return result, ""
+    return _apply_finding_policy({"issue": issue}, result, lang), ""
 
 
-def _clean_patch_text(fixed_code: str, full_source: str, lang: str) -> str:
+def _clean_patch_text(fixed_code: str, full_source: str, code_language: str) -> str:
     lines = [
         re.sub(
             r"^(\s*)[+-] ",
@@ -401,7 +407,7 @@ def _clean_patch_text(fixed_code: str, full_source: str, lang: str) -> str:
         )
         for line in fixed_code.splitlines()
     ]
-    if not lang.casefold().startswith("python"):
+    if not code_language.casefold().startswith("python"):
         return "\n".join(lines)
 
     def import_keys(node: ast.AST) -> set[tuple]:
@@ -472,62 +478,62 @@ def _clean_patch_text(fixed_code: str, full_source: str, lang: str) -> str:
 
 def _unsafe_patch_feedback(
     fixed_code: str,
-    lang: str,
+    code_language: str,
     issue: str = "",
 ) -> str:
     if not fixed_code.strip():
         return ""
     if re.search(r"\.innerHTML\s*\+?=", fixed_code, re.IGNORECASE):
         return (
-            "DOM XSS yaması innerHTML ataması içeremez; metin için textContent, "
-            "DOM düğümleri için createElement() ve appendChild() kullan."
+            "DOM XSS patches must not assign to innerHTML; use textContent for text "
+            "and createElement()/appendChild() for DOM nodes."
         )
     if re.search(r"\beval\s*\(", fixed_code):
-        return "Yama eval() çalıştırmamalı; bunun yerine ast.literal_eval gibi güvenli bir ayrıştırıcı kullan."
+        return "Do not use eval() in the patch; use a safe parser such as ast.literal_eval."
     if re.search(r"\bexec\s*\(", fixed_code):
-        return "Yama exec() ile kod çalıştırmamalı; güvenli, kısıtlı bir uygulama kullan."
+        return "Do not execute code with exec() in the patch; use a safe, restricted implementation."
     if re.search(r"\bshell\s*=\s*True\b", fixed_code, re.IGNORECASE):
-        return "Yama shell=True kullanmamalı; komutu shell=False ve argüman listesiyle çalıştır."
+        return "Do not use shell=True; run the command with shell=False and an argument list."
     if re.search(r"\bos\.(?:system|popen)\s*\(", fixed_code):
-        return "Yama os.system/os.popen ile kabuk komutu çalıştırmamalı."
+        return "Do not run shell commands with os.system/os.popen."
     if re.search(r"\b(?:pickle|cPickle|dill)\.loads?\s*\(", fixed_code):
-        return "Yama güvenilmeyen veriyi pickle/dill ile yüklememeli."
+        return "Do not load untrusted data with pickle/dill."
     if "yaml" in issue.casefold() and re.search(
         r"\byaml\.load\s*\(",
         fixed_code,
     ) and not re.search(r"\bSafeLoader\b", fixed_code):
-        return "Yama yaml.load() yerine yaml.safe_load() kullanmalı."
+        return "Use yaml.safe_load() instead of yaml.load()."
     if re.search(
         r"\bsubprocess\.(?:run|call|Popen|check_call|check_output)\s*\(\s*"
         r"(?:f[\"']|[\"'][^\"']*(?:\+|%))",
         fixed_code,
     ):
-        return "Yama dinamik kabuk komutunu metin olarak oluşturmamalı; shell=False ile argüman listesi kullan."
+        return "Do not construct a dynamic shell command string; use shell=False and an argument list."
     if re.search(
         r"\bPath\s*\([^)]*\)\.resolve\s*\(\s*\)\s*/\s*"
         r"Path\s*\([^)]*\)\.resolve\s*\(\s*\)",
         fixed_code,
     ):
-        return "Path Traversal yamasında çözümlenmiş yolları birleştirme; basename ile adı sadeleştirip güvenli köke ekle."
+        return "Do not join resolved paths in a Path Traversal patch; sanitize the basename and join it to a trusted root."
     if (
-        lang.casefold().startswith("python")
+        code_language.casefold().startswith("python")
         and "path traversal" in issue.casefold()
         and not _path_containment_is_resolved(fixed_code)
     ):
-        return "Path Traversal yaması base_dir.resolve(), basename/.name, target_path.resolve() ve is_relative_to() doğrulamasını birlikte kullanmalı."
+        return "A Path Traversal patch must call `.resolve()` on base_dir and target_path, sanitize the basename, and verify is_relative_to()."
     if re.search(r"\bis_relative_to\s*\(", fixed_code) and not _path_containment_is_resolved(fixed_code):
-        return "is_relative_to() öncesinde base_dir ve sadeleştirilmiş hedef yol .resolve() ile hazırlanmalı."
+        return "Resolve base_dir and the sanitized target path before calling is_relative_to()."
 
     php_shell_call = re.search(
         r"\b(?:shell_exec|exec|system|passthru|popen|proc_open|pcntl_exec)\s*\(",
         fixed_code,
     )
     if (
-        lang.casefold() == "php"
+        code_language.casefold() == "php"
         and php_shell_call
         and not re.search(r"\bescapeshellarg\s*\(", fixed_code)
     ):
-        return "PHP yamasında kabuk argümanlarını escapeshellarg() ile kaçır."
+        return "Escape PHP shell arguments with escapeshellarg()."
     return ""
 
 
@@ -624,14 +630,18 @@ def _path_containment_is_resolved(fixed_code: str) -> bool:
 def _requires_critical_severity(issue: str) -> bool:
     return bool(re.search(
         r"\bsqli\b|sql\s*injection|sql\s*enj|rce|remote\s+code\s+execution|"
-        r"command\s+injection|code\s+execution|kod\s+çalıştırma|komut\s+çalıştırma|"
+        r"command\s+injection|code\s+execution|command\s+execution|"
         r"\bpickle\b|\bssti\b|template\s+injection|orm\s+injection",
         issue,
         re.IGNORECASE,
     ))
 
 
-def _apply_finding_policy(finding: dict, verdict: dict | None) -> dict | None:
+def _apply_finding_policy(
+    finding: dict,
+    verdict: dict | None,
+    lang: str = "Python",
+) -> dict | None:
     if verdict is None:
         return None
     result = dict(verdict)
@@ -639,17 +649,20 @@ def _apply_finding_policy(finding: dict, verdict: dict | None) -> dict | None:
     if result.get("is_vulnerable") and _requires_critical_severity(issue):
         result["severity"] = "CRITICAL"
     if result.get("is_vulnerable") and re.search(
-        r"(?:zayıf kriptografik hash|weak cryptographic hash).*\b(?:md5|sha1)\b",
+        r"weak cryptographic hash.*\b(?:md5|sha1)\b",
         issue,
         re.IGNORECASE,
     ):
         result["severity"] = "MEDIUM"
     if "cors" in issue.casefold():
-        result["title"] = "Güvensiz CORS Yapılandırması"
+        result["title"] = "Unsafe CORS Configuration"
     return result
 
 
-def _safe_patch_fallback(issue: str, vulnerable_code: str = "") -> str:
+def _safe_patch_fallback(
+    issue: str,
+    vulnerable_code: str = "",
+) -> str:
     if re.search(r"\b(?:DOM\s*)?XSS\b", issue, re.IGNORECASE):
         safe_code = re.sub(
             r"\b(?:innerHTML|outerHTML)\b(?=\s*\+?=)",
@@ -660,20 +673,15 @@ def _safe_patch_fallback(issue: str, vulnerable_code: str = "") -> str:
         if safe_code != vulnerable_code:
             return safe_code
         return (
-            "AI yaması güvenlik doğrulamasından geçmedi; güvenli DOM XSS şablonu: "
-            "element.textContent = untrusted_value;"
+            f"{PATCH_VALIDATION_FAILED} use textContent for text and "
+            "createElement()/appendChild() for DOM nodes."
         )
     if "path traversal" in issue.casefold():
         return (
-            "AI yaması güvenlik doğrulamasından geçmedi; otomatik uygulamayın. "
-            "Path Traversal düzeltmesinde base_dir.resolve(), kullanıcı girdisi için "
-            "Path(user_path).name, target_path.resolve() ve "
-            "target_path.is_relative_to(base_dir) kontrolünü kullanın."
+            f"{PATCH_VALIDATION_FAILED} resolve the trusted base directory and "
+            "target path, sanitize the basename, and verify containment."
         )
-    return (
-        "AI yaması güvenlik doğrulamasından geçmedi; otomatik uygulamayın. "
-        "Güvenli bir düzeltmeyi elle hazırlayın."
-    )
+    return f"{PATCH_VALIDATION_FAILED} review the finding and apply a secure fix manually."
 
 
 def _preserve_rejected_patch_finding(
@@ -682,7 +690,7 @@ def _preserve_rejected_patch_finding(
     feedback: str,
     context: str,
     full_source: str,
-    lang: str,
+    code_language: str,
 ) -> dict | None:
     candidate = _extract_json_dict(raw_text)
     if not isinstance(candidate, dict) or candidate.get("is_vulnerable") is not True:
@@ -699,8 +707,8 @@ def _preserve_rejected_patch_finding(
         return None
 
     issue = str(finding.get("issue", ""))
-    fixed_code = _clean_patch_text(candidate["fixed_code"], full_source, lang)
-    rejected_patch = bool(_unsafe_patch_feedback(fixed_code, lang, issue)) or (
+    fixed_code = _clean_patch_text(candidate["fixed_code"], full_source, code_language)
+    rejected_patch = bool(_unsafe_patch_feedback(fixed_code, code_language, issue)) or (
         "SyntaxError" in feedback
     )
     if not rejected_patch:
@@ -716,11 +724,14 @@ def _preserve_rejected_patch_finding(
     preserved = dict(candidate)
     preserved["severity"] = severity.upper()
     preserved["vulnerable_code"] = aligned_code
-    preserved["fixed_code"] = _safe_patch_fallback(issue, aligned_code)
-    preserved["patch_applicable"] = not preserved["fixed_code"].startswith(
-        "AI yaması güvenlik doğrulamasından geçmedi;"
+    preserved["fixed_code"] = _safe_patch_fallback(
+        issue,
+        aligned_code,
     )
-    return _apply_finding_policy(finding, preserved)
+    preserved["patch_applicable"] = not preserved["fixed_code"].startswith(
+        PATCH_VALIDATION_FAILED
+    )
+    return _apply_finding_policy(finding, preserved, code_language)
 
 
 def _validate_finding_response(raw_text: str, context: str) -> dict | None:
@@ -911,22 +922,23 @@ def _local_config() -> dict:
             response = httpx.get(LOCAL_TAGS_URL, timeout=1.0)
         except httpx.HTTPError as error:
             raise RuntimeError(
-                "Ollama'ya localhost:11434 üzerinden bağlanılamadı. "
-                "Ollama'nın kurulu ve çalışır olduğundan emin olun."
+                "Could not connect to Ollama at localhost:11434. "
+                "Ensure Ollama is installed and running."
             ) from error
 
         if response.status_code != 200:
             raise RuntimeError(
-                f"Ollama model listesi alınamadı (HTTP {response.status_code})."
+                f"Could not retrieve the Ollama model list "
+                f"(HTTP {response.status_code})."
             )
 
         try:
             payload = response.json()
         except (ValueError, AttributeError) as error:
-            raise RuntimeError("Ollama model listesi geçerli biçimde alınamadı.") from error
+            raise RuntimeError("Ollama returned an invalid model list.") from error
         models = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(models, list):
-            raise RuntimeError("Ollama model listesi geçerli biçimde alınamadı.")
+            raise RuntimeError("Ollama returned an invalid model list.")
 
         model_names = []
         for item in models:
@@ -935,16 +947,13 @@ def _local_config() -> dict:
                 if isinstance(name, str) and name:
                     model_names.append(name)
         if not model_names:
-            raise RuntimeError(
-                "Ollama'da yüklü model bulunamadı. Model yüklemek için "
-                "'ollama pull qwen2.5-coder:3b' komutunu çalıştırın."
-            )
+            raise RuntimeError("No Ollama models are installed.")
 
         model = next(
             (name for name in model_names if "qwen2.5-coder" in name.lower()),
             model_names[0],
         )
-        print(f"Ollama modeli otomatik seçildi: {model}")
+        print(f"Using Ollama model: {model}")
 
     return {
         "base_url": LOCAL_BASE_URL,
@@ -961,22 +970,22 @@ def _ollama_is_available() -> bool:
     return response.status_code == 200
 
 
-def _local_request_error(error: Exception) -> RuntimeError | None:
+def _local_request_error(
+    error: Exception,
+) -> RuntimeError | None:
     status_code = getattr(error, "status_code", None)
     if status_code == 404:
         return RuntimeError(
-            "Ollama'da seçilen model bulunamadı (HTTP 404). "
-            "Model adını SECGUARD_LOCAL_MODEL ile düzeltin veya modeli yükleyin."
+            "The Ollama model was not found (HTTP 404). Install the model and retry."
         )
     if status_code == 500:
         return RuntimeError(
-            "Ollama yerel isteği işleyemedi (HTTP 500); kullanılabilir RAM yetersiz olabilir. "
-            "Daha küçük bir model kullanmayı veya belleği boşaltmayı deneyin."
+            "Ollama failed to load the model (HTTP 500); check available memory."
         )
     if isinstance(error, (APIConnectionError, httpx.TransportError, ConnectionError, TimeoutError)):
         return RuntimeError(
-            "Ollama'ya localhost:11434 üzerinden bağlanılamadı. "
-            "Ollama'nın kurulu ve çalışır olduğundan emin olun."
+            "Could not connect to Ollama at localhost:11434. "
+            "Ensure Ollama is installed and running."
         )
     return None
 
@@ -987,10 +996,7 @@ def _cloud_failure_with_local_option(
 ) -> RuntimeError:
     status_code = getattr(error, "status_code", None)
     detail = f" (HTTP {status_code})" if status_code is not None else ""
-    message = (
-        f"Bulut AI isteği başarısız oldu{detail}. İsterseniz yerel analiz için "
-        "`secguard scan . --local` kullanabilirsiniz."
-    )
+    message = f"Cloud AI request failed{detail}."
     if local_error:
         message = f"{message} {local_error}"
     return RuntimeError(message)
@@ -1042,8 +1048,8 @@ def _completion_requester(cfg: dict, local: bool):
                     wait_seconds, scheduled = _schedule_shared_rate_limit(retry_after)
                     if scheduled and _claim_rate_limit_notice():
                         print(
-                            f"Bulut AI rate limit (HTTP 429); "
-                            f"{wait_seconds:g} saniye beklenip aynı model yeniden denenecek."
+                            f"Cloud API rate limited; retrying in "
+                            f"{wait_seconds:g} seconds."
                         )
                     _wait_for_shared_rate_limit()
                     continue
@@ -1064,8 +1070,9 @@ def _completion_requester(cfg: dict, local: bool):
                         model_switches += 1
                         if _claim_rate_limit_notice():
                             print(
-                                f"Groq HTTP {status_code}; {previous_model} yerine "
-                                f"aktif model {next_model} deneniyor."
+                                f"Groq request returned HTTP {status_code}; "
+                                f"switching model from {previous_model} to "
+                                f"{next_model}."
                             )
                         continue
 
@@ -1077,14 +1084,18 @@ def _completion_requester(cfg: dict, local: bool):
                 try:
                     local_cfg = _local_config()
                 except RuntimeError as local_error:
-                    raise _cloud_failure_with_local_option(error, local_error) from error
+                    raise _cloud_failure_with_local_option(
+                        error,
+                        local_error,
+                    ) from error
 
                 status_code = getattr(error, "status_code", None)
-                detail = f"HTTP {status_code}" if status_code is not None else "bağlantı hatası"
-                print(
-                    f"Bulut AI isteği başarısız oldu ({detail}); "
-                    "analiz yerel Ollama modeline aktarılıyor."
+                detail = (
+                    f"HTTP {status_code}"
+                    if status_code is not None
+                    else "connection error"
                 )
+                print(f"Cloud request failed ({detail}); switching to local Ollama.")
                 state["client"] = OpenAI(
                     base_url=local_cfg["base_url"],
                     api_key=local_cfg["api_key"],
@@ -1103,19 +1114,30 @@ def _completion_requester(cfg: dict, local: bool):
                     if parsed_error:
                         raise parsed_error from local_error
                     raise
-        raise RuntimeError("Bulut AI isteği başarısız oldu; yeniden deneme sınırı aşıldı.")
+        raise RuntimeError("AI analysis failed after 5 attempts.")
 
     return request_completion, state
 
 
-def analyze_finding(finding: dict, local: bool = False) -> dict | None:
-    """Şüpheli bulguyu seçilen yapay zeka motoruna gönderip doğrular (gerekirse 1 kez otomatik onarır)."""
+def _system_prompt(prompt: str) -> str:
+    language_instruction = (
+        "Write all triage explanations, summaries, and reasoning in English. "
+        "Keep code, JSON keys, severity values, and identifiers unchanged."
+    )
+    return f"{prompt.rstrip()}\n\n{language_instruction}"
+
+
+def analyze_finding(
+    finding: dict,
+    local: bool = False,
+) -> dict | None:
+    """Submit a finding to the selected AI engine and validate its verdict."""
     cfg = _local_config() if local else load_config()
     if not cfg:
-        raise RuntimeError("Yapay zeka ayarları bulunamadı. Önce 'secguard config' komutunu çalıştırın.")
+        raise RuntimeError("AI configuration was not found. Run 'secguard config' first.")
     request_completion, _ = _completion_requester(cfg, local)
 
-    lang = _detect_language(finding["file"])
+    code_language = _detect_language(finding["file"])
     context = finding.get("context", "")
     function_context = str(finding.get("function_context", ""))
     call_chain = str(finding.get("call_chain", ""))
@@ -1128,51 +1150,69 @@ def analyze_finding(finding: dict, local: bool = False) -> dict | None:
     source_excerpt = _read_source_excerpt(finding)
     full_file_section = ""
     if source_excerpt and source_excerpt.strip() != context.strip():
-        full_file_section = (
-            "\nSeçilmiş Dosya Bağlamı (Başlangıç importları ve bulgu penceresi):\n"
-            f"```\n{source_excerpt}\n```"
-        )
+        full_file_section = f"\n\nAdditional source context:\n{source_excerpt}"
 
     user_content = (
-        f"Dosya: {finding['file']}\n"
-        f"Programlama Dili: {lang}\n"
-        f"Kaynak Kodlama: {finding.get('encoding', 'bilinmiyor')}\n"
-        f"Şüpheli Bulgu Türü: {finding['issue']}\n"
-        f"Satır No: {finding['line']}\n"
-        f"Hedef Satır (Sadece bu bulguya odaklan): {finding['code']}\n"
-        f"Yakın Kod Bağlamı:\n```\n{context}\n```"
+        f"File: {finding['file']}\n"
+        f"Language: {code_language}\n"
+        f"Encoding: {finding.get('encoding', 'unknown')}\n"
+        f"Issue: {finding['issue']}\n"
+        f"Line: {finding['line']}\n"
+        f"Code:\n{finding['code']}\n\n"
+        f"Context:\n{context}"
         f"{full_file_section}"
     )
 
     messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": _system_prompt(SYSTEM_PROMPT)},
         {"role": "user", "content": user_content},
     ]
 
     raw_text = request_completion(messages)
     result, feedback = _validate_with_feedback(
-        raw_text, context, full_source, lang, str(finding.get("issue", ""))
+        raw_text,
+        context,
+        full_source,
+        code_language,
+        str(finding.get("issue", "")),
     )
     if result is not None:
-        return _apply_finding_policy(finding, result)
+        return _apply_finding_policy(finding, result, code_language)
 
     messages.append({"role": "assistant", "content": raw_text})
     messages.append({
         "role": "user",
-        "content": f"Önceki yanıtın şu nedenle reddedildi: {feedback}\nLütfen düzeltip SADECE geçerli JSON döndür.",
+        "content": (
+            f"The response failed validation: {feedback}\n"
+            "Correct the response and return only valid JSON matching the required schema."
+        ),
     })
     retry_text = request_completion(messages)
     retry_result, retry_feedback = _validate_with_feedback(
-        retry_text, context, full_source, lang, str(finding.get("issue", ""))
+        retry_text,
+        context,
+        full_source,
+        code_language,
+        str(finding.get("issue", "")),
     )
     if retry_result is not None:
-        return _apply_finding_policy(finding, retry_result)
+        return _apply_finding_policy(finding, retry_result, code_language)
     return (
         _preserve_rejected_patch_finding(
-            finding, retry_text, retry_feedback, context, full_source, lang
+            finding,
+            retry_text,
+            retry_feedback,
+            context,
+            full_source,
+            code_language,
         )
         or _preserve_rejected_patch_finding(
-            finding, raw_text, feedback, context, full_source, lang
+            finding,
+            raw_text,
+            feedback,
+            context,
+            full_source,
+            code_language,
         )
     )
 
@@ -1236,7 +1276,7 @@ def _read_finding_code_window(
 
 
 def _batch_context_header(index: int, finding: dict) -> str:
-    return f"[bulgu {index} | {finding.get('file', '')}:{finding.get('line', 1)}]"
+    return f"[finding {index} | {finding.get('file', '')}:{finding.get('line', 1)}]"
 
 
 def _batch_context_size(findings: list[dict], windows: list[str]) -> int:
@@ -1274,7 +1314,7 @@ def _analyze_finding_batch(
 ) -> list[dict | None]:
     cfg = _local_config() if local else load_config()
     if not cfg:
-        raise RuntimeError("Yapay zeka ayarları bulunamadı. Önce 'secguard config' komutunu çalıştırın.")
+        raise RuntimeError("AI configuration was not found. Run 'secguard config' first.")
     request_completion, state = _completion_requester(cfg, local=local)
 
     if context_windows is None:
@@ -1293,14 +1333,18 @@ def _analyze_finding_batch(
         for index, finding in enumerate(findings)
     ]
     user_content = (
-        "Kompakt kod pencereleri (en fazla 12.000 karakter):\n"
-        f"```\n{labeled_context}\n```\n"
-        "İndeksli bulgular:\n"
+        "Evaluate these findings against the supplied code context. "
+        "Return only a JSON array in the required format.\n\n"
+        f"Code context:\n{labeled_context}\n\n"
+        "Findings:\n"
         f"{json.dumps(batch_items, ensure_ascii=False)}"
     )
     raw_text = request_completion(
         [
-            {"role": "system", "content": BATCH_SYSTEM_PROMPT},
+            {
+                "role": "system",
+                "content": _system_prompt(BATCH_SYSTEM_PROMPT),
+            },
             {"role": "user", "content": user_content},
         ],
         max_tokens=min(1800, 240 + 110 * len(findings)),
@@ -1364,13 +1408,13 @@ def _analyze_finding_batch(
                     findings[index].get("code", ""),
                 )
                 description = (
-                    f"{description} AI yaması doğrulamadan geçmedi; "
-                    "bulgu korundu ve otomatik uygulanabilir yama üretilmedi."
+                    f"{description} The proposed patch was rejected by safety checks; "
+                    "do not repeat unsafe code."
                 )
             if _requires_critical_severity(issue):
                 severity = "CRITICAL"
             if "cors" in issue.casefold():
-                title = "Güvensiz CORS Yapılandırması"
+                title = "Unsafe CORS Configuration"
             if index not in indexed_results:
                 indexed_results[index] = {
                     **result,
@@ -1381,7 +1425,7 @@ def _analyze_finding_batch(
                     "vulnerable_code": findings[index].get("code", ""),
                     "cwe": "",
                     "patch_applicable": not clean_fix.startswith(
-                        "AI yaması güvenlik doğrulamasından geçmedi;"
+                        PATCH_VALIDATION_FAILED
                     ),
                 }
 
@@ -1393,11 +1437,20 @@ def _analyze_finding_batch(
             continue
         if verdict.get("is_vulnerable") and verdict.get("fixed_code"):
             verdict.setdefault("suggested_fix", verdict["fixed_code"])
-        verdicts.append(_apply_finding_policy(finding, verdict))
+        verdicts.append(
+            _apply_finding_policy(
+                finding,
+                verdict,
+                _detect_language(finding.get("file", "")),
+            )
+        )
     return verdicts
 
 
-def analyze_findings(findings: list[dict], local: bool = False) -> list[dict | None]:
+def analyze_findings(
+    findings: list[dict],
+    local: bool = False,
+) -> list[dict | None]:
     """Analyze findings in bounded cross-file batches while preserving order."""
     if not findings:
         return []
@@ -1424,7 +1477,11 @@ def analyze_findings(findings: list[dict], local: bool = False) -> list[dict | N
             }
             verdict["fixed_code"] = fixed_code or ""
             verdict["suggested_fix"] = fixed_code or ""
-            results[index] = _apply_finding_policy(finding, verdict)
+            results[index] = _apply_finding_policy(
+                finding,
+                verdict,
+                _detect_language(finding.get("file", "")),
+            )
         else:
             uncached_indexes.append(index)
 
@@ -1474,19 +1531,25 @@ def analyze_findings(findings: list[dict], local: bool = False) -> list[dict | N
 
 
 def analyze_url_report(report: dict) -> dict | None:
-    """Web tarama raporunu yapay zekaya yorumlatır."""
+    """Request an AI analysis of the web scan report."""
     cfg = load_config()
     if not cfg:
-        raise RuntimeError("Yapay zeka ayarları bulunamadı. Önce 'secguard config' komutunu çalıştırın.")
+        raise RuntimeError("AI configuration was not found. Run 'secguard config' first.")
 
     client = OpenAI(base_url=cfg["base_url"], api_key=cfg["api_key"])
-    user_content = f"Web Güvenlik Tarama Verileri:\n{json.dumps(report, indent=2, ensure_ascii=False)}"
+    user_content = (
+        "Web security scan data:\n"
+        f"{json.dumps(report, indent=2, ensure_ascii=False)}"
+    )
 
     raw_text = _call_chat_completion(
         client,
         cfg["model"],
         [
-            {"role": "system", "content": WEB_SYSTEM_PROMPT},
+            {
+                "role": "system",
+                "content": _system_prompt(WEB_SYSTEM_PROMPT),
+            },
             {"role": "user", "content": user_content},
         ],
     )

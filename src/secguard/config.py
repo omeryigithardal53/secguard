@@ -92,7 +92,7 @@ def fetch_active_model(base_url: str, api_key: str, fallback: str) -> str:
 
 
 def detect_provider_from_key(raw_key: str) -> dict:
-    """API anahtarının önekine bakarak sağlayıcıyı ve aktif modeli otomatik belirler."""
+    """Detect the provider and active model from the API key prefix."""
     key = raw_key.strip()
 
     if not key or key.lower() == "ollama":
@@ -109,7 +109,7 @@ def detect_provider_from_key(raw_key: str) -> dict:
         model = select_active_model(models)
         if model is None:
             raise ValueError(
-                "Groq sohbet modelleri alınamadı. API anahtarını ve /models erişimini kontrol edin."
+                "Could not fetch Groq chat models. Check the API key and access to /models."
             )
         return {
             "provider": "groq",
@@ -138,12 +138,12 @@ def detect_provider_from_key(raw_key: str) -> dict:
         }
 
     raise ValueError(
-        "API anahtarı tanınamadı. Geçerli bir Groq (gsk_...), Gemini (AIza...) veya OpenRouter (sk-or-...) anahtarı girin."
+        "Unrecognized API key. Enter a valid Groq (gsk_...), Gemini (AIza...), or OpenRouter (sk-or-...) key."
     )
 
 
 def save_config(provider_name: str, base_url: str, api_key: str, model: str) -> None:
-    """Kullanıcı ayarlarını JSON formatında yerel diske kaydeder."""
+    """Save user settings to a local JSON file."""
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     data = {
         "provider": provider_name,
@@ -156,14 +156,14 @@ def save_config(provider_name: str, base_url: str, api_key: str, model: str) -> 
         os.chmod(CONFIG_FILE, 0o600)
     except OSError as error:
         warnings.warn(
-            f"Yapılandırma dosyası izinleri 0o600 yapılamadı: {error}",
+            f"Could not set configuration file permissions to 0o600: {error}",
             RuntimeWarning,
             stacklevel=2,
         )
 
 
 def load_config() -> dict | None:
-    """Kayıtlı ayarları okur; henüz ayar yapılmadıysa None döndürür."""
+    """Read saved settings, returning None if no settings have been saved."""
     if not CONFIG_FILE.exists():
         return None
     try:

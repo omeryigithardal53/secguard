@@ -56,7 +56,7 @@ def test_fix_apply_writes_validated_patch(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert target.read_text() == "value = str(input())\n"
-    assert "Düzeltildi" in result.output
+    assert "example.py:" in result.output
 
 
 def test_fix_reuses_triage_patch_and_applies_file_patches_once(tmp_path, monkeypatch):
@@ -106,6 +106,8 @@ def test_fix_reuses_triage_patch_and_applies_file_patches_once(tmp_path, monkeyp
     assert target.read_text() == (
         "first = str(input())\nsecond = str(input())\n"
     )
+    assert "example.py:" in result.output
+    assert "(2/2 patches)" in result.output
     assert len(calls) == 1
     assert len(calls[0][1]) == 2
 
@@ -165,6 +167,8 @@ def test_scan_fix_applies_multiple_same_file_patches_without_rescanning(
     assert target.read_text() == (
         "first = str(input())\nsecond = str(input())\n"
     )
+    assert "example.py:" in result.output
+    assert "(2/2 patches)" in result.output
 
 
 def test_analyze_findings_batches_up_to_fifteen_per_file(tmp_path, monkeypatch):
@@ -208,7 +212,7 @@ def test_analyze_findings_batches_up_to_fifteen_per_file(tmp_path, monkeypatch):
     assert len(verdicts) == 15
     assert len(calls) == 1
     assert calls[0][1] == min(1800, 240 + 110 * 15)
-    assert len(json.loads(calls[0][0][1]["content"].split("İndeksli bulgular:\n", 1)[1])) == 15
+    assert len(json.loads(calls[0][0][1]["content"].split("Findings:\n", 1)[1])) == 15
 
 
 def test_qwen_reasoning_effort_low_is_sent_and_removed_if_unsupported(monkeypatch):
@@ -434,8 +438,8 @@ def test_fix_invalid_syntax_is_rejected_without_modifying_file(tmp_path, monkeyp
 
     assert result.exit_code == 1
     assert target.read_text() == "const value = input;\n"
+    assert "Patch was not applied:" in result.output
     assert "Tree-sitter" in result.output
-    assert "sözdizimi hatası" in result.output
 
 
 def test_fix_verify_tests_failure_rolls_back_applied_patch(tmp_path, monkeypatch):
@@ -458,7 +462,7 @@ def test_fix_verify_tests_failure_rolls_back_applied_patch(tmp_path, monkeypatch
 
     assert result.exit_code == 1
     assert target.read_text() == "value = input()\n"
-    assert "geri alındı" in result.output
+    assert "Rolled back" in result.output
 
 
 def test_dom_xss_patch_rejects_innerhtml_and_uses_textcontent_fallback():
@@ -520,7 +524,7 @@ def test_git_history_finds_secret_removed_from_current_file(tmp_path):
     assert secret["commit"] and len(secret["commit"]) == 12
     assert secret["is_history"] is True
     assert secret["severity"] == "HIGH"
-    assert any("Yüksek Entropili Gizli Bilgi" in item["issue"] for item in findings)
+    assert any("High-Entropy Secret (Git History)" in item["issue"] for item in findings)
     report_findings = json.loads(render_json_report(findings, str(tmp_path)))["findings"]
     aws_report = next(item for item in report_findings if "AWS Access Key" in item["title"])
     assert aws_report["commit"] == secret["commit"]
@@ -588,7 +592,7 @@ def test_scan_fail_on_high_exits_nonzero_for_high_finding(tmp_path, monkeypatch)
     )
 
     assert result.exit_code == 1
-    assert "CI eşiği aşıldı" in result.output
+    assert "CI threshold exceeded" in result.output
 
 
 def test_scan_fail_on_ignores_suppressed_high_finding(tmp_path, monkeypatch):

@@ -23,7 +23,7 @@ except ImportError:
     tree_sitter_typescript = None
 
 # ---------------------------------------------------------------------------
-# Desteklenen uzantılar
+# Supported extensions.
 # ---------------------------------------------------------------------------
 TEXT_EXTENSIONS = {
     ".py", ".js", ".ts", ".cjs", ".mjs", ".php", ".html",
@@ -41,10 +41,10 @@ DEFAULT_EXCLUDED_TEST_DIRS = {"tests", "__tests__"}
 JS_EXTENSIONS = {".js", ".ts", ".cjs", ".mjs"}
 C_EXTENSIONS = {".c", ".h", ".cpp", ".cc", ".hpp"}
 CONFIG_EXTENSIONS = {".env", ".ini", ".conf", ".cfg", ".yml", ".yaml", ".json"}
-# Değerin tırnaksız yazılabildiği dosya türleri (KEY=value, key: value)
+# File types that may contain unquoted values (KEY=value, key: value).
 UNQUOTED_SECRET_EXTENSIONS = {".env", ".ini", ".conf", ".cfg", ".yml", ".yaml", ".sh", ".bat"}
 
-# Taranmayan ama "desteklenmiyor" uyarısı vermeye değmeyen dosya türleri
+# File types that are ignored without reporting an unsupported-format warning.
 IGNORED_NON_CODE = {
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".bmp", ".webp", ".pdf",
     ".woff", ".woff2", ".ttf", ".eot", ".otf", ".pyc", ".pyo", ".lock", ".map",
@@ -60,7 +60,7 @@ MAX_APK_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
 MAX_LINE_LEN = 2000
 MAX_FINDINGS_PER_RULE = 25
 
-# Son taramanın istatistikleri: "bulgu yok" ile "taranamadı" ayrımı için.
+# Statistics from the latest scan distinguish no findings from skipped files.
 SCAN_STATS: dict = {}
 
 
@@ -97,16 +97,140 @@ _STATIC_UNKNOWN = object()
 
 
 def R(name: str, pattern: str, exclude: str | None = None):
-    """(kural adı, desen, istisna deseni) üçlüsü üretir."""
+    """Build a (rule name, pattern, exclusion pattern) tuple."""
     return (
-        name,
+        RULE_NAMES[name] if name.startswith("scan.rule.") else name,
         re.compile(pattern, re.IGNORECASE),
         re.compile(exclude, re.IGNORECASE) if exclude else None,
     )
 
 
+RULE_NAMES = {
+    "scan.rule.command_execution": "Dangerous Code / Command Execution",
+    "scan.rule.weak_hash_lib": "Weak Cryptographic Hash (hashlib.md5/sha1)",
+    "scan.rule.unsafe_yaml": "Unsafe YAML Deserialization (yaml.load)",
+    "scan.rule.tls_verify_disabled": "SSL/TLS Certificate Verification Disabled (verify=False)",
+    "scan.rule.unsafe_server_debug": "Unsafe Server Configuration (debug=True)",
+    "scan.rule.ssti_render": "Potential SSTI / XSS (dynamic render_template_string)",
+    "scan.rule.sql_concat": "Potential SQL Injection (string concatenation)",
+    "scan.rule.path_join": "Potential Path Traversal (dynamic Path concatenation)",
+    "scan.rule.auth_or": "Authorization Logic Review (OR-based access control)",
+    "scan.rule.eval_assert": "Code Execution Risk (eval / assert / create_function)",
+    "scan.rule.lfi_rfi": "Potential LFI/RFI (Dynamic include/require)",
+    "scan.rule.sql_dynamic": "SQL Injection Risk (Dynamic Query)",
+    "scan.rule.unrestricted_upload": "Unrestricted File Upload (move_uploaded_file)",
+    "scan.rule.unsafe_unserialize": "Unsafe Deserialization (unrestricted unserialize)",
+    "scan.rule.location_redirect": "Potential Open Redirect (Location header)",
+    "scan.rule.path_ssrf": "Potential Path Traversal / SSRF (dynamic file path)",
+    "scan.rule.reflected_xss": "Potential Reflected XSS (unescaped user input in output)",
+    "scan.rule.stored_xss": "Potential Stored XSS (unescaped database output)",
+    "scan.rule.weak_hash": "Weak Cryptographic Hash (md5/sha1)",
+    "scan.rule.phpinfo": "Information Disclosure (phpinfo)",
+    "scan.rule.db_hardcoded_credentials": "Hardcoded Credentials (database connection)",
+    "scan.rule.curl_tls_disabled": "TLS Verification Disabled (cURL)",
+    "scan.rule.extract_get": "Variable Overwrite Risk (extract($_GET))",
+    "scan.rule.extract_dynamic": "Variable Overwrite Risk (extract / parse_str / $$)",
+    "scan.rule.display_errors": "Error Display Enabled (display_errors)",
+    "scan.rule.insecure_cookie_flags": "Insecure Cookie (missing httponly/secure flags)",
+    "scan.rule.unsafe_cors": "Unsafe CORS Configuration",
+    "scan.rule.weak_random_php": "Weak Randomness (rand/mt_rand/uniqid)",
+    "scan.rule.dom_xss": "Potential DOM XSS (innerHTML / document.write)",
+    "scan.rule.eval_function": "Code Execution Risk (eval / Function / string setTimeout)",
+    "scan.rule.unsafe_source": "Unsafe Resource Loading (http:// script/iframe/link)",
+    "scan.rule.sri_missing": "Missing Integrity Check (SRI) - External Script",
+    "scan.rule.tabnabbing": "Tabnabbing Risk (target=_blank without rel=noopener)",
+    "scan.rule.insecure_form": "Insecure Form (http:// action)",
+    "scan.rule.iframe_sandbox": "Missing iframe sandbox",
+    "scan.rule.hidden_sensitive_data": "Sensitive Data in Hidden Field (hidden input)",
+    "scan.rule.comment_sensitive_data": "Sensitive Data in HTML Comment",
+    "scan.rule.remote_shell": "Download and Execute Remote Script (curl|wget | sh)",
+    "scan.rule.reverse_shell": "Possible Reverse Shell / Backdoor",
+    "scan.rule.obfuscated_shell": "Obfuscated Command Execution (base64 | sh / eval)",
+    "scan.rule.dynamic_eval": "Dynamic Command Execution (eval)",
+    "scan.rule.dangerous_permissions": "Dangerous Permissions (chmod 777/666)",
+    "scan.rule.suid_sgid": "SUID/SGID Bit Configuration",
+    "scan.rule.variable_rm": "Variable-Based rm -rf (empty variable risk)",
+    "scan.rule.curl_tls_flags": "TLS Verification Disabled (curl -k / wget --no-check-certificate)",
+    "scan.rule.password_cli": "Password on Command Line (sshpass / mysql -p / curl -u)",
+    "scan.rule.predictable_tmp": "Predictable Temporary File (fixed /tmp name)",
+    "scan.rule.shell_injection_bash": "Shell Injection Risk (bash -c + variable)",
+    "scan.rule.unquoted_args": "Unquoted Positional Parameter ($1/$@)",
+    "scan.rule.weak_hash_sum": "Weak Cryptographic Hash (md5sum/sha1sum)",
+    "scan.rule.sudo_password_pipe": "Passwordless sudo / Password Pipe",
+    "scan.rule.public_service": "Service Listening on All Network Interfaces (0.0.0.0)",
+    "scan.rule.powershell_cradle": "Download and Execute Remote Code (Download Cradle + IEX)",
+    "scan.rule.invoke_expression": "Dynamic Code Execution (Invoke-Expression / iex)",
+    "scan.rule.encoded_command": "Encoded / Obfuscated Command (EncodedCommand / FromBase64String)",
+    "scan.rule.execution_policy": "Security Policy Bypass (ExecutionPolicy Bypass)",
+    "scan.rule.hidden_window": "Hidden Window / Background Execution",
+    "scan.rule.defender_disabled": "Antivirus / Defender Disabled",
+    "scan.rule.tls_disabled": "TLS Verification Disabled",
+    "scan.rule.plaintext_password": "Plaintext Password (ConvertTo-SecureString -AsPlainText)",
+    "scan.rule.process_injection": "Process Injection / Win32 API Abuse",
+    "scan.rule.persistence": "Persistence (Run Key / Scheduled Task / Service)",
+    "scan.rule.account_manipulation": "Privilege / Account Manipulation",
+    "scan.rule.command_injection_cmd": "Command Injection Risk (cmd /c / Start-Process + variable)",
+    "scan.rule.suspicious_powershell": "Suspicious PowerShell Execution (encoded / bypass / hidden / IEX)",
+    "scan.rule.lolbin": "Download / Execution via LOLBin (certutil, bitsadmin, mshta, regsvr32, rundll32)",
+    "scan.rule.privilege_escalation": "Privilege Escalation / Account Creation (net user /add, localgroup administrators)",
+    "scan.rule.persistence_windows": "Persistence (Registry Run / schtasks / Startup)",
+    "scan.rule.disable_security": "Security Controls Disabled (firewall / Defender / UAC)",
+    "scan.rule.ransomware_cleanup": "Ransomware / Trace-Removal Behavior (vssadmin, wbadmin, bcdedit, wevtutil)",
+    "scan.rule.everyone_full_control": "Dangerous File Permissions (Everyone Full Control)",
+    "scan.rule.password_runas": "Password on Command Line (runas /savecred, net use, schtasks /rp)",
+    "scan.rule.remote_script_url": "Remote Script Execution (HTTP(S) URL)",
+    "scan.rule.dangerous_delete": "Dangerous Deletion / Formatting",
+    "scan.rule.excessive_grants": "Excessive Privileges (GRANT ALL / *.* / WITH GRANT OPTION)",
+    "scan.rule.any_host_access": "Access from Any Host (@'%')",
+    "scan.rule.sql_hardcoded_password": "Hardcoded Password (CREATE USER / IDENTIFIED BY / PASSWORD)",
+    "scan.rule.empty_password": "Account with Empty Password",
+    "scan.rule.weak_password_storage": "Weak Password Storage (MD5 / SHA1 / PASSWORD())",
+    "scan.rule.dangerous_db_feature": "Dangerous Server Feature (xp_cmdshell / OLE / LOAD_FILE / INTO OUTFILE / COPY PROGRAM)",
+    "scan.rule.sql_dynamic_execution": "Dynamic SQL (EXEC / sp_executesql / EXECUTE IMMEDIATE)",
+    "scan.rule.sql_missing_where": "UPDATE/DELETE Without WHERE",
+    "scan.rule.sensitive_column": "Sensitive Field Stored in Plaintext (card / TCKN / SSN)",
+    "scan.rule.security_feature_off": "Security Feature Disabled (skip-grant-tables / local_infile / TRUSTWORTHY)",
+    "scan.rule.debug_enabled": "Debug Mode Enabled",
+    "scan.rule.all_interfaces": "Listening on All Network Interfaces (0.0.0.0)",
+    "scan.rule.tls_verification_off": "TLS / Certificate Verification Disabled",
+    "scan.rule.weak_tls": "Weak / Deprecated TLS-SSL Protocol",
+    "scan.rule.weak_cipher": "Weak Cipher Suite (RC4/DES/NULL/EXPORT/MD5)",
+    "scan.rule.directory_listing": "Directory Listing / Version Information Disclosure",
+    "scan.rule.unsafe_ssh": "Insecure SSH Configuration",
+    "scan.rule.unsafe_php_config": "Insecure PHP Setting (allow_url_include / register_globals / display_errors / cookie flags)",
+    "scan.rule.unsafe_db_config": "Insecure Database / Service Configuration (protected-mode, skip-grant-tables, local-infile)",
+    "scan.rule.unsafe_session": "Insecure Cookie / Session Setting",
+    "scan.rule.auth_csrf_disabled": "Authentication / CSRF Protection Disabled",
+    "scan.rule.privileged_container": "Privileged Container / Running as Root",
+    "scan.rule.supply_chain": "Supply Chain Risk (download/execute in install script)",
+    "scan.rule.unpinned_dependency": "Unpinned Dependency Version (* / latest)",
+    "scan.rule.http_dependency": "Unencrypted Dependency Source (http://)",
+    "scan.rule.log4shell": "Log4Shell / JNDI Injection Attempt",
+    "scan.rule.log_sql_attempt": "SQL Injection Attempt (Log)",
+    "scan.rule.log_path_attempt": "Path Traversal / Sensitive File Access Attempt (Log)",
+    "scan.rule.log_xss_attempt": "XSS Attempt (Log)",
+    "scan.rule.log_command_webshell": "Command Injection / Web Shell Attempt (Log)",
+    "scan.rule.log_sensitive_data": "Sensitive Data Written to Log (Authorization / Bearer / password)",
+    "scan.rule.log_stack_trace": "Error Details / Stack Trace Disclosure",
+    "scan.rule.gets": "Dangerous Function: gets() (unbounded read)",
+    "scan.rule.buffer_overflow_copy": "Buffer Overflow Risk (strcpy/strcat/wcscpy)",
+    "scan.rule.buffer_overflow_format": "Buffer Overflow Risk (sprintf/vsprintf)",
+    "scan.rule.scanf_unbounded": "Unbounded Input Read (scanf %s)",
+    "scan.rule.format_string": "Format String Vulnerability (user-controlled format)",
+    "scan.rule.command_injection_native": "Command Injection Risk (variable passed to system/popen/exec*)",
+    "scan.rule.integer_overflow_assign": "Integer Overflow Risk (multiplication assigned to int)",
+    "scan.rule.integer_overflow_alloc": "Integer Overflow Risk (multiplication in malloc/alloca)",
+    "scan.rule.weak_random_native": "Weak Randomness (rand/srand/random)",
+    "scan.rule.unsafe_temp_native": "Insecure Temporary File (mktemp/tmpnam/tempnam)",
+    "scan.rule.native_permissions": "Dangerous Permissions (chmod 0777 / umask 0)",
+    "scan.rule.length_copy": "Copy Length Derived from Source (strncpy/memcpy + strlen)",
+    "scan.rule.argv_file_access": "File Access Using User Input (argv)",
+    "scan.rule.native_hardcoded_secret": "Hardcoded Password / Key (#define / string literal)",
+}
+
+
 # ---------------------------------------------------------------------------
-# Gizli anahtar / parola tespiti (tüm metin dosyaları)
+# Secret key and password detection (all text files)
 # ---------------------------------------------------------------------------
 SECRET_NAME = (
     r"(?:api[_-]?key|apikey|secret[_-]?key|client[_-]?secret|jwt[_-]?secret|auth[_-]?token|"
@@ -134,47 +258,48 @@ PLACEHOLDER_VALUE = re.compile(
 URI_PASSWORD = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:\s'\"/@]+:[^@\s'\"]+@[^\s'\"]+")
 URI_PLACEHOLDER = re.compile(r"://[^:\s]+:(?:\$|\{|<|%|\*|x{3,}@)", re.IGNORECASE)
 
+# Secret rule labels are fixed English strings to keep findings language-independent.
 KNOWN_SECRET_RULES = [
-    ("AWS Access Key ID (Bilinen Format Gizli Anahtar)", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("GitHub Token (Bilinen Format Gizli Anahtar)", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
-    ("Google API Key (Bilinen Format Gizli Anahtar)", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
-    ("Slack Token (Bilinen Format Gizli Anahtar)", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}")),
-    ("Stripe Live Key (Bilinen Format Gizli Anahtar)", re.compile(r"\b[sr]k_live_[0-9a-zA-Z]{20,}\b")),
-    ("SendGrid API Key (Bilinen Format Gizli Anahtar)", re.compile(r"\bSG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}\b")),
-    ("Özel Anahtar Dosyası (PEM Private Key)", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY")),
-    ("JWT Token Sızıntısı", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")),
-    ("Telegram Bot Token Sızıntısı", re.compile(r"\b\d{8,10}:[A-Za-z0-9_\-]{35}\b")),
-    ("Discord Webhook Sızıntısı", re.compile(r"discord(?:app)?\.com/api/webhooks/\d+/[\w\-]+")),
+    ("AWS Access Key ID (Recognized Secret Format)", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GitHub Token (Recognized Secret Format)", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("Google API Key (Recognized Secret Format)", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
+    ("Slack Token (Recognized Secret Format)", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}")),
+    ("Stripe Live Key (Recognized Secret Format)", re.compile(r"\b[sr]k_live_[0-9a-zA-Z]{20,}\b")),
+    ("SendGrid API Key (Recognized Secret Format)", re.compile(r"\bSG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}\b")),
+    ("Private Key File (PEM Private Key)", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY")),
+    ("JWT Token Leak", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")),
+    ("Telegram Bot Token Leak", re.compile(r"\b\d{8,10}:[A-Za-z0-9_\-]{35}\b")),
+    ("Discord Webhook Leak", re.compile(r"discord(?:app)?\.com/api/webhooks/\d+/[\w\-]+")),
 ]
 
 # ---------------------------------------------------------------------------
-# Python (AST ile bulunamayan durumlar için yedek regex kuralları + eski kurallar)
+# Python (fallback regex rules for cases missed by AST and legacy rules)
 # ---------------------------------------------------------------------------
 STATIC_PATTERNS = {
     "Hardcoded Secret / API Key": re.compile(
         r"(?i)(api_key|secret_key|password|passwd|pwd|secret|token|auth_token|access_key|aws_secret_access_key|aws_access_key_id|private_key|client_secret|jwt_secret)[\"']?\s*[:=]\s*['\"`]?[A-Za-z0-9_\-\.!@#$%^&*+/=]{4,}['\"`]?"
     ),
-    "Veritabanı / Servis URI İçinde Açık Parola": URI_PASSWORD,
-    "Tehlikeli Kod / Komut Çalıştırma": re.compile(
+    "Cleartext Password in Database / Service URI": URI_PASSWORD,
+    "Dangerous Code / Command Execution": re.compile(
         r"\b(eval|exec|os\.system|os\.popen|pickle\.loads|__import__)\s*\(|shell\s*=\s*True"
     ),
-    "Olası SQL Injection (String Birleştirme)": re.compile(
+    "Potential SQL Injection (string concatenation)": re.compile(
         r"(?i)(f['\"].*(SELECT|INSERT|UPDATE|DELETE)|(SELECT|INSERT|UPDATE|DELETE).*(\+|%s|\{))"
     ),
 }
 
 PY_FALLBACK_RULES = [
-    R("Tehlikeli Kod / Komut Çalıştırma", r"\b(?:eval|exec|os\.system|os\.popen|pickle\.loads?|__import__)\s*\(|shell\s*=\s*True"),
-    R("Zayıf Kriptografik Hash (hashlib.md5/sha1)", r"\bhashlib\.(?:md5|sha1)\s*\("),
-    R("Güvensiz YAML Deserialization (yaml.load)", r"\byaml\.load\s*\(", r"SafeLoader"),
-    R("SSL/TLS Sertifika Doğrulaması Devre Dışı (verify=False)", r"\bverify\s*=\s*False"),
-    R("Güvensiz Sunucu Yapılandırması (debug=True)", r"\bdebug\s*=\s*True"),
-    R("Olası SSTI / XSS (Dinamik render_template_string)", r"\brender_template_string\s*\(\s*[^\s\"')]"),
-    R("Olası SQL Injection (String Birleştirme)", r"(?:f['\"].*(?:SELECT|INSERT|UPDATE|DELETE)|(?:SELECT|INSERT|UPDATE|DELETE).*(?:\+|%s|\{))"),
-        R("Olası Path Traversal (Dinamik Path Birleştirme)",
+    R("scan.rule.command_execution", r"\b(?:eval|exec|os\.system|os\.popen|pickle\.loads?|__import__)\s*\(|shell\s*=\s*True"),
+    R("scan.rule.weak_hash_lib", r"\bhashlib\.(?:md5|sha1)\s*\("),
+    R("scan.rule.unsafe_yaml", r"\byaml\.load\s*\(", r"SafeLoader"),
+    R("scan.rule.tls_verify_disabled", r"\bverify\s*=\s*False"),
+    R("scan.rule.unsafe_server_debug", r"\bdebug\s*=\s*True"),
+    R("scan.rule.ssti_render", r"\brender_template_string\s*\(\s*[^\s\"')]"),
+    R("scan.rule.sql_concat", r"(?:f['\"].*(?:SELECT|INSERT|UPDATE|DELETE)|(?:SELECT|INSERT|UPDATE|DELETE).*(?:\+|%s|\{))"),
+        R("scan.rule.path_join",
             r"\bPath\s*\([^)]*\)\s*/\s*[A-Za-z_]\w*",
             r"\b(?:resolve|relative_to|is_relative_to|secure_filename)\s*\("),
-        R("Yetkilendirme Mantığı İncelemesi (OR Tabanlı Erişim Kontrolü)",
+        R("scan.rule.auth_or",
             r"\breturn\b[^#\n]*\b(?:is_owner|is_admin|role|admin|permission|authorized)\b[^#\n]*\bor\b"),
 ]
 
@@ -182,61 +307,61 @@ PY_FALLBACK_RULES = [
 # JavaScript / TypeScript / Node.js
 # ---------------------------------------------------------------------------
 JS_PATTERNS = {
-    "Hardcoded Credentials / Secret": re.compile(
+    "Hardcoded Secret / API Key": re.compile(
         r"""(?i)\b(jwt_secret|secret|password|passwd|pwd|token|api[_-]?key|db_pass)\b\s*[:=]\s*["'`]([^"'`\n]{4,})["'`]"""
     ),
-    "Olası SQL Injection (String Birleştirme)": re.compile(
+    "Potential SQL Injection (string concatenation)": re.compile(
         r"""(?i)(`[^`]*\b(SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{|["'][^"']*\b(SELECT|INSERT|UPDATE|DELETE)\b[^"']*["']\s*\+)"""
     ),
-    "Command Injection Riski (Child Process)": re.compile(
+    "Dangerous Code / Command Execution": re.compile(
         r"""\bchild_process\.(?:exec|execSync)\s*\(|\b(?:exec|execSync)\s*\((?=.*(?:\+|\$\{))|\bspawn\s*\(.*shell\s*:\s*true"""
     ),
-    "Olası Path Traversal (Dinamik Dosya Yolu)": re.compile(
+    "Potential Path Traversal (dynamic Path concatenation)": re.compile(
         r"""\b(readFile|readFileSync|writeFile|writeFileSync|createReadStream|sendFile|download)\s*\((?=.*(?:\+|\$\{))"""
     ),
-    "Olası Reflected XSS (Doğrulanmamış HTML Çıktısı)": re.compile(
+    "Potential Reflected XSS (unescaped user input in output)": re.compile(
         r"""\bres\.(send|write|end)\s*\((?=.*(?:\+|\$\{))"""
     ),
-    "Code Injection Riski (eval / Dynamic Function)": re.compile(
+    "Code Execution Risk (eval / Function / string setTimeout)": re.compile(
         r"""\b(eval|vm\.runInNewContext|vm\.runInThisContext)\s*\(|\bnew\s+Function\s*\("""
     ),
-    "Güvensiz JWT Doğrulaması (jwt.decode İmza Kontrolü Yapmaz)": re.compile(r"""\bjwt\.decode\s*\("""),
-    "Zayıf JWT İmzalama / Yetkilendirme Kontrolü (jwt.sign)": re.compile(r"""\bjwt\.sign\s*\("""),
-    "Güvensiz JWT Ayarı (algorithm none / ignoreExpiration)": re.compile(
+    "Insecure JWT Verification (jwt.decode)": re.compile(r"""\bjwt\.decode\s*\("""),
+    "Weak JWT Signing / Authorization Control (jwt.sign)": re.compile(r"""\bjwt\.sign\s*\("""),
+    "Insecure JWT Settings (algorithm none / ignoreExpiration)": re.compile(
         r"""(?i)algorithms?\s*:\s*\[?\s*["'`]none["'`]|ignoreExpiration\s*:\s*true"""
     ),
-    "Olası Open Redirect (Doğrulanmamış Yönlendirme)": re.compile(
+    "Potential Open Redirect (Unvalidated Redirect)": re.compile(
         r"""\bres\.redirect\s*\((?!\s*["'`]/[^/"'`])"""
     ),
-    "Tüm Ağ Arayüzlerine Açık Sunucu (0.0.0.0)": re.compile(
+    "Listening on All Network Interfaces (0.0.0.0)": re.compile(
         r"""\.listen\s*\([^)]*["'`]0\.0\.0\.0["'`]"""
     ),
-    "Olası DOM XSS (innerHTML / document.write)": re.compile(
+    "Potential DOM XSS (innerHTML / document.write)": re.compile(
         r"""\.(?:innerHTML|outerHTML)\s*\+?=|\bdocument\.write(?:ln)?\s*\(|\binsertAdjacentHTML\s*\(|dangerouslySetInnerHTML"""
     ),
-    "Gizlenmiş Dinamik Çağrı (Obfuscated eval)": re.compile(
+    "Obfuscated Dynamic Call (Obfuscated eval)": re.compile(
         r"""(?:"ev"\s*\+\s*"al"|'ev'\s*\+\s*'al'|\bwindow\s*\[[^\]]+\]|\b__builtins__\s*\[[^\]]+\]|\b(?:const|let|var)\s+\w+\s*=\s*eval\b)"""
     ),
-    "Kod Çalıştırma Riski (Base64 Çözümleme Sonrası Sink)": re.compile(
+    "Code Execution Risk (Sink after Base64 decoding)": re.compile(
         r"""(?:atob\s*\(|Buffer\.from\s*\([^)]*base64|base64(?:\.b64decode)?\s*\()[\s\S]{0,500}?\b(?:eval|Function|exec|execSync|runInNewContext)\s*\("""
     ),
-    "Kod Çalıştırma Riski (vm.runInNewContext)": re.compile(
+    "Code Execution Risk (vm.runInNewContext)": re.compile(
         r"""\bvm\.runInNewContext\s*\("""
     ),
-    "NoSQL Injection Riski (Kullanıcı Girdisi Doğrudan Sorguda)": re.compile(
+    "NoSQL Injection Risk (User Input Directly in Query)": re.compile(
         r"""\.(?:find|findOne|findOneAndUpdate|updateOne|updateMany|deleteOne|deleteMany|aggregate)\s*\(\s*(?:req\.(?:body|query|params)\b|\{[^}]*req\.(?:body|query|params))|\$where"""
     ),
-    "Olası SSRF (Kullanıcı Kontrollü URL)": re.compile(
+    "Potential SSRF (User-Controlled URL)": re.compile(
         r"""\b(?:axios|got|fetch|request|superagent|http\.get|https\.get)(?:\.(?:get|post|put|delete|request))?\s*\(\s*req\."""
     ),
-    "TLS Doğrulaması Kapalı (rejectUnauthorized=false)": re.compile(
+    "TLS Verification Disabled (rejectUnauthorized=false)": re.compile(
         r"""rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["'`]?0"""
     ),
-    "Zayıf Kriptografik Hash (md5/sha1)": re.compile(
+    "Weak Cryptographic Hash (md5/sha1)": re.compile(
         r"""(?i)createHash\s*\(\s*["'`](?:md5|sha1)["'`]"""
     ),
-    "Zayıf Rastgelelik (Math.random)": re.compile(r"""\bMath\.random\s*\("""),
-    "Güvensiz CORS Yapılandırması": re.compile(
+    "Weak Randomness (Math.random)": re.compile(r"""\bMath\.random\s*\("""),
+    "Unsafe CORS Configuration": re.compile(
         r"""\bcors\s*\(\s*\)|origin\s*:\s*["'`]\*["'`]|Access-Control-Allow-Origin["'`]?\s*[,:]\s*["'`]\*"""
     ),
 }
@@ -247,66 +372,66 @@ JS_PATTERNS = {
 _XSS_SAFE = r"htmlspecialchars|htmlentities|esc_html|esc_attr|intval|\(int\)|filter_var|strip_tags|json_encode"
 
 PHP_RULES = [
-    R("Command Injection Riski (Kabuk Komutu)",
+    R("scan.rule.command_execution",
       r"\b(?:shell_exec|exec|system|passthru|popen|proc_open|pcntl_exec)\s*\([^;]*\$|`[^`]*\$[A-Za-z_]",
       r"escapeshellarg|escapeshellcmd"),
-    R("Kod Çalıştırma Riski (eval / assert / create_function)",
+    R("scan.rule.eval_assert",
       r"""\beval\s*\(|\bcreate_function\s*\(|\bassert\s*\(\s*\$|\bpreg_replace\s*\(\s*["'][^"']*/[a-z]*e[a-z]*["']"""),
-    R("LFI/RFI Riski (Dinamik include/require)",
+    R("scan.rule.lfi_rfi",
       r"\b(?:include|include_once|require|require_once)\b\s*\(?[^;]*\$[A-Za-z_]"),
-    R("SQL Injection Riski (Dinamik Sorgu)",
+    R("scan.rule.sql_dynamic",
       r"(?:SELECT\b[^;]*\bFROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b[^;]*\$[A-Za-z_]",
       r"\bprepare\s*\(|bind_param|bindParam|bindValue"),
-    R("Kısıtsız Dosya Yükleme (move_uploaded_file)", r"\bmove_uploaded_file\s*\("),
+    R("scan.rule.unrestricted_upload", r"\bmove_uploaded_file\s*\("),
     R(
-        "Güvensiz Deserialization (Kısıtlamasız unserialize)",
+        "scan.rule.unsafe_unserialize",
         r"\bunserialize\s*\(",
         r"allowed_classes\s*['\"]?\s*=>\s*(?:false|\[)",
     ),
-    R("Olası Open Redirect (Location Başlığı)", r"""\bheader\s*\(\s*["']Location:[^;]*\$"""),
-    R("Olası Path Traversal / SSRF (Dinamik Dosya Yolu)",
+    R("scan.rule.location_redirect", r"""\bheader\s*\(\s*["']Location:[^;]*\$"""),
+    R("scan.rule.path_ssrf",
       r"\b(?:file_get_contents|fopen|readfile|file|fread|file_put_contents|unlink|copy|rename|mkdir|rmdir|show_source|highlight_file|simplexml_load_file)\s*\([^;]*\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b",
       r"basename\s*\(|realpath\s*\("),
-    R("Olası Reflected XSS (Kaçışsız Kullanıcı Girdisi Çıktısı)",
+    R("scan.rule.reflected_xss",
       r"\b(?:echo|print|printf|print_r)\b[^;]*\$_(?:GET|POST|REQUEST|COOKIE|SERVER)\b|<\?=\s*[^?]*\$_(?:GET|POST|REQUEST|COOKIE)\b",
       _XSS_SAFE),
-    R("Olası Stored XSS (Veritabanı Verisi Kaçışsız Basılıyor)",
+    R("scan.rule.stored_xss",
       r"\b(?:echo|print)\b[^;]*\$(?:row|result|data|rec|record|user|item)\s*(?:\[|->)",
       _XSS_SAFE),
-    R("Zayıf Kriptografik Hash (md5/sha1)", r"""\b(?:md5|sha1|crc32)\s*\(|\bhash\s*\(\s*["'](?:md5|sha1)["']"""),
-    R("Bilgi Sızıntısı (phpinfo)", r"\bphpinfo\s*\("),
-    R("Hardcoded Credentials (Veritabanı Bağlantısı)",
+    R("scan.rule.weak_hash", r"""\b(?:md5|sha1|crc32)\s*\(|\bhash\s*\(\s*["'](?:md5|sha1)["']"""),
+    R("scan.rule.phpinfo", r"\bphpinfo\s*\("),
+    R("scan.rule.db_hardcoded_credentials",
       r"""\b(?:new\s+mysqli|mysqli_connect|mysql_connect|pg_connect|new\s+PDO)\s*\(\s*[^,)]*,\s*[^,)]*,\s*["'][^"']+["']"""),
-    R("TLS Doğrulaması Kapalı (cURL)", r"CURLOPT_SSL_VERIFY(?:PEER|HOST)\s*,\s*(?:false|0)\b"),
-    R("Değişken Ezme Riski (extract($_GET))",
+    R("scan.rule.curl_tls_disabled", r"CURLOPT_SSL_VERIFY(?:PEER|HOST)\s*,\s*(?:false|0)\b"),
+    R("scan.rule.extract_get",
       r"\bextract\s*\(\s*\$_GET\b"),
-    R("Değişken Ezme Riski (extract / parse_str / $$)",
+    R("scan.rule.extract_dynamic",
       r"\bextract\s*\(\s*\$_(?:POST|REQUEST|COOKIE)|\bparse_str\s*\([^,)]*\)\s*;|\$\$\w+"),
-    R("Hata Gösterimi Açık (display_errors)", r"""\bini_set\s*\(\s*["']display_errors["']\s*,\s*["']?(?:1|on|true)"""),
-    R("Güvensiz Çerez (httponly/secure bayrağı yok)", r"\bsetcookie\s*\([^;]*\)\s*;", r"httponly|secure|samesite"),
-    R("Güvensiz CORS Yapılandırması", r"Access-Control-Allow-Origin:\s*\*"),
-    R("Zayıf Rastgelelik (rand/mt_rand/uniqid)", r"\b(?:rand|mt_rand|srand|mt_srand|uniqid|lcg_value)\s*\("),
+    R("scan.rule.display_errors", r"""\bini_set\s*\(\s*["']display_errors["']\s*,\s*["']?(?:1|on|true)"""),
+    R("scan.rule.insecure_cookie_flags", r"\bsetcookie\s*\([^;]*\)\s*;", r"httponly|secure|samesite"),
+    R("scan.rule.unsafe_cors", r"Access-Control-Allow-Origin:\s*\*"),
+    R("scan.rule.weak_random_php", r"\b(?:rand|mt_rand|srand|mt_srand|uniqid|lcg_value)\s*\("),
 ]
 
 # ---------------------------------------------------------------------------
 # HTML
 # ---------------------------------------------------------------------------
 HTML_RULES = [
-    R("Olası DOM XSS (innerHTML / document.write)",
+    R("scan.rule.dom_xss",
       r"\.(?:innerHTML|outerHTML)\s*\+?=|\bdocument\.write(?:ln)?\s*\(|\binsertAdjacentHTML\s*\("),
-    R("Kod Çalıştırma Riski (eval / Function / string setTimeout)",
+    R("scan.rule.eval_function",
       r"""\beval\s*\(|\bnew\s+Function\s*\(|\bset(?:Timeout|Interval)\s*\(\s*["'`]"""),
-    R("Güvensiz Kaynak Yükleme (http:// script/iframe/link)",
+    R("scan.rule.unsafe_source",
       r"""<(?:script|iframe|link|img)\b[^>]*\b(?:src|href)\s*=\s*["']http://"""),
-    R("Bütünlük Kontrolü Eksik (SRI) — Harici Script",
+    R("scan.rule.sri_missing",
       r"""<script\b(?![^>]*\bintegrity\s*=)[^>]*\bsrc\s*=\s*["'](?:https?:)?//"""),
-    R("Tabnabbing Riski (target=_blank, rel=noopener yok)",
+    R("scan.rule.tabnabbing",
       r"""<a\b(?=[^>]*\btarget\s*=\s*["']_blank["'])(?![^>]*\brel\s*=\s*["'][^"']*noopener)[^>]*>"""),
-    R("Güvensiz Form (http:// action)", r"""<form\b[^>]*\baction\s*=\s*["']http://"""),
-    R("iframe sandbox Eksik", r"<iframe\b(?![^>]*\bsandbox)"),
-    R("Gizli Alanda Hassas Bilgi (hidden input)",
+    R("scan.rule.insecure_form", r"""<form\b[^>]*\baction\s*=\s*["']http://"""),
+    R("scan.rule.iframe_sandbox", r"<iframe\b(?![^>]*\bsandbox)"),
+    R("scan.rule.hidden_sensitive_data",
       r"""<input\b[^>]*type\s*=\s*["']hidden["'][^>]*(?:name|id)\s*=\s*["'][^"']*(?:password|secret|token|key)[^"']*["'][^>]*value\s*=\s*["'][^"']{4,}"""),
-    R("HTML Yorumunda Hassas Bilgi",
+    R("scan.rule.comment_sensitive_data",
       r"<!--[^>]*(?:password|passwd|secret|token|api[_-]?key)[^>]*-->"),
 ]
 
@@ -314,52 +439,52 @@ HTML_RULES = [
 # Shell (.sh)
 # ---------------------------------------------------------------------------
 SHELL_RULES = [
-    R("Uzaktan Script İndirip Çalıştırma (curl|wget | sh)", r"\b(?:curl|wget)\b[^|;]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b"),
-    R("Ters Kabuk / Backdoor Şüphesi",
+    R("scan.rule.remote_shell", r"\b(?:curl|wget)\b[^|;]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b"),
+    R("scan.rule.reverse_shell",
       r"/dev/tcp/|\bnc(?:at)?\b[^\n]*\s-[a-z]*e\b|\bsocat\b[^\n]*\bexec:|bash\s+-i\s*>&"),
-    R("Gizlenmiş Komut Çalıştırma (base64 | sh / eval)",
+    R("scan.rule.obfuscated_shell",
       r"""base64\s+(?:-d|--decode)[^|]*\|\s*(?:ba)?sh\b|\beval\s+["']?\$"""),
-    R("Dinamik Komut Çalıştırma (eval)", r"(?<![\w.\-])eval\s+\S"),
-    R("Tehlikeli İzin (chmod 777/666)", r"\bchmod\s+(?:-[a-zA-Z]+\s+)*(?:0?777|0?666|a\+[rwx]*w|o\+[rwx]*w|ugo\+rwx)"),
-    R("SUID/SGID Bit Ayarı", r"\bchmod\s+(?:[ugoa]*\+s\b|[2467][0-7]{3}\b)"),
-    R("Değişkenli rm -rf (Boş Değişken Riski)", r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(?:--\s+)?[^;|&]*\$", r":\?"),
-    R("TLS Doğrulaması Kapalı (curl -k / wget --no-check-certificate)",
+    R("scan.rule.dynamic_eval", r"(?<![\w.\-])eval\s+\S"),
+    R("scan.rule.dangerous_permissions", r"\bchmod\s+(?:-[a-zA-Z]+\s+)*(?:0?777|0?666|a\+[rwx]*w|o\+[rwx]*w|ugo\+rwx)"),
+    R("scan.rule.suid_sgid", r"\bchmod\s+(?:[ugoa]*\+s\b|[2467][0-7]{3}\b)"),
+    R("scan.rule.variable_rm", r"\brm\s+-[a-zA-Z]*[rf][a-zA-Z]*\s+(?:--\s+)?[^;|&]*\$", r":\?"),
+    R("scan.rule.curl_tls_flags",
       r"\bcurl\b[^\n]*\s(?:-k\b|--insecure)|\bwget\b[^\n]*--no-check-certificate|StrictHostKeyChecking\s*=?\s*no|\bgit\b[^\n]*sslVerify=false"),
-    R("Parola Komut Satırında (sshpass / mysql -p / curl -u)",
+    R("scan.rule.password_cli",
       r"\bsshpass\s+-p|\bmysql(?:dump|admin)?\b[^\n]*\s-p\S+|\bcurl\b[^\n]*\s-u\s+\S+:\S+|\bPGPASSWORD="),
-    R("Öngörülebilir Geçici Dosya (/tmp sabit isim)", r">{1,2}\s*/tmp/[\w.\-]+", r"mktemp"),
-    R("Kabuk Enjeksiyonu Riski (bash -c + değişken)", r"""\b(?:ba)?sh\s+-c\s+["']?[^\n]*\$"""),
-    R("Tırnaksız Konumsal Parametre ($1/$@)",
+    R("scan.rule.predictable_tmp", r">{1,2}\s*/tmp/[\w.\-]+", r"mktemp"),
+    R("scan.rule.shell_injection_bash", r"""\b(?:ba)?sh\s+-c\s+["']?[^\n]*\$"""),
+    R("scan.rule.unquoted_args",
       r"""\b(?:cat|cp|mv|rm|chmod|chown|ls|tar|unzip|ssh|scp|rsync|find|grep|sed|awk|source)\b[^\n"'|;&]*\s\$(?:[1-9@*]|\{[1-9@*]\})(?:\s|$)"""),
-    R("Zayıf Kriptografik Hash (md5sum/sha1sum)", r"\b(?:md5sum|sha1sum)\b|openssl\s+(?:md5|sha1|des|rc4)\b"),
-    R("Parolasız sudo / Parola Pipe'ı", r"NOPASSWD\s*:\s*ALL|\bsudo\s+-S\b"),
-    R("Tüm Ağ Arayüzlerine Açık Servis (0.0.0.0)", r"\b0\.0\.0\.0\b"),
+    R("scan.rule.weak_hash_sum", r"\b(?:md5sum|sha1sum)\b|openssl\s+(?:md5|sha1|des|rc4)\b"),
+    R("scan.rule.sudo_password_pipe", r"NOPASSWD\s*:\s*ALL|\bsudo\s+-S\b"),
+    R("scan.rule.public_service", r"\b0\.0\.0\.0\b"),
 ]
 
 # ---------------------------------------------------------------------------
 # PowerShell (.ps1)
 # ---------------------------------------------------------------------------
 PS_RULES = [
-    R("Uzaktan Kod İndirip Çalıştırma (Download Cradle + IEX)",
+    R("scan.rule.powershell_cradle",
       r"(?:\biex\b|invoke-expression)[^\n]*(?:downloadstring|downloadfile|invoke-webrequest|\biwr\b|invoke-restmethod|\birm\b|net\.webclient|start-bitstransfer)|(?:downloadstring|invoke-webrequest|\biwr\b|\birm\b)[^\n]*\|\s*(?:iex|invoke-expression)"),
-    R("Dinamik Kod Çalıştırma (Invoke-Expression / iex)", r"\binvoke-expression\b|(?<![\w\-])iex(?:\s|\()"),
-    R("Kodlanmış / Gizlenmiş Komut (EncodedCommand / FromBase64String)",
+    R("scan.rule.invoke_expression", r"\binvoke-expression\b|(?<![\w\-])iex(?:\s|\()"),
+    R("scan.rule.encoded_command",
       r"-(?:e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}|\bfrombase64string\b"),
-    R("Güvenlik Politikasını Atlatma (ExecutionPolicy Bypass)",
+    R("scan.rule.execution_policy",
       r"-(?:ep|executionpolicy)\s+(?:bypass|unrestricted)|set-executionpolicy\s+(?:bypass|unrestricted)"),
-    R("Gizli Pencere / Arka Plan Çalıştırma", r"-(?:w|windowstyle)\s+hidden"),
-    R("Antivirüs / Defender Devre Dışı Bırakma",
+    R("scan.rule.hidden_window", r"-(?:w|windowstyle)\s+hidden"),
+    R("scan.rule.defender_disabled",
       r"set-mppreference|add-mppreference[^\n]*exclusion|DisableRealtimeMonitoring|DisableAntiSpyware"),
-    R("TLS Doğrulaması Kapalı",
+    R("scan.rule.tls_disabled",
       r"servercertificatevalidationcallback\s*=\s*\{\s*\$true|-skipcertificatecheck"),
-    R("Parola Düz Metin (ConvertTo-SecureString -AsPlainText)", r"convertto-securestring\b[^\n]*-asplaintext"),
-    R("Process Injection / Win32 API Kötüye Kullanımı",
+    R("scan.rule.plaintext_password", r"convertto-securestring\b[^\n]*-asplaintext"),
+    R("scan.rule.process_injection",
       r"\b(?:VirtualAlloc(?:Ex)?|WriteProcessMemory|CreateRemoteThread|NtUnmapViewOfSection|SetWindowsHookEx)\b|add-type[^\n]*dllimport"),
-    R("Kalıcılık (Run Key / Zamanlanmış Görev / Servis)",
+    R("scan.rule.persistence",
       r"\\CurrentVersion\\Run\b|register-scheduledtask|new-scheduledtask|schtasks\s+/create|new-service\b"),
-    R("Yetki / Hesap Manipülasyonu",
+    R("scan.rule.account_manipulation",
       r"new-localuser|add-localgroupmember[^\n]*administrators|net\s+user\b[^\n]*/add"),
-    R("Komut Enjeksiyonu Riski (cmd /c / Start-Process + değişken)",
+    R("scan.rule.command_injection_cmd",
       r"\bcmd(?:\.exe)?\s+/c\b[^\n]*\$|\bstart-process\b[^\n]*-argumentlist[^\n]*\$"),
 ]
 
@@ -367,103 +492,103 @@ PS_RULES = [
 # Batch (.bat)
 # ---------------------------------------------------------------------------
 BAT_RULES = [
-    R("Şüpheli PowerShell Çalıştırma (encoded / bypass / hidden / IEX)",
+    R("scan.rule.suspicious_powershell",
       r"\bpowershell(?:\.exe)?\b[^\n]*(?:-e(?:nc(?:odedcommand)?)?\s|-ep\s+bypass|-executionpolicy\s+bypass|-w(?:indowstyle)?\s+hidden|\biex\b|invoke-expression|downloadstring|downloadfile|invoke-webrequest|\biwr\b)"),
-    R("LOLBin ile İndirme / Çalıştırma (certutil, bitsadmin, mshta, regsvr32, rundll32)",
+    R("scan.rule.lolbin",
       r"\bcertutil(?:\.exe)?\b[^\n]*(?:-urlcache|-decode|-encode)|\bbitsadmin\b[^\n]*/transfer|\bmshta(?:\.exe)?\s+(?:https?:|vbscript|javascript)|\bregsvr32\b[^\n]*(?:/i:|scrobj)|\brundll32\b[^\n]*(?:javascript:|shell32\.dll,ShellExec_RunDLL)"),
-    R("Yetki Yükseltme / Hesap Oluşturma (net user /add, localgroup administrators)",
+    R("scan.rule.privilege_escalation",
       r"\bnet1?\s+user\b[^\n]*/add\b|\bnet1?\s+localgroup\s+administrators?\b[^\n]*/add\b"),
-    R("Kalıcılık (Registry Run / schtasks / Startup)",
+    R("scan.rule.persistence_windows",
       r"\breg(?:\.exe)?\s+add\b[^\n]*\\(?:CurrentVersion\\Run|Winlogon)|\bschtasks(?:\.exe)?\s+/create\b|\\Start Menu\\Programs\\Startup"),
-    R("Güvenlik Önlemini Devre Dışı Bırakma (firewall / Defender / UAC)",
+    R("scan.rule.disable_security",
       r"\bnetsh\s+(?:adv)?firewall\b[^\n]*(?:state\s+off|opmode\s+(?:mode=)?disable)|\bsc\s+(?:config|stop)\s+(?:WinDefend|MpsSvc|wscsvc)\b|DisableAntiSpyware|DisableRealtimeMonitoring|EnableLUA\s*/t\s*REG_DWORD\s*/d\s*0|Set-MpPreference"),
-    R("Fidye Yazılımı / İz Silme Davranışı (vssadmin, wbadmin, bcdedit, wevtutil)",
+    R("scan.rule.ransomware_cleanup",
       r"\bvssadmin(?:\.exe)?\s+delete\s+shadows|\bwbadmin\s+delete\b|\bbcdedit\b[^\n]*(?:recoveryenabled\s+no|bootstatuspolicy\s+ignoreallfailures)|\bwevtutil\s+cl\b"),
-    R("Tehlikeli Dosya İzni (Everyone Full Control)",
+    R("scan.rule.everyone_full_control",
       r"\bicacls\b[^\n]*(?:Everyone|\*S-1-1-0)[^\n]*(?:\(F\)|\(M\)|:F)|\bcacls\b[^\n]*/[eg]\s+everyone:f"),
-    R("Parola Komut Satırında (runas /savecred, net use, schtasks /rp)",
+    R("scan.rule.password_runas",
       r"\brunas\b[^\n]*/savecred|\bnet\s+use\b[^\n]*\s/user:\S+\s+\S+|\bschtasks\b[^\n]*\s/rp\s+\S+"),
-    R("Uzak Betik Çalıştırma (http(s) URL)", r"\b(?:start|call|cmd\s+/c)\b[^\n]*https?://|\bwscript(?:\.exe)?\b[^\n]*https?://"),
-    R("Tehlikeli Silme / Biçimlendirme", r"\b(?:del|erase)\s+(?:/[a-z]\s+)*[a-z]:\\\*|\brd\s+/s\s+/q\s+[a-z]:\\\s*$|\bformat\s+[a-z]:"),
+    R("scan.rule.remote_script_url", r"\b(?:start|call|cmd\s+/c)\b[^\n]*https?://|\bwscript(?:\.exe)?\b[^\n]*https?://"),
+    R("scan.rule.dangerous_delete", r"\b(?:del|erase)\s+(?:/[a-z]\s+)*[a-z]:\\\*|\brd\s+/s\s+/q\s+[a-z]:\\\s*$|\bformat\s+[a-z]:"),
 ]
 
 # ---------------------------------------------------------------------------
 # SQL
 # ---------------------------------------------------------------------------
 SQL_RULES = [
-    R("Aşırı Yetki (GRANT ALL / *.* / WITH GRANT OPTION)",
+    R("scan.rule.excessive_grants",
       r"\bgrant\s+all\b|\bgrant\b[^;]*\bon\s+\*\.\*|\bwith\s+grant\s+option\b"),
-    R("Her Hosttan Erişim (@'%')", r"""@\s*['"`]%['"`]"""),
-    R("Hardcoded Parola (CREATE USER / IDENTIFIED BY / PASSWORD)",
+    R("scan.rule.any_host_access", r"""@\s*['"`]%['"`]"""),
+    R("scan.rule.sql_hardcoded_password",
       r"""\bidentified\s+by\s+['"][^'"]+['"]|\b(?:create|alter)\s+(?:user|login|role)\b[^;]*\bpassword\s*(?:=|\s)\s*['"][^'"]+['"]|\bwith\s+password\s*=?\s*['"][^'"]+['"]|\bset\s+password\b[^\n]*=\s*(?:password\s*\()?['"][^'"]+['"]"""),
-    R("Boş Parola ile Hesap", r"""\bidentified\s+by\s+['"]{2}|\bpassword\s*=\s*['"]{2}"""),
-    R("Zayıf Parola Saklama (MD5 / SHA1 / PASSWORD())", r"\b(?:md5|sha1|old_password|password)\s*\(\s*(?:['\"]|\w)"),
-    R("Tehlikeli Sunucu Özelliği (xp_cmdshell / OLE / LOAD_FILE / INTO OUTFILE / COPY PROGRAM)",
+    R("scan.rule.empty_password", r"""\bidentified\s+by\s+['"]{2}|\bpassword\s*=\s*['"]{2}"""),
+    R("scan.rule.weak_password_storage", r"\b(?:md5|sha1|old_password|password)\s*\(\s*(?:['\"]|\w)"),
+    R("scan.rule.dangerous_db_feature",
       r"\bxp_cmdshell\b|\bsp_oacreate\b|\bload_file\s*\(|\binto\s+(?:outfile|dumpfile)\b|\bload\s+data\s+(?:local\s+)?infile\b|\bcopy\b[^\n]*\b(?:to|from)\s+program\b|\blo_import\s*\(|\bpg_read_file\s*\("),
-    R("Dinamik SQL (EXEC / sp_executesql / EXECUTE IMMEDIATE)",
+    R("scan.rule.sql_dynamic_execution",
       r"""\bexec(?:ute)?\s*\(\s*['"@]|\bexec(?:ute)?\s+@\w+|\bsp_executesql\b[^\n]*@|\bexecute\s+immediate\b[^\n;]*(?:\|\||\+)|\bprepare\s+\w+\s+from\s+@"""),
-    R("WHERE Olmadan UPDATE/DELETE",
+    R("scan.rule.sql_missing_where",
       r"""^\s*(?:delete\s+from\s+[\w.\[\]`"]+|update\s+[\w.\[\]`"]+\s+set\b[^;]*)\s*;""", r"\bwhere\b"),
-    R("Hassas Alan Düz Metin Tanımlı (kart / TCKN / SSN)",
+    R("scan.rule.sensitive_column",
       r"\b(?:credit_?card|card_?number|cvv|ssn|tckn)\b\s+(?:varchar|text|char|nvarchar|bigint|int)\b"),
-    R("Güvenlik Özelliği Kapatma (skip-grant-tables / local_infile / TRUSTWORTHY)",
+    R("scan.rule.security_feature_off",
       r"\bset\s+global\s+(?:log_bin_trust_function_creators|local_infile)\s*=\s*(?:1|on)|\bskip-grant-tables\b|\btrustworthy\s+on\b"),
 ]
 
 # ---------------------------------------------------------------------------
-# Yapılandırma dosyaları: .env .ini .conf .cfg .yml .yaml .json
+# Configuration files: .env .ini .conf .cfg .yml .yaml .json
 # ---------------------------------------------------------------------------
 CONFIG_RULES = [
-    R("Debug Modu Açık",
+    R("scan.rule.debug_enabled",
       r"""^\s*(?:-\s*)?["']?(?:debug|app[_-]?debug|flask[_-]?debug|django[_-]?debug|debug[_-]?mode|xdebug\.remote_enable)["']?\s*[:=]\s*["']?(?:true|1|on|yes|enabled?)\b"""),
-    R("Tüm Ağ Arayüzlerine Açık (0.0.0.0)",
+    R("scan.rule.all_interfaces",
       r"""^\s*(?:-\s*)?["']?(?:host|bind|bind[_-]?address|bind[_-]?ip|listen|listen[_-]?address)["']?\s*[:=]\s*["']?(?:0\.0\.0\.0|\*|::)(?:[:"'\s,]|$)"""),
-    R("TLS / Sertifika Doğrulaması Kapalı",
+    R("scan.rule.tls_verification_off",
       r"""(?:verify[_-]?(?:ssl|tls|certs?|peer|host)|ssl[_-]?verify|tls[_-]?verify|sslverify|reject[_-]?unauthorized|check[_-]?hostname)["']?\s*[:=]\s*["']?(?:false|0|off|no|none)\b|\binsecure(?:[_-]?skip[_-]?(?:tls[_-]?)?verify)?["']?\s*[:=]\s*["']?(?:true|1|yes|on)\b|\bsslmode\s*[:=]\s*["']?(?:disable|allow)\b"""),
-    R("Güvensiz CORS Yapılandırması",
+    R("scan.rule.unsafe_cors",
     r"""(?:access[-_]control[-_]allow[-_]origin|cors[_-]?(?:allowed[_-]?)?origins?|allowed[_-]?origins?|allow[_-]?origins?)["']?\s*[:=]\s*[\["']*\s*\*"""),
-    R("Zayıf / Eski TLS-SSL Protokolü",
+    R("scan.rule.weak_tls",
       r"\b(?:ssl_protocols|SSLProtocol|MinProtocol|tls[_-]?min[_-]?version|ssl[_-]?version)\b[^\n]*\b(?:SSLv2|SSLv3|TLSv1(?![\d.])|TLSv1\.[01]\b|TLS1\.[01]\b)"),
-    R("Zayıf Şifre Takımı (RC4/DES/NULL/EXPORT/MD5)",
+    R("scan.rule.weak_cipher",
       r"\b(?:ssl_ciphers|SSLCipherSuite|ciphers?)\b[^\n]*(?:\bRC4\b|\b3?DES\b|\bNULL\b|EXPORT|\bMD5\b|aNULL|eNULL)"),
-    R("Dizin Listeleme / Sürüm Bilgisi Sızıntısı",
+    R("scan.rule.directory_listing",
       r"\bautoindex\s+on\b|\bOptions\b[^\n#]*\+?Indexes\b|\bserver_tokens\s+on\b|\bServerTokens\s+(?:Full|OS|Minor)\b|\bServerSignature\s+On\b|\bexpose_php\s*=\s*On\b|\bTraceEnable\s+On\b"),
-    R("Güvensiz SSH Yapılandırması",
+    R("scan.rule.unsafe_ssh",
       r"^\s*PermitRootLogin\s+(?:yes|without-password)\b|^\s*PasswordAuthentication\s+yes\b|^\s*PermitEmptyPasswords\s+yes\b|^\s*Protocol\s+1\b|^\s*StrictModes\s+no\b"),
-    R("Güvensiz PHP Ayarı (allow_url_include / register_globals / display_errors / çerez bayrakları)",
+    R("scan.rule.unsafe_php_config",
       r"^\s*(?:allow_url_include|register_globals|enable_dl|allow_url_fopen|display_errors|session\.use_trans_sid)\s*=\s*(?:On|1|true)\b|^\s*(?:session\.cookie_httponly|session\.cookie_secure|session\.use_strict_mode)\s*=\s*(?:Off|0|false)\b"),
-    R("Veritabanı / Servis Güvensiz Yapılandırma (protected-mode, skip-grant-tables, local-infile)",
+    R("scan.rule.unsafe_db_config",
       r"^\s*protected-mode\s+no\b|^\s*skip[-_]grant[-_]tables\b|^\s*local[-_]infile\s*=\s*1\b|^\s*requirepass\s*$"),
-    R("Güvensiz Çerez / Oturum Ayarı",
+    R("scan.rule.unsafe_session",
       r"""\b(?:session[_-]?cookie[_-]?(?:secure|httponly)|cookie[_-]?(?:secure|httponly)|secure[_-]?cookie|http[_-]?only)["']?\s*[:=]\s*["']?(?:false|0|off|no)\b|\bsamesite["']?\s*[:=]\s*["']?none\b"""),
-    R("Kimlik Doğrulama / CSRF Koruması Kapalı",
+    R("scan.rule.auth_csrf_disabled",
       r"""\b(?:auth(?:entication)?|require[_-]?auth|login[_-]?required|csrf(?:_protection)?|csrf[_-]?enabled|xsrf)["']?\s*[:=]\s*["']?(?:false|0|off|no|disabled)\b"""),
-    R("Ayrıcalıklı Konteyner / Root Çalıştırma",
+    R("scan.rule.privileged_container",
       r"""\bprivileged\s*:\s*true\b|\brunAsUser\s*:\s*0\b|\bhostNetwork\s*:\s*true\b|\bhostPID\s*:\s*true\b|\ballowPrivilegeEscalation\s*:\s*true\b|\bnetwork_mode\s*:\s*["']?host\b"""),
 ]
 
 JSON_RULES = [
-    R("Tedarik Zinciri Riski (install script içinde indirme/çalıştırma)",
+    R("scan.rule.supply_chain",
       r"""["'](?:pre|post)?install["']\s*:\s*["'][^"']*(?:curl|wget|powershell|\bsh\b|\bbash\b|node\s+-e|eval|base64)"""),
-    R("Sabitlenmemiş Bağımlılık Sürümü (* / latest)", r"""["'][@\w./\-]+["']\s*:\s*["'](?:\*|latest|x)["']"""),
-    R("Şifrelenmemiş Bağımlılık Kaynağı (http://)", r"""["'][^"']+["']\s*:\s*["'](?:git\+)?http://"""),
+    R("scan.rule.unpinned_dependency", r"""["'][@\w./\-]+["']\s*:\s*["'](?:\*|latest|x)["']"""),
+    R("scan.rule.http_dependency", r"""["'][^"']+["']\s*:\s*["'](?:git\+)?http://"""),
 ]
 
 # ---------------------------------------------------------------------------
-# Log dosyaları: saldırı izleri + hassas veri sızıntısı
+# Log files: attack traces and sensitive data leaks
 # ---------------------------------------------------------------------------
 LOG_RULES = [
-    R("Log4Shell / JNDI Enjeksiyon Denemesi", r"\$\{\s*(?:jndi|\$\{)"),
-    R("SQL Injection Saldırı Denemesi (Log)",
+    R("scan.rule.log4shell", r"\$\{\s*(?:jndi|\$\{)"),
+    R("scan.rule.log_sql_attempt",
       r"union(?:\s|\+|%20)+(?:all(?:\s|\+|%20)+)?select|(?:'|%27)\s*(?:or|and)\s*(?:'|%27)?\s*\d|(?:'|%27)\s*(?:or|and)\s+\d+\s*=\s*\d+|sleep\s*\(\s*\d+\s*\)|benchmark\s*\(|information_schema|;\s*drop\s+table|extractvalue\s*\(|waitfor\s+delay"),
-    R("Path Traversal / Hassas Dosya Erişim Denemesi (Log)",
+    R("scan.rule.log_path_attempt",
       r"\.\./|\.\.\\|%2e%2e(?:%2f|/|%5c)|\.\.%2f|/etc/(?:passwd|shadow)|boot\.ini|win\.ini|/proc/self/environ"),
-    R("XSS Saldırı Denemesi (Log)", r"(?:<|%3c)\s*(?:script|img|svg|iframe)\b|javascript\s*:|onerror\s*=|onload\s*="),
-    R("Komut Enjeksiyonu / Web Shell Denemesi (Log)",
+    R("scan.rule.log_xss_attempt", r"(?:<|%3c)\s*(?:script|img|svg|iframe)\b|javascript\s*:|onerror\s*=|onload\s*="),
+    R("scan.rule.log_command_webshell",
       r"(?:;|\||`|%7c|%3b|\$\()\s*(?:cat|ls|id|whoami|uname|wget|curl|nc|bash|sh|cmd|powershell)\b|cmd\.exe|/bin/(?:ba)?sh\b|c99\.php|r57\.php|\bwebshell\b|\beval\s*\(\s*(?:base64_decode|\$_)"),
-    R("Hassas Veri Log'a Yazılmış (Authorization / Bearer / parola)",
+    R("scan.rule.log_sensitive_data",
       r"""\bauthorization\s*[:=]\s*(?:bearer|basic)\s+\S{8,}|\bbearer\s+[A-Za-z0-9\-._~+/]{20,}=*|\bset-cookie\s*:\s*\S+|(?:password|passwd|pwd|secret|api[_-]?key|token)\s*[=:]\s*[^\s&"',;]{3,}"""),
-    R("Hata Ayrıntısı / Stack Trace Sızıntısı",
+    R("scan.rule.log_stack_trace",
       r"Traceback \(most recent call last\)|\bat\s+[\w.$]+\([\w.]+\.java:\d+\)|Exception in thread|SQLSTATE\[|ORA-\d{5}|You have an error in your SQL syntax|Warning:\s+mysqli?_|Fatal error:.*\bon line\s+\d+"),
 ]
 
@@ -473,24 +598,24 @@ CARD_CANDIDATE = re.compile(r"\b(?:\d[ -]?){13,19}\b")
 # C / C++
 # ---------------------------------------------------------------------------
 C_RULES = [
-    R("Tehlikeli Fonksiyon: gets() (Sınırsız Okuma)", r"\bgets\s*\("),
-    R("Buffer Overflow Riski (strcpy/strcat/wcscpy)", r"\b(?:strcpy|strcat|stpcpy|wcscpy|wcscat|lstrcpy[AW]?)\s*\("),
-    R("Buffer Overflow Riski (sprintf/vsprintf)", r"\b(?:sprintf|vsprintf|swprintf)\s*\("),
-    R("Sınırsız Girdi Okuma (scanf %s)", r"\b(?:scanf|sscanf|fscanf)\s*\([^;]*%s"),
-    R("Format String Zafiyeti (kullanıcı kontrollü format)",
+    R("scan.rule.gets", r"\bgets\s*\("),
+    R("scan.rule.buffer_overflow_copy", r"\b(?:strcpy|strcat|stpcpy|wcscpy|wcscat|lstrcpy[AW]?)\s*\("),
+    R("scan.rule.buffer_overflow_format", r"\b(?:sprintf|vsprintf|swprintf)\s*\("),
+    R("scan.rule.scanf_unbounded", r"\b(?:scanf|sscanf|fscanf)\s*\([^;]*%s"),
+    R("scan.rule.format_string",
       r"\b(?:printf|vprintf)\s*\(\s*[A-Za-z_]\w*\s*\)|\b(?:fprintf|dprintf|syslog|vfprintf)\s*\(\s*[\w>.\-]+\s*,\s*[A-Za-z_]\w*\s*\)|\bsnprintf\s*\([^,]+,[^,]+,\s*[A-Za-z_]\w*\s*\)|\bsprintf\s*\([^,]+,\s*[A-Za-z_]\w*\s*\)"),
-    R("Command Injection Riski (system/popen/exec* ile değişken)",
+    R("scan.rule.command_injection_native",
       r"""\b(?:system|popen|execl|execlp|execle|execv|execvp|execvpe|_popen|_wsystem|WinExec|ShellExecute[AW]?)\s*\(\s*[^\s")]"""),
-    R("Integer Overflow Riski (çarpma sonucu int'e atanıyor)",
+    R("scan.rule.integer_overflow_assign",
       r"\b(?:int|short|unsigned(?:\s+int)?|uint32_t|int32_t)\s+\w+\s*=\s*\w+\s*\*\s*\w+\s*;"),
-    R("Integer Overflow Riski (malloc/alloca içinde çarpma)", r"\b(?:malloc|alloca|realloc)\s*\([^;]*\*"),
-    R("Zayıf Rastgelelik (rand/srand/random)", r"\b(?:rand|srand|random|srandom|drand48|lrand48)\s*\("),
-    R("Güvensiz Geçici Dosya (mktemp/tmpnam/tempnam)", r"\b(?:mktemp|tmpnam|tempnam)\s*\("),
-    R("Tehlikeli İzin (chmod 0777 / umask 0)", r"\bchmod\s*\([^;]*0?777|\bumask\s*\(\s*0\s*\)"),
-    R("Kaynağa Bağlı Uzunlukla Kopyalama (strncpy/memcpy + strlen)",
+    R("scan.rule.integer_overflow_alloc", r"\b(?:malloc|alloca|realloc)\s*\([^;]*\*"),
+    R("scan.rule.weak_random_native", r"\b(?:rand|srand|random|srandom|drand48|lrand48)\s*\("),
+    R("scan.rule.unsafe_temp_native", r"\b(?:mktemp|tmpnam|tempnam)\s*\("),
+    R("scan.rule.native_permissions", r"\bchmod\s*\([^;]*0?777|\bumask\s*\(\s*0\s*\)"),
+    R("scan.rule.length_copy",
       r"\b(?:strncpy|strncat|memcpy|memmove)\s*\([^;]*\bstrlen\s*\("),
-    R("Kullanıcı Girdisi ile Dosya Erişimi (argv)", r"\b(?:fopen|open|unlink|remove|rename|chdir|access)\s*\(\s*argv\s*\["),
-    R("Hardcoded Parola / Anahtar (#define / sabit dize)",
+    R("scan.rule.argv_file_access", r"\b(?:fopen|open|unlink|remove|rename|chdir|access)\s*\(\s*argv\s*\["),
+    R("scan.rule.native_hardcoded_secret",
       r"""#\s*define\s+\w*(?:pass|pwd|secret|token|key|cred)\w*\s+"[^"]{3,}"|\bconst\s+char\s*\*?\s*\w*(?:pass|pwd|secret|token|key)\w*\s*(?:\[\s*\])?\s*=\s*"[^"]{3,}"|\bchar\s*\*?\s*\w*(?:pass|pwd|secret|token)\w*\s*(?:\[\s*\d*\s*\])?\s*=\s*"[^"]{3,}\""""),
 ]
 
@@ -517,20 +642,20 @@ for _ext in C_EXTENSIONS:
 # Binary / APK
 # ---------------------------------------------------------------------------
 BINARY_PATTERNS = {
-    "Şüpheli Windows Process Injection API": re.compile(
+    "Suspicious Windows Process Injection API": re.compile(
         r"\b(VirtualAlloc|VirtualAllocEx|WriteProcessMemory|CreateRemoteThread|NtUnmapViewOfSection|OpenProcess)\b"
     ),
-    "Şüpheli Komut / İndirme API Çağrısı": re.compile(
+    "Suspicious Command / Download API Call": re.compile(
         r"\b(ShellExecute[AW]?|WinExec|CreateProcess[AW]?|URLDownloadToFile[AW]?|RegSetValueEx[AW]?)\b"
     ),
-    "Anti-Debug / Analiz Atlatma API": re.compile(r"\b(IsDebuggerPresent|CheckRemoteDebuggerPresent)\b"),
-    "Binary İçine Gömülü IP / C2 Bağlantısı": re.compile(r"https?://\d{1,3}(?:\.\d{1,3}){3}[^\s'\"]*"),
-    "Gömülü Kabuk Komutu (/bin/sh -c, cmd /c, powershell -)": re.compile(
+    "Anti-Debug / Anti-Analysis API": re.compile(r"\b(IsDebuggerPresent|CheckRemoteDebuggerPresent)\b"),
+    "Embedded IP / C2 Connection in Binary": re.compile(r"https?://\d{1,3}(?:\.\d{1,3}){3}[^\s'\"]*"),
+    "Embedded Shell Command (/bin/sh -c, cmd /c, powershell -)": re.compile(
         r"(?i)/bin/(?:ba)?sh\s+-c|\bcmd(?:\.exe)?\s+/c\b|\bpowershell(?:\.exe)?\s+-"
     ),
 }
 
-# İçe aktarılan (import) tehlikeli fonksiyon adları: NUL ile sınırlanmış sembol adları
+# Imported dangerous function names: NUL-delimited symbol names
 _SYM = rb"(?<![\x20-\x7e])(?:%s)(?=\x00)"
 UNSAFE_C_IMPORTS = re.compile(
     _SYM % rb"strcpy|strcat|stpcpy|sprintf|vsprintf|gets|wcscpy|wcscat|lstrcpyA|lstrcpyW|lstrcatA|lstrcatW|wsprintfA|wsprintfW|StrCpyA|StrCatA|tmpnam|tempnam|mktemp"
@@ -551,37 +676,37 @@ ANDROID_DANGEROUS_PERMISSIONS = re.compile(
 )
 
 ANDROID_MALWARE_PATTERNS = {
-    "Dinamik Kod Yükleme (DexClassLoader / Dropper Şüphesi)": re.compile(
+    "Dynamic Code Loading (DexClassLoader / suspected dropper)": re.compile(
         r"(dalvik/system/DexClassLoader|dalvik/system/PathClassLoader|loadDex)"
     ),
-    "Android Komut Çalıştırma / Root Erişimi": re.compile(
+    "Android Command Execution / Root Access": re.compile(
         r"(java/lang/Runtime;->exec|ProcessBuilder|/system/bin/su|/system/xbin/su)"
     ),
-    "Veri Sızdırma Kanalı (Telegram Bot / Discord Webhook)": re.compile(
+    "Data Exfiltration Channel (Telegram Bot / Discord Webhook)": re.compile(
         r"(api\.telegram\.org/bot[0-9]+:[A-Za-z0-9_-]+|discord\.com/api/webhooks/)"
     ),
-    "Emülatör / Sandbox Tespiti (Analiz Gizleme)": re.compile(
+    "Emulator / Sandbox Detection (Analysis Evasion)": re.compile(
         r"\b(goldfish|ranchu|generic_x86|ro\.kernel\.qemu|isDebuggerConnected)\b"
     ),
     "Gizli C2 IP Adresi": re.compile(r"https?://\d{1,3}(?:\.\d{1,3}){3}[^\s'\"]*"),
 }
 
 ANDROID_VULN_PATTERNS = {
-    "Zayıf / Güvensiz Şifreleme (DES, ECB, RC4, MD5, SHA-1)": re.compile(
+    "Weak / Insecure Cryptography (DES, ECB, RC4, MD5, SHA-1)": re.compile(
         r"(?i)^(?:DES|DESede|RC4|ARCFOUR|MD5|SHA-?1|AES/ECB/[A-Za-z0-9]+|DES/[A-Za-z0-9/]+)$"
     ),
-    "SSL Doğrulaması Devre Dışı (TrustAll / ALLOW_ALL_HOSTNAME_VERIFIER)": re.compile(
+    "SSL Verification Disabled (TrustAll / ALLOW_ALL_HOSTNAME_VERIFIER)": re.compile(
         r"(ALLOW_ALL_HOSTNAME_VERIFIER|AllowAllHostnameVerifier|TrustAllCerts|trustAllCerts|NullHostnameVerifier|onReceivedSslError)"
     ),
-    "WebView Riski (JavaScript + JavascriptInterface)": re.compile(r"(addJavascriptInterface|setJavaScriptEnabled|setAllowUniversalAccessFromFileURLs|setAllowFileAccess)"),
-    "Dışarıdan Okunabilir Depolama (MODE_WORLD_READABLE / WRITEABLE)": re.compile(r"(MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory)"),
-    "Ham SQL Sorgusu (rawQuery / execSQL ile birleştirme şüphesi)": re.compile(r"\b(rawQuery|execSQL)\b"),
-    "Şifresiz HTTP Bağlantısı (http://)": re.compile(r"^http://(?!schemas\.android\.com|www\.w3\.org|localhost|127\.0\.0\.1|10\.0\.2\.2)[A-Za-z0-9.\-]+"),
+    "WebView Risk (JavaScript + JavascriptInterface)": re.compile(r"(addJavascriptInterface|setJavaScriptEnabled|setAllowUniversalAccessFromFileURLs|setAllowFileAccess)"),
+    "World-Readable Storage (MODE_WORLD_READABLE / WRITEABLE)": re.compile(r"(MODE_WORLD_READABLE|MODE_WORLD_WRITEABLE|getExternalStorageDirectory)"),
+    "Raw SQL Query (suspected concatenation with rawQuery / execSQL)": re.compile(r"\b(rawQuery|execSQL)\b"),
+    "Unencrypted HTTP Connection (http://)": re.compile(r"^http://(?!schemas\.android\.com|www\.w3\.org|localhost|127\.0\.0\.1|10\.0\.2\.2)[A-Za-z0-9.\-]+"),
 }
 
 
 # ---------------------------------------------------------------------------
-# Yardımcı fonksiyonlar
+# Helper functions
 # ---------------------------------------------------------------------------
 def _shannon_entropy(data: str) -> float:
     if not data:
@@ -629,7 +754,7 @@ def _extract_binary_strings(data: bytes, min_len: int = 6) -> list[str]:
 
 
 def _effective_ext(path: Path) -> str:
-    """'.env' gibi uzantısız dotfile'ları da doğru sınıflandırır."""
+    """Classify extensionless dotfiles such as '.env' correctly."""
     name = path.name.lower()
     if name == "dockerfile" or name.startswith("dockerfile."):
         return ".dockerfile"
@@ -638,7 +763,7 @@ def _effective_ext(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix:
         return suffix
-    # Uzantısız dosya: shebang'e bak
+    # For files without extensions, inspect the shebang.
     try:
         with open(path, "rb") as fh:
             head = fh.read(80)
@@ -696,7 +821,7 @@ def _secret_issue(line: str, allow_unquoted: bool) -> str | None:
 def _uri_issue(line: str) -> str | None:
     m = URI_PASSWORD.search(line[:MAX_LINE_LEN])
     if m and not URI_PLACEHOLDER.search(m.group(0)):
-        return "Veritabanı / Servis URI İçinde Açık Parola"
+        return "Cleartext Password in Database / Service URI"
     return None
 
 
@@ -920,14 +1045,14 @@ def _git_history_secret_issue(line: str) -> str | None:
     for match in _HISTORY_SECRET_TOKEN.finditer(line[:MAX_LINE_LEN]):
         token = match.group(1)
         if not _is_placeholder(token) and _shannon_entropy(token) >= 4.2:
-            return "Yüksek Entropili Gizli Bilgi (Git Geçmişi)"
+            return "High-Entropy Secret (Git History)"
     return None
 
 
 def scan_git_history(target_path: str, max_commits: int = 50) -> list[dict]:
     """Scan added lines in reachable Git patches for secrets and high-entropy tokens."""
     if max_commits < 1:
-        raise ValueError("max_commits en az 1 olmalı.")
+        raise ValueError("max_commits must be at least 1.")
     target = Path(target_path).resolve()
     search_path = target if target.is_dir() else target.parent
     try:
@@ -952,7 +1077,7 @@ def scan_git_history(target_path: str, max_commits: int = 50) -> list[dict]:
             text=True,
         ).stdout
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        raise ValueError(f"Git geçmişi okunamadı: {error}") from error
+        raise ValueError(f"Could not read Git history: {error}") from error
 
     findings: list[dict] = []
     commit = ""
@@ -990,8 +1115,7 @@ def scan_git_history(target_path: str, max_commits: int = 50) -> list[dict]:
                     "is_history": True,
                     "is_vulnerable": True,
                     "explanation": (
-                        f"Gizli bilgi Git geçmişindeki {commit} commit'inde "
-                        f"{file_path} dosyasına eklenmiş."
+                        f"Secret was added to {file_path} in Git commit {commit}."
                     ),
                     "vulnerable_code": added_line,
                     "fixed_code": "",
@@ -1084,7 +1208,7 @@ def _apply_card_numbers(lines: list[str], line_issues: dict[int, str]) -> None:
         for m in CARD_CANDIDATE.finditer(line[:MAX_LINE_LEN]):
             digits = re.sub(r"\D", "", m.group(0))
             if 13 <= len(digits) <= 19 and len(set(digits)) > 3 and _luhn_ok(digits):
-                line_issues[lineno] = "Kredi Kartı Numarası Log'a Yazılmış (Luhn Geçerli)"
+                line_issues[lineno] = "Credit Card Number Written to Log (Luhn Valid)"
                 break
 
 
@@ -1092,7 +1216,7 @@ def _apply_card_numbers(lines: list[str], line_issues: dict[int, str]) -> None:
 # Python AST analizi
 # ---------------------------------------------------------------------------
 class PythonSecurityASTVisitor(ast.NodeVisitor):
-    """Python kaynak kodunu sembol tablosu ve sözdizimi ağacı (AST) ile analiz eder."""
+    """Analyze Python source using symbol tables and the abstract syntax tree (AST)."""
 
     def __init__(
         self,
@@ -1230,11 +1354,11 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def _report_interprocedural_sink(self, node: ast.Call, sink: str, callee: str):
         messages = {
-            "sql": f"SQL Injection Riski (Fonksiyonlar Arası Taint Akışı: {callee})",
-            "orm": f"ORM Injection Riski (Fonksiyonlar Arası Taint Akışı: {callee})",
-            "command": f"Command Injection Riski (Fonksiyonlar Arası Taint Akışı: {callee})",
-            "path": f"Olası Path Traversal (Fonksiyonlar Arası Taint Akışı: {callee})",
-            "ssrf": f"Olası SSRF (Fonksiyonlar Arası Taint Akışı: {callee})",
+            "sql": f"SQL Injection Risk (Interprocedural Taint Flow: {callee})",
+            "orm": f"ORM Injection Risk (Interprocedural Taint Flow: {callee})",
+            "command": f"Command Injection Risk (Interprocedural Taint Flow: {callee})",
+            "path": f"Potential Path Traversal (Interprocedural Taint Flow: {callee})",
+            "ssrf": f"Potential SSRF (Interprocedural Taint Flow: {callee})",
         }
         message = messages[sink]
         if sink == "sql":
@@ -1360,7 +1484,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             ):
                 self.ast_findings.append((
                     call.lineno,
-                    "Olası Eksik Yetki / IDOR Kontrolü",
+                    "Potential Missing Authorization / IDOR Check",
                 ))
                 return
 
@@ -1750,7 +1874,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     if returns_true:
                         self.ast_findings.append((
                             child.lineno,
-                            "Fail-Open Yetkilendirme (Hata yutulduktan sonra True döndürülüyor)",
+                            "Fail-Open Authorization (True returned after swallowing an exception)",
                         ))
                         return
 
@@ -1765,7 +1889,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.sql_reported_lines.add(lineno)
             self.ast_findings.append((lineno, msg))
 
-    def _add_path_finding(self, lineno: int, msg: str = "Olası Path Traversal (Doğrulanmamış Path Birleştirme)"):
+    def _add_path_finding(self, lineno: int, msg: str = "Potential Path Traversal (Unvalidated Path Join)"):
         if lineno not in self.reported_path_lines:
             self.reported_path_lines.add(lineno)
             self.ast_findings.append((lineno, msg))
@@ -2172,7 +2296,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 ):
                     self.ast_findings.append((
                         node.lineno,
-                        "Olası Open Redirect (Dinamik Location başlığı)",
+                        "Potential Open Redirect (Dynamic Location header)",
                     ))
                     break
 
@@ -2187,14 +2311,14 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             ):
                 self.ast_findings.append((
                     node.lineno,
-                    "Olası Open Redirect (Dinamik Location başlığı)",
+                    "Potential Open Redirect (Dynamic Location header)",
                 ))
                 break
 
         if isinstance(node.value, ast.Constant) and node.value.value is True:
             for target_node in node.targets:
                 if self._resolve_name(target_node).endswith(".debug"):
-                    self.ast_findings.append((node.lineno, "Güvensiz Sunucu Yapılandırması (debug=True)"))
+                    self.ast_findings.append((node.lineno, "Unsafe Server Configuration (debug=True)"))
 
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             val = node.value.value
@@ -2219,7 +2343,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 and not val.startswith("http")
             ):
                 if _shannon_entropy(val) >= 3.6 and not _is_placeholder(val):
-                    self.ast_findings.append((node.lineno, "Yüksek Entropili Gizli Anahtar / Token"))
+                    self.ast_findings.append((node.lineno, "High-Entropy Secret Key / Token"))
 
         self.generic_visit(node)
 
@@ -2360,7 +2484,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             if has_member_path and writes_member_path and not validated:
                 self.ast_findings.append((
                     node.lineno,
-                    "Olası Tar Slip (tar member.name hedef dizine doğrulamasız yazılıyor)",
+                    "Potential Tar Slip (tar member.name is written to the target directory without validation)",
                 ))
         self.generic_visit(node)
 
@@ -2380,7 +2504,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 ):
                     self.ast_findings.append((
                         node.lineno,
-                        "Olası Open Redirect (Dinamik Flask tuple Location başlığı)",
+                        "Potential Open Redirect (Dynamic Flask tuple Location header)",
                     ))
                     break
         self.generic_visit(node)
@@ -2395,9 +2519,9 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
     def visit_Attribute(self, node: ast.Attribute):
         name = self._resolve_name(node)
         if name.endswith(".MODE_ECB"):
-            self.ast_findings.append((node.lineno, "Zayıf Şifreleme Modu (ECB)"))
+            self.ast_findings.append((node.lineno, "Weak Encryption Mode (ECB)"))
         elif name.endswith(".CERT_NONE"):
-            self.ast_findings.append((node.lineno, "SSL/TLS Sertifika Doğrulaması Devre Dışı (CERT_NONE)"))
+            self.ast_findings.append((node.lineno, "SSL/TLS Certificate Verification Disabled (CERT_NONE)"))
         self.generic_visit(node)
 
     def visit_Try(self, node: ast.Try):
@@ -2416,7 +2540,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                         ):
                             self.ast_findings.append((
                                 child.lineno,
-                                "Fail-Open Yetkilendirme (Hata durumunda True döndürülüyor)",
+                                "Fail-Open Authorization (True returned on exception)",
                             ))
         self.generic_visit(node)
 
@@ -2445,7 +2569,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     )
                     self._add_sql_finding(
                         finding_line,
-                        "SQL Injection Riski (Dinamik veya Kullanıcı Kontrollü Sorgu)",
+                        "SQL Injection Risk (Dynamic or User-Controlled Query)",
                     )
 
         if isinstance(node.func, ast.Attribute) and node.func.attr in {"is_relative_to", "relative_to", "startswith"}:
@@ -2480,7 +2604,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 for value in log_values
                 for part in ast.walk(value)
             ):
-                self.ast_findings.append((node.lineno, "Hassas Veri Log'a Yazılıyor"))
+                self.ast_findings.append((node.lineno, "Sensitive Data Written to Log"))
 
         dangerous_funcs = {
             "eval", "exec", "__import__", "os.system", "os.popen",
@@ -2495,7 +2619,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if func_name in unsafe_deserializers:
             self.ast_findings.append((
                 node.lineno,
-                f"Güvensiz Deserialization ({func_name})",
+                f"Unsafe Deserialization ({func_name})",
             ))
         elif func_name in dangerous_funcs and not self._is_constant_string(command_arg):
             command_sink = func_name in {"os.system", "os.popen"}
@@ -2517,28 +2641,28 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             elif command_taint:
                 self.ast_findings.append((
                     node.lineno,
-                    f"Command Injection Riski ({func_name}; kaynak satır {command_taint[0]})",
+                    f"Command Injection Risk ({func_name}; source line {command_taint[0]})",
                 ))
             else:
-                self.ast_findings.append((node.lineno, f"Tehlikeli Fonksiyon Çağrısı ({func_name})"))
+                self.ast_findings.append((node.lineno, f"Dangerous Function Call ({func_name})"))
 
         if func_name in {"hashlib.md5", "hashlib.sha1"}:
-            self.ast_findings.append((node.lineno, f"Zayıf Kriptografik Hash ({func_name})"))
+            self.ast_findings.append((node.lineno, f"Weak Cryptographic Hash ({func_name})"))
         elif func_name == "hashlib.new" and node.args:
             algorithm = self._constant_value(node.args[0])
             if isinstance(algorithm, str) and algorithm.lower() in {"md5", "sha1"}:
-                self.ast_findings.append((node.lineno, f"Zayıf Kriptografik Hash (hashlib.new '{algorithm}')"))
+                self.ast_findings.append((node.lineno, f"Weak Cryptographic Hash (hashlib.new '{algorithm}')"))
 
         if func_name in {"render_template_string", "flask.render_template_string"} and node.args:
             if self._is_dynamic_string(node.args[0]):
-                self.ast_findings.append((node.lineno, "Olası SSTI / XSS (Dinamik render_template_string)"))
+                self.ast_findings.append((node.lineno, "Potential SSTI / XSS (dynamic render_template_string)"))
 
         if func_name in {"mark_safe", "django.utils.safestring.mark_safe"} and node.args:
             if (
                 not isinstance(node.args[0], ast.Constant)
                 and not self._is_sanitized_expression(node.args[0], "xss")
             ):
-                self.ast_findings.append((node.lineno, "Olası XSS (Dinamik mark_safe)"))
+                self.ast_findings.append((node.lineno, "Potential XSS (dynamic mark_safe)"))
 
         if isinstance(node.func, ast.Attribute) and node.func.attr == "render":
             template_source = node.func.value
@@ -2553,7 +2677,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             if dynamic_template:
                 self.ast_findings.append((
                     node.lineno,
-                    "Olası SSTI (Dinamik jinja2.Template(...).render(...))",
+                    "Potential SSTI (dynamic jinja2.Template(...).render(...))",
                 ))
 
         if isinstance(node.func, ast.Attribute) and node.func.attr == "from_string":
@@ -2567,7 +2691,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             if node.args and dynamic_template and self._is_dynamic_string(node.args[0]):
                 self.ast_findings.append((
                     node.lineno,
-                    "Olası SSTI (Dinamik jinja2.Environment.from_string)",
+                    "Potential SSTI (dynamic jinja2.Environment.from_string)",
                 ))
 
         orm_query_args: list[ast.AST] = []
@@ -2600,7 +2724,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         ):
             self.ast_findings.append((
                 node.lineno,
-                "XXE Riski (Güvensiz Standart XML Parser)",
+                "XXE Risk (Unsafe Standard XML Parser)",
             ))
 
         if func_name in {
@@ -2628,7 +2752,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 self._record_vulnerable_params(path_arg, "path")
                 self._add_path_finding(
                     path_taint[0],
-                    f"Olası Path Traversal ({func_name}; kaynak satır {path_taint[0]})",
+                    f"Potential Path Traversal ({func_name}; source line {path_taint[0]})",
                 )
         elif func_name in {"open", "io.open"} and (node.args or node.keywords):
             arg0 = node.args[0] if node.args else next(
@@ -2640,7 +2764,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 self._record_vulnerable_params(arg0, "path")
                 self._add_path_finding(
                     path_taint[0],
-                    f"Olası Path Traversal (open; kaynak satır {path_taint[0]})",
+                    f"Potential Path Traversal (open; source line {path_taint[0]})",
                 )
             elif isinstance(arg0, ast.Name) and arg0.id in self.tainted_paths and arg0.id not in self.validated_paths:
                 self._add_path_finding(self.tainted_paths[arg0.id])
@@ -2671,30 +2795,30 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self._record_vulnerable_params(url_arg, "ssrf")
 
             if verify_disabled and dynamic_url:
-                self.ast_findings.append((node.lineno, "Olası SSRF ve Devre Dışı SSL Doğrulaması (verify=False)"))
+                self.ast_findings.append((node.lineno, "Potential SSRF and SSL Verification Disabled (verify=False)"))
             elif verify_disabled:
-                self.ast_findings.append((node.lineno, "SSL/TLS Sertifika Doğrulaması Devre Dışı (verify=False)"))
+                self.ast_findings.append((node.lineno, "SSL/TLS Certificate Verification Disabled (verify=False)"))
             elif dynamic_url:
-                self.ast_findings.append((node.lineno, "Olası SSRF (Doğrulanmamış Hedef URL)"))
+                self.ast_findings.append((node.lineno, "Potential SSRF (Unvalidated Target URL)"))
 
         if func_name == "ssl._create_unverified_context":
-            self.ast_findings.append((node.lineno, "SSL/TLS Sertifika Doğrulaması Devre Dışı (_create_unverified_context)"))
+            self.ast_findings.append((node.lineno, "SSL/TLS Certificate Verification Disabled (_create_unverified_context)"))
 
         if func_name == "jwt.decode":
             for kw in node.keywords:
                 if kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
-                    self.ast_findings.append((node.lineno, "Güvensiz JWT Doğrulaması (verify=False)"))
+                    self.ast_findings.append((node.lineno, "Insecure JWT Verification (verify=False)"))
                 if kw.arg == "options" and isinstance(kw.value, ast.Dict):
                     for k, v in zip(kw.value.keys, kw.value.values):
                         if (isinstance(k, ast.Constant) and k.value == "verify_signature"
                                 and isinstance(v, ast.Constant) and v.value is False):
-                            self.ast_findings.append((node.lineno, "Güvensiz JWT Doğrulaması (verify_signature=False)"))
+                            self.ast_findings.append((node.lineno, "Insecure JWT Verification (verify_signature=False)"))
 
         if func_name in {"redirect", "flask.redirect"} and node.args:
             arg0 = node.args[0]
             is_safe_url_for = isinstance(arg0, ast.Call) and self._resolve_name(arg0.func) in {"url_for", "flask.url_for"}
             if not isinstance(arg0, ast.Constant) and not is_safe_url_for:
-                self.ast_findings.append((node.lineno, "Olası Open Redirect (Doğrulanmamış Yönlendirme)"))
+                self.ast_findings.append((node.lineno, "Potential Open Redirect (Unvalidated Redirect)"))
 
         if func_name == "run" or func_name.endswith(".run"):
             expanded = self._expanded_keywords(node)
@@ -2707,11 +2831,11 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 for kw in node.keywords
             ) or expanded.get("host") == "0.0.0.0"
             if has_debug and has_all_ifaces:
-                self.ast_findings.append((node.lineno, "Güvensiz Sunucu Yapılandırması (debug=True ve host=0.0.0.0)"))
+                self.ast_findings.append((node.lineno, "Unsafe Server Configuration (debug=True and host=0.0.0.0)"))
             elif has_debug:
-                self.ast_findings.append((node.lineno, "Güvensiz Sunucu Yapılandırması (debug=True Üretim Riski)"))
+                self.ast_findings.append((node.lineno, "Unsafe Server Configuration (debug=True; production risk)"))
             elif has_all_ifaces:
-                self.ast_findings.append((node.lineno, "Tüm Ağ Arayüzlerine Açık Sunucu (host=0.0.0.0)"))
+                self.ast_findings.append((node.lineno, "Server Listening on All Network Interfaces (host=0.0.0.0)"))
 
         if func_name in {"yaml.load", "yaml.load_all"}:
             safe_loaders = {"yaml.SafeLoader", "yaml.CSafeLoader", "SafeLoader", "CSafeLoader"}
@@ -2725,7 +2849,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 for kw in node.keywords
             )
             if not has_safe_loader:
-                self.ast_findings.append((node.lineno, f"Güvensiz YAML Deserialization ({func_name})"))
+                self.ast_findings.append((node.lineno, f"Unsafe YAML Deserialization ({func_name})"))
 
         if func_name in {"numpy.load", "np.load"} and any(
             keyword.arg == "allow_pickle"
@@ -2735,50 +2859,50 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         ):
             self.ast_findings.append((
                 node.lineno,
-                "Güvensiz Deserialization (numpy.load allow_pickle=True)",
+                "Unsafe Deserialization (numpy.load allow_pickle=True)",
             ))
 
         if func_name in {"json.loads", "ujson.loads", "orjson.loads"} and node.args:
             if self._is_manual_jwt_payload(node.args[0]):
                 self.ast_findings.append((
                     node.lineno,
-                    "Doğrulanmamış JWT (Authorization token base64 ile çözülüp JSON olarak kullanılıyor)",
+                    "Unverified JWT (Authorization token is base64-decoded and used as JSON)",
                 ))
 
         if func_name in {"types.FunctionType", "FunctionType"} and node.args:
             if self._contains_compiled_code(node.args[0]):
                 self.ast_findings.append((
                     node.lineno,
-                    "Dinamik Kod Çalıştırma (compile çıktısı FunctionType ile çalıştırılıyor)",
+                    "Dynamic Code Execution (compile output is executed with FunctionType)",
                 ))
         if func_name in {"exec", "builtins.exec", "eval", "builtins.eval"} and node.args:
             if self._contains_compiled_code(node.args[0]):
                 self.ast_findings.append((
                     node.lineno,
-                    "Dinamik Kod Çalıştırma (compile çıktısı çalıştırılıyor)",
+                    "Dynamic Code Execution (compile output is executed)",
                 ))
 
         if func_name in {"random.randint", "random.choice", "random.random", "random.randrange", "random.getrandbits"}:
-            self.ast_findings.append((node.lineno, f"Zayıf Rastgelelik ({func_name} - Güvenlik Amaçlıysa Riskli)"))
+            self.ast_findings.append((node.lineno, f"Weak Randomness ({func_name} - risky for security purposes)"))
 
         if func_name == "tempfile.mktemp":
-            self.ast_findings.append((node.lineno, "Güvensiz Geçici Dosya (tempfile.mktemp)"))
+            self.ast_findings.append((node.lineno, "Insecure Temporary File (tempfile.mktemp)"))
 
         if func_name in {"ftplib.FTP", "telnetlib.Telnet"}:
-            self.ast_findings.append((node.lineno, f"Şifresiz Protokol Kullanımı ({func_name})"))
+            self.ast_findings.append((node.lineno, f"Unencrypted Protocol Usage ({func_name})"))
 
         if func_name == "os.chmod" and len(node.args) >= 2:
             mode = node.args[1]
             if isinstance(mode, ast.Constant) and isinstance(mode.value, int) and mode.value & 0o002:
-                self.ast_findings.append((node.lineno, "Tehlikeli Dosya İzni (herkes yazabilir)"))
+                self.ast_findings.append((node.lineno, "Dangerous File Permissions (world-writable)"))
 
         if isinstance(node.func, ast.Attribute) and node.func.attr == "extractall":
             if not any(kw.arg == "filter" for kw in node.keywords):
-                self.ast_findings.append((node.lineno, "Olası Zip/Tar Slip (extractall Doğrulamasız)"))
+                self.ast_findings.append((node.lineno, "Potential Zip/Tar Slip (extractall without validation)"))
 
         if func_name == "getattr" and len(node.args) >= 2:
             if not isinstance(node.args[1], ast.Constant):
-                self.ast_findings.append((node.lineno, "Gizlenmiş Dinamik Çağrı (Obfuscated getattr)"))
+                self.ast_findings.append((node.lineno, "Obfuscated Dynamic Call (obfuscated getattr)"))
 
         if func_name.startswith("subprocess."):
             for kw in node.keywords:
@@ -2794,7 +2918,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                             command_arg, "command"
                         ):
                             continue
-                        source_suffix = f"; kaynak satır {command_taint[0]}" if command_taint else ""
+                        source_suffix = f"; source line {command_taint[0]}" if command_taint else ""
                         self.ast_findings.append((
                             node.lineno,
                             f"Command Injection Riski ({func_name} shell=True{source_suffix})",
@@ -2834,7 +2958,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                         source_line = min(taint[0] for taint in command_taints)
                         self.ast_findings.append((
                             node.lineno,
-                            f"Command Injection Riski ({func_name} shell vector; kaynak satır {source_line})",
+                            f"Command Injection Risk ({func_name} shell vector; source line {source_line})",
                         ))
             elif is_shell_vector and argv is not None:
                 command_taints = self._taint_infos(argv, "command")
@@ -2843,7 +2967,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     source_line = min(taint[0] for taint in command_taints)
                     self.ast_findings.append((
                         node.lineno,
-                        f"Command Injection Riski ({func_name} shell vector; kaynak satır {source_line})",
+                        f"Command Injection Risk ({func_name} shell vector; source line {source_line})",
                     ))
 
         self.generic_visit(node)
@@ -3556,13 +3680,13 @@ def _cross_file_python_findings(
 
                     sink_relative = parsed[sink_path][1]
                     issue_names = {
-                        "sql": "SQL Injection Riski",
-                        "orm": "ORM Injection Riski",
-                        "command": "Command Injection Riski",
-                        "path": "Olası Path Traversal",
-                        "ssrf": "Olası SSRF",
-                        "code": "Tehlikeli Kod Çalıştırma Riski",
-                        "redirect": "Olası Open Redirect",
+                        "sql": "SQL Injection Risk",
+                        "orm": "ORM Injection Risk",
+                        "command": "Command Injection Risk",
+                        "path": "Potential Path Traversal",
+                        "ssrf": "Potential SSRF",
+                        "code": "Dangerous Code Execution Risk",
+                        "redirect": "Potential Open Redirect",
                     }
                     source_line, source_code = source
                     function_chain = [
@@ -3593,16 +3717,16 @@ def _cross_file_python_findings(
                         "line": call.lineno,
                         "is_binary": False,
                         "issue": (
-                            f"{issue_names[sink]} (Çapraz Dosya Veri Akışı: "
+                            f"{issue_names[sink]} (Cross-File Data Flow: "
                             f"{' -> '.join(chain_files)})"
                         ),
                         "code": call_code[:500],
                         "context": (
-                            "Çapraz dosya veri akışı:\n"
-                            f"Kaynak {caller_relative}:{source_line}: {source_code}\n"
-                            f"Çağrı {caller_relative}:{call.lineno}: {call_code}\n"
-                            f"Fonksiyon zinciri: {' -> '.join(chain_steps)}"
-                            f"\nHedef sink {sink_relative}:{sink_line}: {sink_code}"
+                            "Cross-file data flow:\n"
+                            f"Source {caller_relative}:{source_line}: {source_code}\n"
+                            f"Call {caller_relative}:{call.lineno}: {call_code}\n"
+                            f"Function chain: {' -> '.join(chain_steps)}"
+                            f"\nTarget sink {sink_relative}:{sink_line}: {sink_code}"
                         ),
                         "function_context": function_context[:1500],
                         "call_chain": chain,
@@ -3618,16 +3742,16 @@ def _class_attribute_taint_findings(
 ) -> list[dict]:
     findings = []
     issue_names = {
-        "sql": "SQL Injection Riski",
-        "orm": "ORM Injection Riski",
-        "command": "Command Injection Riski",
-        "path": "Olası Path Traversal",
-        "ssrf": "Olası SSRF",
-        "code": "Tehlikeli Kod Çalıştırma Riski",
-        "redirect": "Olası Open Redirect",
-        "ssti": "Olası SSTI",
-        "deserialize": "Güvensiz Deserialization",
-        "xml": "XXE Riski",
+        "sql": "SQL Injection Risk",
+        "orm": "ORM Injection Risk",
+        "command": "Command Injection Risk",
+        "path": "Potential Path Traversal",
+        "ssrf": "Potential SSRF",
+        "code": "Dangerous Code Execution Risk",
+        "redirect": "Potential Open Redirect",
+        "ssti": "Potential SSTI",
+        "deserialize": "Unsafe Deserialization",
+        "xml": "XXE Risk",
     }
 
     for path, (tree, relative_path) in parsed.items():
@@ -3786,15 +3910,15 @@ def _class_attribute_taint_findings(
                                     "line": call.lineno,
                                     "is_binary": False,
                                     "issue": (
-                                        f"{issue_names[sink]} (Sınıf İçi Veri Akışı: "
+                                        f"{issue_names[sink]} (Intra-Class Data Flow: "
                                         f"{class_node.name}.{setter_name} -> "
                                         f"{class_node.name}.{method.name})"
                                     ),
                                     "code": call_code[:500],
                                     "context": (
-                                        "Sınıf içi taint akışı:\n"
-                                        f"Kaynak {relative_path}:{source_line}: {source_code}\n"
-                                        f"Hedef sink {relative_path}:{call.lineno}: {call_code}"
+                                        "Intra-class taint flow:\n"
+                                        f"Source {relative_path}:{source_line}: {source_code}\n"
+                                        f"Target sink {relative_path}:{call.lineno}: {call_code}"
                                     ),
                                     "function_context": function_context[:1500],
                                     "call_chain": (
@@ -3825,8 +3949,8 @@ def _scan_javascript_into(lines: list[str], line_issues: dict[int, str]) -> None
                 and "__proto__" not in block
                 and "hasOwnProperty" not in block
             ):
-                line_issues[(lineno, 0, "Olası Prototype Pollution (Güvensiz Nesne Birleştirme)")] = (
-                    "Olası Prototype Pollution (Güvensiz Nesne Birleştirme)"
+                line_issues[(lineno, 0, "Potential Prototype Pollution (Unsafe Object Merge)")] = (
+                    "Potential Prototype Pollution (Unsafe Object Merge)"
                 )
 
         for rule_name, pattern in JS_PATTERNS.items():
@@ -3835,14 +3959,14 @@ def _scan_javascript_into(lines: list[str], line_issues: dict[int, str]) -> None
 
 
 def _scan_javascript(lines: list[str]) -> dict[int, str]:
-    """JavaScript / Node.js dosyalarındaki zafiyet kalıplarını tarar."""
+    """Scan JavaScript / Node.js files for vulnerability patterns."""
     line_issues: dict[int, str] = {}
     _scan_javascript_into(lines, line_issues)
     return line_issues
 
 
 # ---------------------------------------------------------------------------
-# C / C++ bellek hatası sezgiseli (use-after-free, double free)
+# C / C++ memory error heuristics (use-after-free, double free)
 # ---------------------------------------------------------------------------
 def _scan_c_memory(lines: list[str], line_issues: dict[int, str]) -> None:
     freed: dict[str, int] = {}
@@ -3852,10 +3976,10 @@ def _scan_c_memory(lines: list[str], line_issues: dict[int, str]) -> None:
         if _is_comment(stripped, ".c"):
             continue
         for pattern, issue in (
-            (r"\bstrcpy\s*\(", "C Buffer Overflow Riski (strcpy)"),
-            (r"\bsprintf\s*\(", "C Buffer Overflow Riski (sprintf)"),
-            (r"\bgets\s*\(", "C Buffer Overflow Riski (gets)"),
-            (r"\bpopen\s*\(", "C Komut Çalıştırma Riski (popen)"),
+            (r"\bstrcpy\s*\(", "C Buffer Overflow Risk (strcpy)"),
+            (r"\bsprintf\s*\(", "C Buffer Overflow Risk (sprintf)"),
+            (r"\bgets\s*\(", "C Buffer Overflow Risk (gets)"),
+            (r"\bpopen\s*\(", "C Command Execution Risk (popen)"),
         ):
             for match in re.finditer(pattern, line):
                 line_issues[(lineno, match.start(), issue)] = issue
@@ -3869,13 +3993,13 @@ def _scan_c_memory(lines: list[str], line_issues: dict[int, str]) -> None:
         if m_free:
             var = m_free.group(1)
             if var in freed:
-                line_issues[lineno] = "Double Free (Aynı İşaretçi İki Kez Serbest Bırakılıyor)"
+                line_issues[lineno] = "Double Free (Pointer Freed Twice)"
             else:
                 freed[var] = lineno
             continue
         for var in list(freed):
             if re.search(r"\b" + re.escape(var) + r"\b", line):
-                line_issues.setdefault(lineno, "Use-After-Free (Serbest Bırakılan İşaretçi Kullanılıyor)")
+                line_issues.setdefault(lineno, "Use-After-Free (Freed Pointer Is Used)")
                 del freed[var]
                 break
 
@@ -3930,7 +4054,7 @@ def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
             _add_iac_finding(
                 line_issues,
                 lineno,
-                "Dockerfile: curl/wget çıktısı doğrudan shell'e aktarılıyor",
+                "Dockerfile: curl/wget output is piped directly to a shell",
             )
 
     for lineno, line in enumerate(lines, start=1):
@@ -3945,7 +4069,7 @@ def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
             user_seen = True
             user = user_match.group(1).lower()
             if user.split(":", 1)[0] in {"root", "0"}:
-                _add_iac_finding(line_issues, lineno, "Dockerfile: root kullanıcısıyla çalıştırılıyor")
+                _add_iac_finding(line_issues, lineno, "Dockerfile: running as the root user")
 
         from_match = re.match(
             r"(?i)^FROM\s+(?:--platform=\S+\s+)?(\S+)",
@@ -3962,7 +4086,7 @@ def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
                 _add_iac_finding(
                     line_issues,
                     lineno,
-                    "Dockerfile: etiketsiz veya kontrolsüz :latest temel imajı kullanılıyor",
+                    "Dockerfile: untagged or uncontrolled :latest base image",
                 )
 
         copy_match = re.match(r"(?i)^(?:COPY|ADD)\s+(.+)$", stripped)
@@ -3976,7 +4100,7 @@ def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
             _add_iac_finding(
                 line_issues,
                 lineno,
-                "Dockerfile: gizli anahtar veya ortam dosyası imaja kopyalanıyor",
+                "Dockerfile: secret or environment file is copied into the image",
             )
 
         secret_directive = re.match(r"(?i)^(?:ENV|ARG)\s+(.+)$", stripped)
@@ -3984,7 +4108,7 @@ def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
             _add_iac_finding(
                 line_issues,
                 lineno,
-                "Dockerfile: ENV/ARG içinde sabit gizli bilgi",
+                "Dockerfile: hardcoded secret in ENV/ARG",
             )
 
         if logical_run:
@@ -4002,7 +4126,7 @@ def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
         _add_iac_finding(
             line_issues,
             first_instruction_line or 1,
-            "Dockerfile: USER yönergesi yok; varsayılan kullanıcı root",
+            "Dockerfile: no USER directive; the default user is root",
         )
 
 
@@ -4082,7 +4206,7 @@ def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
                     _add_iac_finding(
                         line_issues,
                         lineno,
-                        "Docker Compose: veritabanı/önbellek portu tüm arayüzlere açılıyor",
+                        "Docker Compose: database/cache port is exposed on all interfaces",
                     )
 
         if re.match(r"(?i)^privileged\s*:\s*['\"]?true\b", item):
@@ -4098,7 +4222,7 @@ def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
             _add_iac_finding(
                 line_issues,
                 lineno,
-                "Docker Compose: veritabanı/önbellek portu tüm arayüzlere açılıyor",
+                "Docker Compose: database/cache port is exposed on all interfaces",
             )
         if key_match and key_match.group(1).lower() == "volumes":
             volumes_indent = indent
@@ -4108,7 +4232,7 @@ def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
                 _add_iac_finding(
                     line_issues,
                     lineno,
-                    "Docker Compose: environment içinde düz metin gizli bilgi",
+                    "Docker Compose: hardcoded secret in environment",
                 )
 
         in_volumes = volumes_indent is not None and indent > volumes_indent
@@ -4123,7 +4247,7 @@ def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
                 _add_iac_finding(
                     line_issues,
                     lineno,
-                    "Docker Compose: hassas host dizini veya Docker socket'i bağlanmış",
+                    "Docker Compose: sensitive host directory or Docker socket is mounted",
                 )
 
         in_environment = environment_indent is not None and indent > environment_indent
@@ -4131,7 +4255,7 @@ def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
             _add_iac_finding(
                 line_issues,
                 lineno,
-                "Docker Compose: environment içinde düz metin gizli bilgi",
+                "Docker Compose: hardcoded secret in environment",
             )
 
 
@@ -4269,16 +4393,16 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
         if is_js:
             if re.search(r"(?:^|\.)(?:eval|Function|exec|execSync|runInNewContext)$", effective_callee):
                 if is_tainted:
-                    issue = "Kod Çalıştırma Riski (Tree-sitter Taint Akışı)"
+                    issue = "Code Execution Risk (Tree-sitter Taint Flow)"
             elif re.search(r"(?:^|\.)query$", effective_callee) and is_tainted:
-                issue = "SQL Injection (Tree-sitter Taint Akışı)"
+                issue = "SQL Injection (Tree-sitter Taint Flow)"
         elif is_php:
             if re.search(r"(?:^|::|->)(?:system|exec|shell_exec|passthru|unserialize)$", effective_callee):
                 if is_tainted or effective_callee.endswith("unserialize"):
-                    issue = "Tehlikeli Kod / Komut Çalıştırma (Tree-sitter Taint Akışı)"
+                    issue = "Dangerous Code / Command Execution (Tree-sitter Taint Flow)"
         elif is_c and re.search(r"(?:^|\.)(?:strcpy|sprintf|gets|popen)$", effective_callee):
             if is_tainted or effective_callee.endswith(".gets") or effective_callee == "gets":
-                issue = "C Güvensiz Sink (Tree-sitter Taint Akışı)"
+                issue = "Unsafe C Sink (Tree-sitter Taint Flow)"
 
         if issue:
             row, column = node.start_point
@@ -4299,7 +4423,7 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
                 references_variable(expression, name) for name in tainted
             ):
                 row, column = node.start_point
-                issue = "XSS (Tree-sitter Taint Akışı: innerHTML)"
+                issue = "XSS (Tree-sitter Taint Flow: innerHTML)"
                 findings[(row + 1, column, issue)] = issue
 
     return findings
@@ -4337,14 +4461,14 @@ def _remove_sanitized_javascript_xss_findings(
 
 
 # ---------------------------------------------------------------------------
-# Metin dosyaları için birleşik tarayıcı
+# Combined scanner for text files
 # ---------------------------------------------------------------------------
 def _scan_text_content(
     content: str,
     ext: str,
     filename: str | None = None,
 ) -> tuple[dict[int, str], bool]:
-    """Dönüş: (satır -> bulgu adı, ayrıştırma başarılı mı)."""
+    """Return (line -> finding name, whether parsing succeeded)."""
     lines = content.splitlines()
     line_issues: dict[int, str] = {}
     parse_ok = True
@@ -4353,15 +4477,15 @@ def _scan_text_content(
     if ext == ".py":
         obfuscation_rules = (
             (
-                "Gizlenmiş Dinamik Çağrı (String Birleştirmeli eval)",
+                "Obfuscated Dynamic Call (eval assembled from strings)",
                 re.compile(r"""(?:"ev"\s*\+\s*"al"|'ev'\s*\+\s*'al')"""),
             ),
             (
-                "Gizlenmiş Dinamik Çağrı (Obfuscated eval)",
+                "Obfuscated Dynamic Call (obfuscated eval)",
                 re.compile(r"""(?:__builtins__|builtins)\s*\[[^\]]+\]|\bgetattr\s*\([^,]+,\s*["'][^"']*(?:ev|al)[^"']*["']"""),
             ),
             (
-                "Kod Çalıştırma Riski (Base64 Çözümleme Sonrası Sink)",
+                "Code Execution Risk (Sink after Base64 decoding)",
                 re.compile(r"""(?:base64\.b64decode|b64decode|atob)\s*\([\s\S]{0,500}?\b(?:eval|exec|os\.system|subprocess\.)\s*\("""),
             ),
         )
@@ -4400,7 +4524,7 @@ def _scan_text_content(
                 parse_ok
                 and (
                     "SQL Injection" in r[0]
-                    or r[0] == "Tehlikeli Kod / Komut Çalıştırma"
+                    or r[0] == "Dangerous Code / Command Execution"
                 )
             )
         ]
@@ -4427,7 +4551,7 @@ def _scan_text_content(
             sink_offset = match.start("sink")
             lineno = content.count("\n", 0, sink_offset) + 1
             column = sink_offset - content.rfind("\n", 0, sink_offset) - 1
-            issue = "Kod Çalıştırma Riski (Base64 Çözümleme Sonrası Sink)"
+            issue = "Code Execution Risk (Sink after Base64 decoding)"
             line_issues[(lineno, column, issue)] = issue
 
     if ext == ".py":
@@ -4438,7 +4562,7 @@ def _scan_text_content(
             sink_offset = match.start("sink")
             lineno = content.count("\n", 0, sink_offset) + 1
             column = sink_offset - content.rfind("\n", 0, sink_offset) - 1
-            issue = "Kod Çalıştırma Riski (Base64 Çözümleme Sonrası Sink)"
+            issue = "Code Execution Risk (Sink after Base64 decoding)"
             line_issues[(lineno, column, issue)] = issue
 
     if (
@@ -4486,15 +4610,15 @@ def _check_elf_hardening(data: bytes) -> list[str]:
 
     issues = []
     if e_type == 2:
-        issues.append("PIE kapalı (ET_EXEC): ASLR etkisiz, sabit yükleme adresi")
+        issues.append("PIE disabled (ET_EXEC): ASLR is ineffective; the load address is fixed")
     if nx is False:
-        issues.append("Stack çalıştırılabilir (NX/DEP yok)")
+        issues.append("Stack is executable (NX/DEP is missing)")
     elif nx is None:
-        issues.append("PT_GNU_STACK başlığı yok (stack çalıştırılabilir kabul edilir)")
+        issues.append("PT_GNU_STACK header is missing (stack is treated as executable)")
     if not has_relro:
-        issues.append("RELRO yok (GOT üzerine yazma saldırısına açık)")
+        issues.append("RELRO is missing (vulnerable to GOT overwrite attacks)")
     if b"__stack_chk_fail" not in data:
-        issues.append("Stack canary yok (stack buffer overflow tespiti yok)")
+        issues.append("Stack canary is missing (stack buffer overflows are not detected)")
     return issues
 
 
@@ -4515,13 +4639,13 @@ def _check_pe_hardening(data: bytes) -> list[str]:
 
     issues = []
     if not chars & 0x0040:
-        issues.append("ASLR kapalı (DYNAMIC_BASE yok)")
+        issues.append("ASLR is disabled (DYNAMIC_BASE is missing)")
     if not chars & 0x0100:
-        issues.append("DEP/NX kapalı (NX_COMPAT yok)")
+        issues.append("DEP/NX is disabled (NX_COMPAT is missing)")
     if magic == 0x20B and not chars & 0x0020:
-        issues.append("64-bit yüksek entropili ASLR kapalı (HIGH_ENTROPY_VA yok)")
+        issues.append("64-bit high-entropy ASLR is disabled (HIGH_ENTROPY_VA is missing)")
     if not chars & 0x4000:
-        issues.append("Control Flow Guard kapalı (GUARD_CF yok)")
+        issues.append("Control Flow Guard is disabled (GUARD_CF is missing)")
     return issues
 
 
@@ -4550,34 +4674,34 @@ def _scan_binary_file(file_path: Path, rel_path: str) -> list[dict]:
 
     if entropy >= 7.2:
         sample = "\n".join(strings[:15])
-        add(0, f"Yüksek Entropili Binary ({entropy:.2f}/8.0 - Paketlenmiş/Şifrelenmiş Zararlı Şüphesi)",
+        add(0, f"High-Entropy Binary ({entropy:.2f}/8.0 - Possible Packed/Encrypted Malware)",
             f"Entropy={entropy:.2f}",
-            f"Dosya Boyutu: {len(data)} byte | Entropi: {entropy:.2f}\nÖrnek Strings:\n{sample}")
+            f"File size: {len(data)} bytes | Entropy: {entropy:.2f}\nExample strings:\n{sample}")
 
     if b"UPX!" in data:
-        add(0, "Paketlenmiş Binary (UPX İmzası)", "UPX!",
-            "Binary UPX ile paketlenmiş. Gerçek içerik gizlenmiş olabilir; açıp (upx -d) yeniden tarayın.")
+        add(0, "Packed Binary (UPX Signature)", "UPX!",
+            "Binary is packed with UPX. Its actual content may be concealed; unpack it (upx -d) and scan again.")
 
-    # Biçime göre sertleştirme kontrolleri
+    # Apply hardening checks based on file format.
     hardening = _check_elf_hardening(data) or _check_pe_hardening(data)
     if hardening:
         kind = "ELF" if data[:4] == b"\x7fELF" else "PE"
-        add(0, f"[{kind}] Güvenlik Sertleştirmesi Eksik ({len(hardening)} madde)",
+        add(0, f"[{kind}] Missing Security Hardening ({len(hardening)} checks)",
             "; ".join(hardening),
-            f"Dosya: {rel_path}\nEksik koruma önlemleri:\n- " + "\n- ".join(hardening))
+            f"File: {rel_path}\nMissing protections:\n- " + "\n- ".join(hardening))
 
-    # İçe aktarılan tehlikeli fonksiyonlar
+    # Imported dangerous functions.
     for label, pattern in (
-        ("Güvensiz Bellek Fonksiyonu İçe Aktarılıyor (buffer overflow riski)", UNSAFE_C_IMPORTS),
-        ("Komut Çalıştırma Fonksiyonu İçe Aktarılıyor (command injection riski)", CMD_IMPORTS),
-        ("Zayıf Kriptografi / Rastgelelik Fonksiyonu İçe Aktarılıyor", WEAK_CRYPTO_IMPORTS),
+        ("Insecure Memory Function Imported (buffer overflow risk)", UNSAFE_C_IMPORTS),
+        ("Command Execution Function Imported (command injection risk)", CMD_IMPORTS),
+        ("Weak Cryptography / Randomness Function Imported", WEAK_CRYPTO_IMPORTS),
     ):
         names = sorted({m.decode("ascii", errors="ignore") for m in pattern.findall(data)})
         if names:
             add(0, f"[Binary Import] {label}", ", ".join(names),
-                f"Tespit edilen semboller: {', '.join(names)}\nÖrnek Strings:\n" + "\n".join(strings[:15]))
+                f"Detected symbols: {', '.join(names)}\nExample strings:\n" + "\n".join(strings[:15]))
 
-    # String tabanlı kurallar
+    # String-based rules.
     string_rules = {**STATIC_PATTERNS, **BINARY_PATTERNS}
     rule_counts: dict[str, int] = {}
     for idx, s in enumerate(strings):
@@ -4629,7 +4753,7 @@ def _scan_apk_file(file_path: Path, rel_path: str) -> list[dict]:
                 any(info.file_size > MAX_APK_ENTRY_BYTES for info in relevant_entries)
                 or expanded_size > MAX_APK_UNCOMPRESSED_BYTES
             ):
-                SCAN_STATS["skipped_large"].append(f"{rel_path} (APK açılmış içerik limiti)")
+                SCAN_STATS["skipped_large"].append(f"{rel_path} (APK expanded content limit)")
                 return findings
 
             if manifest:
@@ -4646,12 +4770,12 @@ def _scan_apk_file(file_path: Path, rel_path: str) -> list[dict]:
                         "abs_path": str(file_path),
                         "line": 1,
                         "is_binary": True,
-                        "issue": f"[APK İzin Analizi] Kritik Android İzinleri ({len(perm_list)} adet)",
+                        "issue": f"[APK Permission Analysis] Critical Android Permissions ({len(perm_list)})",
                         "code": ", ".join(perm_list),
                         "context": (
-                            f"Paket: {rel_path}\n"
-                            f"Tespit Edilen Tehlikeli İzinler: {', '.join(perm_list)}\n"
-                            f"Manifest Örnek Metinler:\n" + "\n".join(manifest_strings[:20])
+                            f"Package: {rel_path}\n"
+                            f"Detected dangerous permissions: {', '.join(perm_list)}\n"
+                            f"Manifest sample strings:\n" + "\n".join(manifest_strings[:20])
                         ),
                     })
 
@@ -4744,13 +4868,13 @@ def _enclosing_function_context(content: str, lineno: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Ana tarama fonksiyonu
+# Main scanning function.
 # ---------------------------------------------------------------------------
 def scan_directory(target_path: str) -> list[dict]:
-    """Verilen dizindeki metin, kod, binary ve APK dosyaları hibrit tarayıp şüpheli bulguları listeler.
+    """Scan text, code, binary, and APK files in a directory and return suspicious findings.
 
-    Not: Bulgu çıkmaması 'temiz' demek değildir. Taranan / taranamayan dosya
-    türleri için get_scan_stats() sonucuna bakın.
+    Note: No findings does not mean the target is clean. Check get_scan_stats()
+    for scanned and skipped file types.
     """
     root = Path(target_path).resolve()
     findings: list[dict] = []
@@ -4767,7 +4891,7 @@ def scan_directory(target_path: str) -> list[dict]:
     })
 
     if not root.exists():
-        raise FileNotFoundError(f"Hedef yol bulunamadı: {root}")
+        raise FileNotFoundError(f"Target path not found: {root}")
 
     files = [root] if root.is_file() else root.rglob("*")
     scan_test_root = root.is_dir() and root.name in DEFAULT_EXCLUDED_TEST_DIRS
@@ -4876,7 +5000,7 @@ def scan_directory(target_path: str) -> list[dict]:
             continue
 
         if ext not in IGNORED_NON_CODE:
-            key = ext or "(uzantısız)"
+            key = ext or "(no extension)"
             SCAN_STATS["unsupported"][key] = SCAN_STATS["unsupported"].get(key, 0) + 1
 
     findings.extend(_cross_file_python_findings(root if root.is_dir() else root.parent, python_sources))

@@ -117,7 +117,7 @@ def test_wildcard_cors_uses_standardized_issue_title(tmp_path):
 
     findings = scan_directory(str(target))
 
-    assert any(item["issue"] == "Güvensiz CORS Yapılandırması" for item in findings)
+    assert any(item["issue"] == "Unsafe CORS Configuration" for item in findings)
 
 
 @pytest.mark.parametrize(
@@ -154,7 +154,7 @@ def test_ai_validator_rejects_unsafe_patch_patterns(
 
 def test_ai_policy_marks_rce_and_sqli_critical_and_normalizes_cors():
     assert ai_engine._apply_finding_policy(
-        {"issue": "SQL Injection Riski"},
+        {"issue": "SQL Injection Risk (Dynamic Query)"},
         {"is_vulnerable": True, "severity": "HIGH"},
     )["severity"] == "CRITICAL"
     assert ai_engine._apply_finding_policy(
@@ -162,9 +162,10 @@ def test_ai_policy_marks_rce_and_sqli_critical_and_normalizes_cors():
         {"is_vulnerable": True, "severity": "HIGH"},
     )["severity"] == "CRITICAL"
     assert ai_engine._apply_finding_policy(
-        {"issue": "Güvensiz CORS Yapılandırması"},
+        {"issue": "Unsafe CORS Configuration"},
         {"is_vulnerable": True, "severity": "MEDIUM"},
-    )["title"] == "Güvensiz CORS Yapılandırması"
+        lang="Python",
+    )["title"] == "Unsafe CORS Configuration"
 
 
 def test_ai_validator_accepts_resolved_path_fix_with_basename_guard():
@@ -215,6 +216,25 @@ def test_ai_validator_rejects_resolve_before_joining_user_path():
 
     assert result is None
     assert "Path Traversal" in feedback
+
+
+def test_ai_validator_defaults_to_python_path_validation():
+    raw = json.dumps({
+        "is_vulnerable": True,
+        "severity": "HIGH",
+        "explanation": "Validate the path",
+        "vulnerable_code": "open(user_path)",
+        "fixed_code": "target_path = Path(base) / Path(user_path).name",
+    })
+
+    result, feedback = ai_engine._validate_with_feedback(
+        raw,
+        "open(user_path)",
+        issue="Path Traversal",
+    )
+
+    assert result is None
+    assert ".resolve()" in feedback
 
 
 def test_ai_validator_cleans_line_numbers_and_duplicate_imports():
@@ -333,7 +353,7 @@ def test_cross_file_user_input_reaches_imported_sql_sink(tmp_path):
 
     cross_file = next(
         item for item in findings
-        if "Çapraz Dosya Veri Akışı" in item["issue"]
+        if "Cross-File Data Flow" in item["issue"]
     )
     assert cross_file["file"] == "api_handler.py -> db_service.py"
     assert "api_handler.py:3" in cross_file["context"]
@@ -356,7 +376,7 @@ def test_cross_file_module_qualified_call_is_followed(tmp_path):
 
     findings = scan_directory(str(tmp_path))
 
-    assert any("Çapraz Dosya Veri Akışı" in item["issue"] for item in findings)
+    assert any("Cross-File Data Flow" in item["issue"] for item in findings)
 
 
 def test_external_id_mutation_without_authorization_flags_possible_idor(tmp_path):
@@ -368,7 +388,10 @@ def test_external_id_mutation_without_authorization_flags_possible_idor(tmp_path
 
     findings = scan_directory(str(target))
 
-    assert any(item["issue"] == "Olası Eksik Yetki / IDOR Kontrolü" for item in findings)
+    assert any(
+        item["issue"] == "Potential Missing Authorization / IDOR Check"
+        for item in findings
+    )
 
 
 def test_id_mutation_with_authorization_context_is_not_flagged(tmp_path):
@@ -382,7 +405,10 @@ def test_id_mutation_with_authorization_context_is_not_flagged(tmp_path):
 
     findings = scan_directory(str(target))
 
-    assert not any("Eksik Yetki / IDOR" in item["issue"] for item in findings)
+    assert not any(
+        "Potential Missing Authorization / IDOR Check" in item["issue"]
+        for item in findings
+    )
 
 
 def test_minified_javascript_reports_distinct_findings_on_one_line(tmp_path):
@@ -422,7 +448,7 @@ def test_ai_patch_cleanup_strips_git_diff_prefixes():
 
 def test_standalone_md5_or_sha1_findings_are_medium():
     result = ai_engine._apply_finding_policy(
-        {"issue": "Zayıf Kriptografik Hash (hashlib.md5)"},
+        {"issue": "Weak Cryptographic Hash (hashlib.md5)"},
         {"is_vulnerable": True, "severity": "HIGH"},
     )
 
@@ -452,7 +478,7 @@ def test_path_traversal_finding_survives_rejected_ai_patch(monkeypatch):
             "    raise ValueError('outside base')"
         ),
     })
-    monkeypatch.setattr(ai_engine, "_local_config", lambda: {"model": "test"})
+    monkeypatch.setattr(ai_engine, "_local_config", lambda lang="en": {"model": "test"})
     monkeypatch.setattr(
         ai_engine,
         "_completion_requester",
@@ -463,8 +489,8 @@ def test_path_traversal_finding_survives_rejected_ai_patch(monkeypatch):
 
     assert verdict is not None
     assert verdict["is_vulnerable"] is True
-    assert "Path Traversal" in verdict["fixed_code"]
-    assert "otomatik uygulamayın" in verdict["fixed_code"]
+    assert verdict["fixed_code"].startswith("Patch validation failed:")
+    assert "verify containment" in verdict["fixed_code"]
 
 
 def test_batch_keeps_path_traversal_finding_when_fix_is_rejected(monkeypatch):
@@ -499,8 +525,11 @@ def test_batch_keeps_path_traversal_finding_when_fix_is_rejected(monkeypatch):
 
     assert verdicts[0] is not None
     assert verdicts[0]["is_vulnerable"] is True
-    assert "Path Traversal" in verdicts[0]["fixed_code"]
-    assert "otomatik uygulanabilir yama üretilmedi" in verdicts[0]["explanation"]
+    assert verdicts[0]["fixed_code"].startswith("Patch validation failed:")
+    assert (
+        "proposed patch was rejected by safety checks"
+        in verdicts[0]["explanation"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -555,11 +584,11 @@ def test_dynamic_template_content_is_ssti(tmp_path, template_source, template_ca
 @pytest.mark.parametrize(
     ("source", "expected_issue"),
     [
-        ("import pickle\npickle.loads(data)\n", "Güvensiz Deserialization"),
-        ("import yaml\nyaml.load(data)\n", "Güvensiz YAML"),
+        ("import pickle\npickle.loads(data)\n", "Unsafe Deserialization"),
+        ("import yaml\nyaml.load(data)\n", "Unsafe YAML Deserialization"),
         (
             "import xml.etree.ElementTree as ET\nET.fromstring(data)\n",
-            "XXE Riski",
+            "XXE Risk",
         ),
     ],
 )
@@ -596,20 +625,20 @@ def test_unsafe_deserialization_and_xml_parsers_are_reported(
             "from markupsafe import escape\n"
             "def render(request):\n"
             "    mark_safe(escape(request.args.get('html')))\n",
-            "Olası XSS",
+            "Potential XSS",
         ),
         (
             "import html\n"
             "def render(request):\n"
             "    mark_safe(html.escape(request.args.get('html')))\n",
-            "Olası XSS",
+            "Potential XSS",
         ),
         (
             "import bleach\n"
             "def render(request):\n"
             "    safe_html = bleach.clean(request.args.get('html'))\n"
             "    mark_safe(safe_html)\n",
-            "Olası XSS",
+            "Potential XSS",
         ),
     ],
 )
@@ -636,7 +665,7 @@ def test_defusedxml_parser_does_not_trigger_standard_xml_finding(tmp_path):
 
     findings = scan_directory(str(target))
 
-    assert not any("XXE Riski" in item["issue"] for item in findings)
+    assert not any("XXE Risk" in item["issue"] for item in findings)
 
 
 def test_class_attribute_taint_reaches_sink_in_another_method(tmp_path):
@@ -652,8 +681,8 @@ def test_class_attribute_taint_reaches_sink_in_another_method(tmp_path):
     findings = scan_directory(str(target))
 
     assert any(
-        "Sınıf İçi Veri Akışı" in item["issue"]
-        and "SQL Injection" in item["issue"]
+        "Intra-Class Data Flow" in item["issue"]
+        and "SQL Injection Risk" in item["issue"]
         for item in findings
     )
 
@@ -695,7 +724,7 @@ def test_three_file_taint_chain_includes_full_function_path(tmp_path):
 
     chain_finding = next(
         item for item in findings
-        if "Çapraz Dosya Veri Akışı" in item["issue"]
+        if "Cross-File Data Flow" in item["issue"]
         and item["file"] == "a.py -> c.py"
     )
     assert "a.py:handler -> b.py:service -> c.py:repository" in chain_finding["call_chain"]
@@ -704,9 +733,9 @@ def test_three_file_taint_chain_includes_full_function_path(tmp_path):
 
 def test_ai_policy_marks_pickle_ssti_and_orm_critical():
     for issue in (
-        "Güvensiz Deserialization (pickle.loads)",
-        "Olası SSTI (render_template_string)",
-        "ORM Injection Riski (Dinamik SQL)",
+        "Unsafe Deserialization (pickle.loads)",
+        "Potential SSTI / XSS (dynamic render_template_string)",
+        "ORM Injection Risk (Interprocedural Taint Flow: query)",
     ):
         verdict = ai_engine._apply_finding_policy(
             {"issue": issue},
@@ -721,12 +750,12 @@ def test_ai_policy_marks_pickle_ssti_and_orm_critical():
         (
             "route.js",
             "const q = req.query.id;\ndb.query(q);\n",
-            "SQL Injection (Tree-sitter Taint Akışı)",
+            "SQL Injection (Tree-sitter Taint Flow)",
         ),
         (
             "route.php",
             "<?php\n$cmd = $_GET['cmd'];\nsystem($cmd);\n",
-            "Tree-sitter Taint Akışı",
+            "Dangerous Code / Command Execution (Tree-sitter Taint Flow)",
         ),
         (
             "route.c",
@@ -734,7 +763,7 @@ def test_ai_policy_marks_pickle_ssti_and_orm_critical():
             "  char *cmd = argv[1];\n"
             "  popen(cmd, \"r\");\n"
             "}\n",
-            "Tree-sitter Taint Akışı",
+            "Unsafe C Sink (Tree-sitter Taint Flow)",
         ),
     ],
 )
@@ -760,7 +789,7 @@ def test_tree_sitter_tracks_eval_alias_and_respects_html_sanitizer(tmp_path):
 
     findings = scan_directory(str(target))
 
-    assert any("Tree-sitter Taint Akışı" in item["issue"] for item in findings)
+    assert any("Tree-sitter Taint Flow" in item["issue"] for item in findings)
     assert not any("innerHTML" in item["issue"] for item in findings)
 
 
@@ -788,12 +817,12 @@ def test_dockerfile_and_compose_security_rules_are_reported(tmp_path):
     findings = scan_directory(str(tmp_path))
     issues = [item["issue"] for item in findings]
 
-    assert any("USER yönergesi yok" not in issue and "root" in issue.lower() for issue in issues)
+    assert any("no USER directive" not in issue and "root" in issue.lower() for issue in issues)
     assert any("latest" in issue for issue in issues)
-    assert any("gizli anahtar veya ortam dosyası" in issue for issue in issues)
+    assert any("secret or environment file" in issue for issue in issues)
     assert any("privileged: true" in issue for issue in issues)
-    assert any("portu tüm arayüzlere" in issue for issue in issues)
-    assert any("düz metin gizli bilgi" in issue for issue in issues)
+    assert any("port is exposed on all interfaces" in issue for issue in issues)
+    assert any("hardcoded secret in environment" in issue for issue in issues)
 
 
 def test_dockerfile_ignores_digest_pins_and_env_example(tmp_path):
@@ -805,8 +834,11 @@ def test_dockerfile_ignores_digest_pins_and_env_example(tmp_path):
 
     findings = scan_directory(str(target))
 
-    assert not any("etiketsiz veya kontrolsüz" in item["issue"] for item in findings)
-    assert not any("gizli anahtar veya ortam dosyası" in item["issue"] for item in findings)
+    assert not any("untagged or uncontrolled :latest base image" in item["issue"] for item in findings)
+    assert not any(
+        "secret or environment file is copied into the image" in item["issue"]
+        for item in findings
+    )
 
 
 def test_diff_scan_only_scans_changed_lines(tmp_path, monkeypatch):
@@ -878,7 +910,7 @@ def test_hashlib_new_resolves_folded_weak_hash_names(tmp_path, expression):
         "hashlib.new(algorithm)\n"
     )
     findings = scan_directory(str(target))
-    assert any("Zayıf Kriptografik Hash" in item["issue"] for item in findings)
+    assert any("Weak Cryptographic Hash" in item["issue"] for item in findings)
 
 
 @pytest.mark.parametrize(
@@ -893,7 +925,7 @@ def test_app_run_expanded_static_options_are_checked(tmp_path, source):
     target = tmp_path / "server.py"
     target.write_text(source)
     findings = scan_directory(str(target))
-    assert any("Güvensiz Sunucu Yapılandırması" in item["issue"] for item in findings)
+    assert any("Unsafe Server Configuration" in item["issue"] for item in findings)
 
 
 @pytest.mark.parametrize(
@@ -942,7 +974,7 @@ def test_compiled_untrusted_code_execution_is_detected(tmp_path, source):
     target = tmp_path / "compile_exec.py"
     target.write_text(source)
     findings = scan_directory(str(target))
-    assert any("compile çıktısı" in item["issue"] for item in findings)
+    assert any("compile output is executed" in item["issue"] for item in findings)
 
 
 def test_manual_authorization_jwt_decode_is_detected_without_jwt_library(tmp_path):
@@ -955,7 +987,7 @@ def test_manual_authorization_jwt_decode_is_detected_without_jwt_library(tmp_pat
         "    return json.loads(payload)\n"
     )
     findings = scan_directory(str(target))
-    assert any("Doğrulanmamış JWT" in item["issue"] for item in findings)
+    assert any("Unverified JWT" in item["issue"] for item in findings)
 
 
 @pytest.mark.parametrize(
@@ -1021,7 +1053,7 @@ def test_safe_indirect_python_patterns_are_not_reported(tmp_path, source):
     target.write_text(source)
     findings = scan_directory(str(target))
     issues = "\n".join(item["issue"] for item in findings)
-    assert "Zayıf Kriptografik Hash" not in issues
+    assert "Weak Cryptographic Hash" not in issues
     assert "SQL Injection" not in issues
     assert "YAML Deserialization" not in issues
     assert "Command Injection" not in issues
