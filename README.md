@@ -21,10 +21,12 @@ curl -fsSL [https://raw.githubusercontent.com/omeryigithardal53/secguard/main/in
 
 Once installed, open a new terminal or run `source ~/.zshrc` (`source ~/.bashrc` for Bash).
 
-### Option 2: Direct GitHub Install via `pipx`
+### Option 2: Install via `pip` or `pipx` (PyPI)
 
 ```bash
-pipx install git+[https://github.com/omeryigithardal53/secguard.git](https://github.com/omeryigithardal53/secguard.git)
+pip install secguard-cli
+# or
+pipx install secguard-cli
 ```
 
 ### Option 3: Developer Install (From Source)
