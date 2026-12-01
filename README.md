@@ -1,72 +1,110 @@
-# SecGuard — AI-Assisted SAST CLI Tool
+# SecGuard
 
-**SecGuard** is a command-line Static Application Security Testing (SAST) tool that scans source code and configuration files prior to production deployment to detect security vulnerabilities, filter out false positives, and generate validated remediation patches.
+SecGuard, kaynak kodu ve altyapı yapılandırmalarını güvenlik açıklarına karşı tarayan, AI destekli bir SAST aracıdır. Statik tarama aday bulguları belirler; isteğe bağlı AI triyajı bunları doğrular, yanlış pozitifleri ayıklar ve güvenli düzeltme önerileri üretir.
 
-## Key Features
+## Öne çıkan özellikler
 
-- **Multi-Language Static Analysis:** Detects 15+ OWASP Top 10 vulnerability categories (SQLi, Command Injection, SSTI, Path Traversal, SSRF, XXE, Insecure Deserialization, Hardcoded Secrets, etc.) across Python, JavaScript/TypeScript, PHP, C, and Dockerfile targets.
-- **Advanced Python AST & Data-Flow Analysis:** Resolves obfuscated calls via constant folding, dictionary/variable unpacking (`**kwargs`), and cross-file/intra-class taint tracking while distinguishing safe sanitization patterns.
-- **Batch LLM Triage & Automatic Failover:** Groups findings per file into single batch requests and automatically fails over to fallback models or local **Ollama** instances when Groq API rate limits are reached.
-- **Validated Auto-Patching & Rollback:** Applies verified security patches bottom-up in a single pass and automatically rolls back changes if syntax or test validation fails.
-- **DevSecOps & CI/CD Integration:** Includes Git commit history secret scanning, `--fail-on` severity threshold gating, dependency vulnerability auditing, and GitHub Security-compatible **SARIF v2.1.0** reporting.
+### Çok dilli statik analiz ve taint takibi
 
-## Installation
+- **Python:** AST tabanlı analiz; dosyalar arası veri akışı, sınıf öznitelikleri üzerinden taint takibi ve sanitizer tanıma.
+- **JavaScript/TypeScript, PHP ve C:** Tree-sitter tabanlı statik analiz ve taint takibi.
+- **SARIF:** SARIF 2.1.0 raporları; desteklenen taint bulgularında kaynaktan riskli kullanıma `codeFlow` adımları.
+- SQL injection, komut enjeksiyonu, güvensiz eval/deserialization, path traversal ve benzeri yaygın riskler için tespitler.
 
-### Option 1: One-Line Quick Install (Linux / macOS)
-Installs the global `secguard` CLI directly without manually creating a virtual environment:
+### Uygulama ve altyapı güvenliği
+
+- GitHub Actions iş akışlarında workflow injection tespiti.
+- Kubernetes manifestlerinde güvensiz Pod security context tespiti.
+- Dockerfile ve Docker Compose yapılandırmalarında güvenlik kontrolleri.
+- Depoda bulunan `.pre-commit-hooks.yaml` ile değişen kodu pre-commit sırasında tarama.
+
+### Hızlı ve CI/CD odaklı tarama
+
+- `.secguard-cache.json` ile statik sonuçları ve AI kararlarını önbelleğe alma; birden fazla dosyayı paralel tarama. `--no-cache` ile önbellek devre dışı bırakılabilir.
+- `--diff` ile yalnızca Git üzerinde değişen dosya ve satırları tarama.
+- `--baseline` ile bilinen bulguları gizleme; `--update-baseline` ile bulguları `.secguard-baseline.json` dosyasına kaydetme.
+- `.secguard.yml` üzerinden özel kurallar, sanitizer adları ve tarama dışı yolları yapılandırma.
+- `--fail-on` ile belirlenen önem düzeyinde veya üzerindeki bulgular için CI sürecini başarısız kılma.
+- `--format html -o rapor.html` ile bağımsız, tek dosyalık HTML raporu oluşturma. Ayrıca `table`, `json`, `sarif`, `text` ve `md` biçimleri desteklenir.
+
+## Kurulum
+
+### Kaynaktan
 
 ```bash
-curl -fsSL [https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh](https://raw.githubusercontent.com/omeryigithardal53/secguard/main/install.sh) | bash
-```
-
-Once installed, open a new terminal or run `source ~/.zshrc` (`source ~/.bashrc` for Bash).
-
-### Option 2: Install via `pip` or `pipx` (PyPI)
-
-```bash
-pip install secguard-cli
-# or
-pipx install secguard-cli
-```
-
-### Option 3: Developer Install (From Source)
-
-```bash
-git clone [https://github.com/omeryigithardal53/secguard.git](https://github.com/omeryigithardal53/secguard.git)
+git clone https://github.com/omeryigithardal53/secguard.git
 cd secguard
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
 ```
 
-## Usage Examples
+### pip veya pipx ile
 
 ```bash
-# Configure API key (Groq) or local Ollama provider
+pip install secguard-cli
+# veya
+pipx install secguard-cli
+```
+
+## Kullanım
+
+```bash
+# AI sağlayıcısını yapılandır
 secguard config
 
-# Scan a file or project directory
+# Bir dosyayı veya projeyi tara
 secguard scan path/to/project
 
-# Review and apply validated patches for detected vulnerabilities
-secguard fix path/to/file.py --apply
+# Yalnızca statik tarama yap
+secguard scan . --no-ai --no-deps
 
-# Fail CI/CD pipeline on HIGH+ findings and export a SARIF report
+# Değişen dosya ve satırları tara (varsayılan karşılaştırma noktası HEAD)
+secguard scan . --diff
+
+# Önce mevcut bulgularla baseline oluştur, sonraki taramalarda uygula
+secguard scan . --update-baseline .secguard-baseline.json
+secguard scan . --baseline .secguard-baseline.json
+
+# CI için önem eşiği uygula ve SARIF raporu kaydet
 secguard scan . --fail-on high --format sarif -o secguard-results.sarif
 
-# Scan Git commit history for leaked secrets
-secguard scan . --git-history
+# Tek dosyalık HTML rapor üret
+secguard scan . --format html -o secguard-report.html
+
+# Önerilen yamaları göster; --apply ile uygula
+secguard fix path/to/file.py
+secguard fix path/to/file.py --apply --verify-tests
 ```
 
-## Verification & Tests
+`--diff` ve `.pre-commit-hooks.yaml` entegrasyonu, ön kontrolde yalnızca değişen Git satırlarını AI ve bağımlılık taramasını çalıştırmadan inceleyebilir.
 
-Verified with **116 automated tests** covering static analysis rules, indirect data-flow scenarios, false-positive guards, patch rollback mechanisms, and CI/CD outputs:
+## Proje yapılandırması
 
-```bash
-pytest -v
+Proje kökündeki `.secguard.yml` dosyasıyla tarama davranışını özelleştirin:
+
+```yaml
+exclude_paths:
+  - "vendor/**"
+custom_sanitizers:
+  - clean_input
+custom_rules:
+  - id: project-marker
+    pattern: "INTERNAL_TOKEN_[A-Z]+"
+    issue: "Project-specific token"
+    severity: HIGH
 ```
 
-## Author & License
+- `exclude_paths`: Taramadan çıkarılacak yollar veya glob desenleri.
+- `custom_sanitizers`: Projede güvenli kabul edilen sanitizer fonksiyon adları.
+- `custom_rules`: `id`, düzenli ifade `pattern`, bulgu adı `issue` ve `severity` alanlarını içeren kurallar.
 
-- **Author:** Ömer Yiğit Hardal ([@omeryigithardal53](https://github.com/omeryigithardal53))
-- **License:** MIT License — See the `LICENSE` file for copyright details.
+## AI triyajı ve otomatik düzeltme
+
+AI, statik analiz bulgularını dosya bazında değerlendirerek gerçek açıklıkları doğrular, yanlış pozitifleri eler ve düzeltme önerileri üretir. `secguard config` ile desteklenen AI sağlayıcısını ayarlayın; yerel Ollama kullanımı için taramaya `--local` ekleyin. `--no-ai` yalnızca statik taramayı çalıştırır.
+
+`secguard fix` yamaları varsayılan olarak önce diff olarak gösterir. `--apply` uygulamayı etkinleştirir; `--verify-tests` uygulamadan sonra pytest çalıştırır ve testler başarısız olursa değişiklikleri geri alır.
+
+## Lisans
+
+MIT lisansı. Ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.

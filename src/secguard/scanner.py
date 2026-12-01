@@ -1,12 +1,19 @@
 import ast
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import inspect
 import io
+import json
 import math
 import re
 import struct
 import subprocess
+import threading
 import tokenize
 import zipfile
 from pathlib import Path
+from secguard.config import BaselineManager, ProjectConfig
+from secguard.cache import ScanCache
 
 try:
     from tree_sitter import Language, Parser
@@ -36,6 +43,12 @@ TEXT_EXTENSIONS = {
 BINARY_EXTENSIONS = {".exe", ".dll", ".bin", ".elf", ".so"}
 APK_EXTENSIONS = {".apk"}
 IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+IGNORE_FILES = {".secguard-cache.json"}
+IGNORE_FILES.update({
+    ".secguard-baseline.json",
+    ".secguard.yml",
+    ".secguard.json",
+})
 DEFAULT_EXCLUDED_TEST_DIRS = {"tests", "__tests__"}
 
 JS_EXTENSIONS = {".js", ".ts", ".cjs", ".mjs"}
@@ -62,6 +75,7 @@ MAX_FINDINGS_PER_RULE = 25
 
 # Statistics from the latest scan distinguish no findings from skipped files.
 SCAN_STATS: dict = {}
+SCAN_STATS_LOCK = threading.Lock()
 
 
 def decode_source_bytes(data: bytes) -> tuple[str, str]:
@@ -1224,11 +1238,27 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         function_parameters: dict[str, list[str]] | None = None,
         collect_summaries: bool = False,
         has_jwt_decode: bool = False,
+        relative_path: str = "",
+        source_text: str = "",
+        return_taint_summaries: dict[str, set[str]] | None = None,
+        return_taint_sources: dict[str, tuple[int, str]] | None = None,
+        return_taint_lines: dict[str, int] | None = None,
+        custom_sanitizers: set[str] | None = None,
     ):
         self.ast_findings: list[tuple[int, str]] = []
         self.aliases: dict[str, str] = {}
         self.vulnerable_params = vulnerable_params if vulnerable_params is not None else {}
         self.function_parameters = function_parameters if function_parameters is not None else {}
+        self.return_taint_summaries = (
+            return_taint_summaries if return_taint_summaries is not None else {}
+        )
+        self.return_taint_sources = (
+            return_taint_sources if return_taint_sources is not None else {}
+        )
+        self.return_taint_lines = (
+            return_taint_lines if return_taint_lines is not None else {}
+        )
+        self.custom_sanitizers = custom_sanitizers or set()
         self.collect_summaries = collect_summaries
         self.current_function: str | None = None
         self.current_parameters: set[str] = set()
@@ -1254,12 +1284,82 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             str, dict[object, set[tuple[int, str]]]
         ] = {}
         self.session_clients: dict[str, str] = {}
+        self.request_parameter_names: set[str] = set()
+        self.validated_url_vars: set[str] = set()
         self.template_env_vars: set[str] = set()
         self.compiled_vars: set[str] = set()
         self.jwt_token_vars: set[str] = set()
         self.base64_decoded_jwt_vars: set[str] = set()
         self.shell_command_vectors: set[str] = set()
         self.has_jwt_decode = has_jwt_decode
+        self.relative_path = relative_path
+        self.source_text = source_text
+        self.source_lines = source_text.splitlines()
+        self.taint_flow_origins: dict[
+            str, dict[tuple[int, str], list[dict]]
+        ] = {}
+        self.code_flows: dict[tuple[int, str], list[dict]] = {}
+
+    def _flow_step(
+        self,
+        lineno: int,
+        message: str,
+        code: str | None = None,
+    ) -> dict:
+        line_code = (
+            self.source_lines[lineno - 1].strip()
+            if code is None and 0 < lineno <= len(self.source_lines)
+            else code or ""
+        )
+        return {
+            "file": self.relative_path,
+            "line": lineno,
+            "message": message,
+            "code": line_code,
+        }
+
+    def _source_flow(self, taint: tuple[int, str]) -> list[dict]:
+        description = (
+            "Untrusted data enters through a function parameter."
+            if taint[1].startswith("parametre ")
+            else "Untrusted data enters the program."
+        )
+        return [self._flow_step(taint[0], description)]
+
+    def _record_taint_flow(
+        self,
+        node: ast.AST | None,
+        sink: str,
+        issue: str,
+        sink_line: int,
+        finding_line: int | None = None,
+    ) -> None:
+        if node is None:
+            return
+        names = {
+            item.id for item in ast.walk(node) if isinstance(item, ast.Name)
+        }
+        for taint in self._taint_infos(node, sink):
+            flow = next(
+                (
+                    self.taint_flow_origins[name][taint]
+                    for name in names
+                    if taint in self.taint_flow_origins.get(name, {})
+                ),
+                self._source_flow(taint),
+            )
+            step = self._flow_step(
+                sink_line,
+                "Untrusted data reaches a security-sensitive sink.",
+            )
+            if not flow or (
+                flow[-1]["message"] != step["message"]
+                or flow[-1]["file"] != step["file"]
+                or flow[-1]["line"] != step["line"]
+                or flow[-1]["code"] != step["code"]
+            ):
+                flow = [*flow, step]
+            self.code_flows[(finding_line or sink_line, issue)] = flow
 
     def _record_vulnerable_param(self, taint: tuple[int, str] | None, sink: str):
         if not self.collect_summaries or not taint or not self.current_function:
@@ -1281,6 +1381,10 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if self._is_source(node):
             taint = self._taint_info(node, sink)
             return {taint} if taint else set()
+        if isinstance(node, ast.Call):
+            returned_taints = self._taints_from_return_call(node, sink)
+            if returned_taints:
+                return returned_taints
         if isinstance(node, ast.Name):
             if sink and sink in self.sanitized_sinks.get(node.id, set()):
                 return set()
@@ -1301,6 +1405,104 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             for child in ast.iter_child_nodes(node)
             for taint in self._taint_infos(child, sink)
         }
+
+    def _return_summary_name(self, func_name: str) -> str:
+        for candidate in (func_name, func_name.rsplit(".", 1)[-1]):
+            if candidate in self.return_taint_summaries or candidate in self.return_taint_sources:
+                return candidate
+        return ""
+
+    def _taints_from_return_call(
+        self,
+        node: ast.Call,
+        sink: str | None = None,
+    ) -> set[tuple[int, str]]:
+        callee = self._return_summary_name(self._resolve_name(node.func))
+        if not callee:
+            return set()
+        taints: set[tuple[int, str]] = set()
+        source = self.return_taint_sources.get(callee)
+        if source:
+            taints.add(source)
+        parameters = self.function_parameters.get(
+            callee,
+            self.function_parameters.get(callee.rsplit(".", 1)[-1], []),
+        )
+        for parameter in self.return_taint_summaries.get(callee, set()):
+            argument = next(
+                (keyword.value for keyword in node.keywords if keyword.arg == parameter),
+                None,
+            )
+            if argument is None and parameter in parameters:
+                argument_index = parameters.index(parameter)
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and parameters
+                    and parameters[0] in {"self", "cls"}
+                ):
+                    argument_index -= 1
+                if 0 <= argument_index < len(node.args):
+                    argument = node.args[argument_index]
+            taints.update(self._taint_infos(argument, sink))
+        return taints
+
+    def _return_flow_for_call(
+        self,
+        node: ast.Call,
+        taint: tuple[int, str],
+    ) -> list[dict] | None:
+        callee = self._return_summary_name(self._resolve_name(node.func))
+        if not callee:
+            return None
+        parameters = self.function_parameters.get(
+            callee,
+            self.function_parameters.get(callee.rsplit(".", 1)[-1], []),
+        )
+        flow = None
+        for parameter in self.return_taint_summaries.get(callee, set()):
+            argument = next(
+                (keyword.value for keyword in node.keywords if keyword.arg == parameter),
+                None,
+            )
+            if argument is None and parameter in parameters:
+                argument_index = parameters.index(parameter)
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and parameters
+                    and parameters[0] in {"self", "cls"}
+                ):
+                    argument_index -= 1
+                if 0 <= argument_index < len(node.args):
+                    argument = node.args[argument_index]
+            argument_names = {
+                item.id for item in ast.walk(argument) if isinstance(item, ast.Name)
+            } if argument is not None else set()
+            flow = next(
+                (
+                    self.taint_flow_origins[name][taint]
+                    for name in argument_names
+                    if taint in self.taint_flow_origins.get(name, {})
+                ),
+                flow,
+            )
+            if flow:
+                break
+            if argument is not None and taint in self._taint_infos(argument):
+                flow = self._source_flow(taint)
+                break
+        source = self.return_taint_sources.get(callee)
+        if flow is None and source == taint:
+            flow = self._source_flow(taint)
+        if flow is None:
+            return None
+        return_line = self.return_taint_lines.get(callee, node.lineno)
+        return [
+            *flow,
+            self._flow_step(
+                return_line,
+                f"Untrusted data is returned by '{callee}'.",
+            ),
+        ]
 
     def _record_vulnerable_params(self, node: ast.AST | None, sink: str):
         for taint in self._taint_infos(node, sink):
@@ -1350,9 +1552,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     for taint in taints:
                         self._record_vulnerable_param(taint, sink)
                 else:
-                    self._report_interprocedural_sink(node, sink, callee_name)
+                    self._report_interprocedural_sink(
+                        node,
+                        sink,
+                        callee_name,
+                        tainted_argument,
+                    )
 
-    def _report_interprocedural_sink(self, node: ast.Call, sink: str, callee: str):
+    def _report_interprocedural_sink(
+        self,
+        node: ast.Call,
+        sink: str,
+        callee: str,
+        tainted_argument: ast.AST | None,
+    ):
         messages = {
             "sql": f"SQL Injection Risk (Interprocedural Taint Flow: {callee})",
             "orm": f"ORM Injection Risk (Interprocedural Taint Flow: {callee})",
@@ -1361,12 +1574,74 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             "ssrf": f"Potential SSRF (Interprocedural Taint Flow: {callee})",
         }
         message = messages[sink]
+        sink_location = self._summarized_sink_location(callee, sink)
+        sink_line, sink_code = sink_location or (node.lineno, None)
+        self._record_taint_flow(
+            tainted_argument,
+            sink,
+            message,
+            sink_line,
+            finding_line=node.lineno,
+        )
+        flow = self.code_flows.get((node.lineno, message))
+        if flow and sink_location:
+            transfer_code = (
+                ast.get_source_segment(self.source_text, node)
+                or ast.unparse(node)
+            )
+            transfer = self._flow_step(
+                node.lineno,
+                f"Untrusted data is passed to '{callee}'.",
+                transfer_code,
+            )
+            self.code_flows[(node.lineno, message)] = [
+                *flow[:-1],
+                transfer,
+                {
+                    **flow[-1],
+                    "code": sink_code or flow[-1]["code"],
+                },
+            ]
         if sink == "sql":
             self._add_sql_finding(node.lineno, message)
         elif sink == "path":
             self._add_path_finding(node.lineno, message)
         else:
             self.ast_findings.append((node.lineno, message))
+
+    def _summarized_sink_location(
+        self,
+        callee: str,
+        sink: str,
+    ) -> tuple[int, str] | None:
+        if not self.source_text:
+            return None
+        try:
+            tree = ast.parse(self.source_text)
+        except (SyntaxError, ValueError, RecursionError):
+            return None
+        for function in (
+            node for node in ast.walk(tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == callee
+        ):
+            parameters = set(_function_parameters(function))
+            for call in (
+                node for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+            ):
+                try:
+                    name = ast.unparse(call.func)
+                    code = ast.get_source_segment(self.source_text, call) or ast.unparse(call)
+                except (AttributeError, ValueError):
+                    continue
+                call_sink, arguments = _sink_arguments(call, name)
+                if call_sink == sink and any(
+                    _expression_names(argument) & parameters
+                    for argument in arguments
+                ):
+                    return call.lineno, code
+        return None
 
     def _sanitizer_sinks(self, node: ast.AST | None) -> set[str]:
         if not isinstance(node, ast.Call):
@@ -1408,8 +1683,13 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             "int", "builtins.int", "float", "builtins.float", "uuid.UUID",
         }
         name = self._resolve_name(node.func)
-        return name in universal_sanitizers or bool(
+        return (
+            name in universal_sanitizers
+            or name in self.custom_sanitizers
+            or name.rsplit(".", 1)[-1] in self.custom_sanitizers
+            or bool(
             sink and sink in self._sanitizer_sinks(node)
+            )
         )
 
     def _is_external_handler(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
@@ -1495,6 +1775,12 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 return True
             if (
                 isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"json", "form", "body"}
+                and self._is_request_object(node.func.value)
+            ):
+                return True
+            if (
+                isinstance(node.func, ast.Attribute)
                 and node.func.attr == "get_json"
                 and self._is_request_object(node.func.value)
             ):
@@ -1523,7 +1809,37 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         return False
 
     def _is_request_object(self, node: ast.AST) -> bool:
-        return self._resolve_name(node) in {"request", "flask.request"}
+        return (
+            self._resolve_name(node) in {"request", "flask.request"}
+            or isinstance(node, ast.Name)
+            and node.id in self.request_parameter_names
+        )
+
+    def _is_fastapi_parameter(
+        self,
+        argument: ast.arg,
+        default: ast.AST | None = None,
+    ) -> bool:
+        markers = {"Query", "Body", "Header", "Cookie", "Form"}
+        return any(
+            isinstance(child, (ast.Name, ast.Attribute))
+            and self._resolve_name(child).rsplit(".", 1)[-1] in markers
+            or isinstance(child, ast.Call)
+            and (
+                isinstance(child.func, (ast.Name, ast.Attribute))
+                and self._resolve_name(child.func).rsplit(".", 1)[-1] in markers
+            )
+            for value in (argument.annotation, default)
+            if value is not None
+            for child in ast.walk(value)
+        )
+
+    def _is_framework_request_parameter(self, argument: ast.arg) -> bool:
+        return argument.annotation is not None and any(
+            isinstance(child, ast.Name) and child.id == "Request"
+            or isinstance(child, ast.Attribute) and child.attr == "Request"
+            for child in ast.walk(argument.annotation)
+        )
 
     def _is_request_source(self, node: ast.AST) -> bool:
         return (
@@ -1555,6 +1871,9 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             if node.id in self.tainted_vars and node.id not in self.sanitized_vars:
                 return self.tainted_vars[node.id]
             return None
+        if isinstance(node, ast.Call):
+            taints = self._taints_from_return_call(node, sink)
+            return next(iter(taints)) if taints else None
         if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
             key = self._constant_value(node.slice)
             values = self.dict_tainted_values.get(node.value.id, {})
@@ -1580,9 +1899,14 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def _track_session_client(self, name: str, value: ast.AST):
         resolved = self._resolve_name(value.func) if isinstance(value, ast.Call) else ""
-        if resolved in {"requests.Session", "httpx.Client"}:
+        if resolved in {
+            "requests.Session", "httpx.Client", "httpx.AsyncClient",
+            "aiohttp.ClientSession",
+        }:
             self.session_clients[name] = (
-                "requests" if resolved == "requests.Session" else "httpx"
+                "requests" if resolved == "requests.Session"
+                else "aiohttp" if resolved == "aiohttp.ClientSession"
+                else "httpx"
             )
         elif isinstance(value, ast.Name) and value.id in self.session_clients:
             self.session_clients[name] = self.session_clients[value.id]
@@ -1594,6 +1918,21 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 self.module_session_clients[name] = self.session_clients[name]
             else:
                 self.module_session_clients.pop(name, None)
+
+    def _visit_http_client_context(self, node: ast.With | ast.AsyncWith):
+        for item in node.items:
+            if isinstance(item.optional_vars, ast.Name):
+                self._track_session_client(
+                    item.optional_vars.id,
+                    item.context_expr,
+                )
+        self.generic_visit(node)
+
+    def visit_With(self, node: ast.With):
+        self._visit_http_client_context(node)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith):
+        self._visit_http_client_context(node)
 
     def _check_config_update_secrets(self, node: ast.Call):
         if not isinstance(node.func, ast.Attribute) or node.func.attr != "update":
@@ -1629,6 +1968,24 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
     def _update_taint(self, target: ast.AST, value: ast.AST):
         taint = self._taint_info(value)
         taints = self._taint_infos(value)
+        value_names = {
+            item.id for item in ast.walk(value) if isinstance(item, ast.Name)
+        }
+        source_paths = {}
+        for origin in taints:
+            path = (
+                self._return_flow_for_call(value, origin)
+                if isinstance(value, ast.Call)
+                else None
+            ) or next(
+                (
+                    self.taint_flow_origins[name][origin]
+                    for name in value_names
+                    if origin in self.taint_flow_origins.get(name, {})
+                ),
+                self._source_flow(origin),
+            )
+            source_paths[origin] = list(path)
         is_clean_value = (
             isinstance(value, ast.Constant)
             or self._is_sanitizer(value)
@@ -1644,12 +2001,26 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     taint = next(iter(taints))
                 self.tainted_vars[name] = taint
                 self.tainted_origins[name] = taints
+                self.taint_flow_origins[name] = {}
+                for origin, flow in source_paths.items():
+                    assignment = self._flow_step(
+                        getattr(target, "lineno", origin[0]),
+                        f"Untrusted data is assigned to '{name}'.",
+                    )
+                    if (
+                        flow[-1]["file"] != assignment["file"]
+                        or flow[-1]["line"] != assignment["line"]
+                        or flow[-1]["code"] != assignment["code"]
+                    ):
+                        flow.append(assignment)
+                    self.taint_flow_origins[name][origin] = flow
                 self.sanitized_vars.discard(name)
                 if value_sanitizers:
                     self.sanitized_sinks[name] = set(value_sanitizers)
             else:
                 self.tainted_vars.pop(name, None)
                 self.tainted_origins.pop(name, None)
+                self.taint_flow_origins.pop(name, None)
                 if is_clean_value:
                     self.sanitized_vars.add(name)
                 else:
@@ -1719,6 +2090,43 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             return self._is_dynamic_url(node.left) or self._is_dynamic_url(node.right)
         return False
 
+    def _url_validation_names(self, test: ast.AST) -> set[str]:
+        safe_predicates = {
+            "is_safe_url", "is_valid_url", "validate_url", "is_allowed_url",
+        }
+        calls = [
+            child for child in ast.walk(test)
+            if isinstance(child, ast.Call)
+        ]
+        safe_call = any(
+            self._resolve_name(call.func).rsplit(".", 1)[-1].lower()
+            in safe_predicates
+            for call in calls
+        )
+        test_text = ast.unparse(test).lower()
+        allowlisted_hostname = (
+            "hostname" in test_text
+            and any(
+                marker in test_text
+                for marker in (
+                    "allowed_hosts", "trusted_hosts", "allowlist",
+                    "whitelist", "allowed_urls",
+                )
+            )
+        )
+        if not safe_call and not allowlisted_hostname:
+            return set()
+        return {
+            child.id for child in ast.walk(test)
+            if isinstance(child, ast.Name)
+        }
+
+    def _is_url_validated(self, node: ast.AST | None) -> bool:
+        return bool(
+            node is not None
+            and _expression_names(node) & self.validated_url_vars
+        )
+
     def _visit_function_scope(self, node: ast.FunctionDef | ast.AsyncFunctionDef):
         for decorator in node.decorator_list:
             self.visit(decorator)
@@ -1727,6 +2135,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
         old_tainted_vars = self.tainted_vars
         old_tainted_origins = self.tainted_origins
+        old_taint_flow_origins = self.taint_flow_origins
         old_sanitized_vars = self.sanitized_vars
         old_sanitized_sinks = self.sanitized_sinks
         old_template_vars = self.template_vars
@@ -1740,6 +2149,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         old_static_values = self.static_values
         old_dict_tainted_values = self.dict_tainted_values
         old_session_clients = self.session_clients
+        old_request_parameter_names = self.request_parameter_names
+        old_validated_url_vars = self.validated_url_vars
         old_template_env_vars = self.template_env_vars
         old_compiled_vars = self.compiled_vars
         old_jwt_token_vars = self.jwt_token_vars
@@ -1749,6 +2160,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         old_current_parameters = self.current_parameters
         self.tainted_vars = {}
         self.tainted_origins = {}
+        self.taint_flow_origins = {}
         self.sanitized_vars = set()
         self.sanitized_sinks = {}
         self.template_vars = set()
@@ -1768,6 +2180,16 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             for name, values in self.module_dict_tainted_values.items()
         }
         self.session_clients = self.module_session_clients.copy()
+        self.request_parameter_names = {
+            argument.arg
+            for argument in [
+                *node.args.posonlyargs,
+                *node.args.args,
+                *node.args.kwonlyargs,
+            ]
+            if self._is_framework_request_parameter(argument)
+        }
+        self.validated_url_vars = set()
         self.template_env_vars = set()
         self.compiled_vars = set()
         self.jwt_token_vars = set()
@@ -1783,13 +2205,35 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             parameters.append(node.args.vararg)
         if node.args.kwarg:
             parameters.append(node.args.kwarg)
+        parameter_defaults: dict[str, ast.AST] = {}
+        positional = [*node.args.posonlyargs, *node.args.args]
+        if node.args.defaults:
+            parameter_defaults.update(
+                (argument.arg, default)
+                for argument, default in zip(
+                    positional[-len(node.args.defaults):],
+                    node.args.defaults,
+                )
+            )
+        parameter_defaults.update(
+            (argument.arg, default)
+            for argument, default in zip(
+                node.args.kwonlyargs,
+                node.args.kw_defaults,
+            )
+            if default is not None
+        )
         self.current_function = node.name
         self.current_parameters = {argument.arg for argument in parameters}
         self._check_missing_authorization(node, parameters)
-        if self.collect_summaries or self._is_external_handler(node):
-            external_parameters = parameters
-        else:
-            external_parameters = []
+        is_external = self.collect_summaries or self._is_external_handler(node)
+        external_parameters = [
+            argument for argument in parameters
+            if is_external or self._is_fastapi_parameter(
+                argument,
+                parameter_defaults.get(argument.arg),
+            )
+        ]
         for argument in external_parameters:
             if argument.arg in {"self", "cls"}:
                 continue
@@ -1798,6 +2242,11 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 f"parametre {argument.arg}",
             )
             self.tainted_origins[argument.arg] = {self.tainted_vars[argument.arg]}
+            self.taint_flow_origins[argument.arg] = {
+                self.tainted_vars[argument.arg]: self._source_flow(
+                    self.tainted_vars[argument.arg]
+                )
+            }
 
         try:
             self._find_swallowed_auth_failures(node)
@@ -1809,6 +2258,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     self._add_path_finding(lineno)
             self.tainted_vars = old_tainted_vars
             self.tainted_origins = old_tainted_origins
+            self.taint_flow_origins = old_taint_flow_origins
             self.sanitized_vars = old_sanitized_vars
             self.sanitized_sinks = old_sanitized_sinks
             self.template_vars = old_template_vars
@@ -1822,6 +2272,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.static_values = old_static_values
             self.dict_tainted_values = old_dict_tainted_values
             self.session_clients = old_session_clients
+            self.request_parameter_names = old_request_parameter_names
+            self.validated_url_vars = old_validated_url_vars
             self.template_env_vars = old_template_env_vars
             self.compiled_vars = old_compiled_vars
             self.jwt_token_vars = old_jwt_token_vars
@@ -2299,7 +2751,6 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                         "Potential Open Redirect (Dynamic Location header)",
                     ))
                     break
-
         for target_node in node.targets:
             if (
                 isinstance(target_node, ast.Subscript)
@@ -2490,6 +2941,25 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_Return(self, node: ast.Return):
         returned = node.value
+        if self.collect_summaries and self.current_function:
+            taints = self._taint_infos(returned)
+            if taints:
+                self.return_taint_lines.setdefault(
+                    self.current_function,
+                    node.lineno,
+                )
+                for taint in taints:
+                    if taint[1].startswith("parametre "):
+                        parameter = taint[1][len("parametre "):]
+                        self.return_taint_summaries.setdefault(
+                            self.current_function,
+                            set(),
+                        ).add(parameter)
+                    else:
+                        self.return_taint_sources.setdefault(
+                            self.current_function,
+                            taint,
+                        )
         if (
             isinstance(returned, ast.Tuple)
             and len(returned.elts) == 3
@@ -2508,6 +2978,40 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     ))
                     break
         self.generic_visit(node)
+
+    def visit_If(self, node: ast.If):
+        self.visit(node.test)
+        names = self._url_validation_names(node.test)
+        has_raise = any(
+            isinstance(child, ast.Raise)
+            for statement in node.body
+            for child in ast.walk(statement)
+        )
+        negated_guard = (
+            isinstance(node.test, ast.UnaryOp)
+            and isinstance(node.test.op, ast.Not)
+        ) or (
+            isinstance(node.test, ast.Compare)
+            and any(
+                isinstance(operator, (ast.Eq, ast.Is))
+                and isinstance(comparator, ast.Constant)
+                and comparator.value is False
+                for operator, comparator in zip(
+                    node.test.ops,
+                    node.test.comparators,
+                )
+            )
+        )
+        prior_validated = self.validated_url_vars.copy()
+        if names and not negated_guard:
+            self.validated_url_vars.update(names)
+        for statement in node.body:
+            self.visit(statement)
+        self.validated_url_vars = prior_validated
+        if names and has_raise and negated_guard:
+            self.validated_url_vars.update(names)
+        for statement in node.orelse:
+            self.visit(statement)
 
     def visit_Compare(self, node: ast.Compare):
         for comp in node.comparators:
@@ -2567,9 +3071,17 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                         if isinstance(sql_arg, ast.Name)
                         else node.lineno
                     )
+                    issue = "SQL Injection Risk (Dynamic or User-Controlled Query)"
+                    self._record_taint_flow(
+                        sql_arg,
+                        "sql",
+                        issue,
+                        node.lineno,
+                        finding_line,
+                    )
                     self._add_sql_finding(
                         finding_line,
-                        "SQL Injection Risk (Dynamic or User-Controlled Query)",
+                        issue,
                     )
 
         if isinstance(node.func, ast.Attribute) and node.func.attr in {"is_relative_to", "relative_to", "startswith"}:
@@ -2639,10 +3151,12 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             ):
                 pass
             elif command_taint:
-                self.ast_findings.append((
-                    node.lineno,
-                    f"Command Injection Risk ({func_name}; source line {command_taint[0]})",
-                ))
+                issue = (
+                    f"Command Injection Risk ({func_name}; "
+                    f"source line {command_taint[0]})"
+                )
+                self._record_taint_flow(command_arg, "command", issue, node.lineno)
+                self.ast_findings.append((node.lineno, issue))
             else:
                 self.ast_findings.append((node.lineno, f"Dangerous Function Call ({func_name})"))
 
@@ -2695,22 +3209,72 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 ))
 
         orm_query_args: list[ast.AST] = []
-        is_orm_raw = isinstance(node.func, ast.Attribute) and node.func.attr in {"raw", "extra"}
+        is_orm_raw = (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"raw", "extra"}
+        )
+        is_django_raw_sql = func_name.rsplit(".", 1)[-1] == "RawSQL"
         is_sqlalchemy_text = func_name in {
-            "text", "sqlalchemy.text", "sqlalchemy.sql.expression.text",
-        }
-        if is_orm_raw:
-            orm_query_args = [*node.args, *(keyword.value for keyword in node.keywords)]
+            "text", "sqlalchemy.text", "sqlalchemy.sql.text",
+            "sqlalchemy.sql.expression.text",
+        } or (
+            func_name.startswith("sqlalchemy.")
+            and func_name.endswith(".text")
+        )
+        is_django_query_expansion = (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in {"filter", "exclude"}
+            and isinstance(node.func.value, ast.Attribute)
+            and node.func.value.attr == "objects"
+            and any(keyword.arg is None for keyword in node.keywords)
+        )
+        if is_django_raw_sql:
+            orm_query_args = node.args[:1]
+        elif is_orm_raw and isinstance(node.func, ast.Attribute):
+            if node.func.attr == "raw":
+                orm_query_args = node.args[:1]
+            else:
+                orm_query_args = [
+                    *node.args[:2],
+                    *(
+                        keyword.value for keyword in node.keywords
+                        if keyword.arg in {"where", "select", "tables"}
+                    ),
+                ]
         elif is_sqlalchemy_text and node.args:
             orm_query_args = [node.args[0]]
-        for query_arg in orm_query_args:
-            if self._is_dynamic_string(query_arg):
-                self._record_vulnerable_params(query_arg, "orm")
-                self.ast_findings.append((
-                    node.lineno,
-                    "ORM Injection Riski (Dinamik SQL)",
-                ))
-                break
+        elif is_django_query_expansion:
+            orm_query_args = [
+                keyword.value for keyword in node.keywords
+                if keyword.arg is None
+            ]
+        if is_sqlalchemy_text:
+            text_arg = node.args[0] if node.args else next(
+                (keyword.value for keyword in node.keywords if keyword.arg in {"text", "statement"}),
+                None,
+            )
+            if text_arg is not None and (
+                self._taint_infos(text_arg, "sql")
+                or self._is_dynamic_string(text_arg)
+                or self._is_dynamic_sql(text_arg)
+            ):
+                issue = (
+                    "SQL Injection Risk (ORM Injection in dynamic SQLAlchemy text)"
+                )
+                self._record_vulnerable_params(text_arg, "sql")
+                self._record_taint_flow(text_arg, "sql", issue, node.lineno)
+                self._add_sql_finding(node.lineno, issue)
+        else:
+            for query_arg in orm_query_args:
+                if self._taint_infos(query_arg, "orm") or (
+                    (is_orm_raw or is_django_raw_sql)
+                    and self._is_dynamic_string(query_arg)
+                ):
+                    issue = "ORM Injection Risk (Dynamic Query)"
+                    self._record_vulnerable_params(query_arg, "orm")
+                    self._record_taint_flow(query_arg, "orm", issue, node.lineno)
+                    self.ast_findings.append((node.lineno, issue))
+                    break
 
         xml_parsers = {
             "xml.etree.ElementTree.fromstring",
@@ -2750,9 +3314,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             path_taint = self._taint_info(path_arg, "path")
             if path_taint:
                 self._record_vulnerable_params(path_arg, "path")
+                issue = (
+                    f"Potential Path Traversal ({func_name}; "
+                    f"source line {path_taint[0]})"
+                )
+                self._record_taint_flow(
+                    path_arg,
+                    "path",
+                    issue,
+                    node.lineno,
+                    path_taint[0],
+                )
                 self._add_path_finding(
                     path_taint[0],
-                    f"Potential Path Traversal ({func_name}; source line {path_taint[0]})",
+                    issue,
                 )
         elif func_name in {"open", "io.open"} and (node.args or node.keywords):
             arg0 = node.args[0] if node.args else next(
@@ -2762,9 +3337,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             path_taint = self._taint_info(arg0, "path")
             if path_taint:
                 self._record_vulnerable_params(arg0, "path")
+                issue = (
+                    f"Potential Path Traversal (open; "
+                    f"source line {path_taint[0]})"
+                )
+                self._record_taint_flow(
+                    arg0,
+                    "path",
+                    issue,
+                    node.lineno,
+                    path_taint[0],
+                )
                 self._add_path_finding(
                     path_taint[0],
-                    f"Potential Path Traversal (open; source line {path_taint[0]})",
+                    issue,
                 )
             elif isinstance(arg0, ast.Name) and arg0.id in self.tainted_paths and arg0.id not in self.validated_paths:
                 self._add_path_finding(self.tainted_paths[arg0.id])
@@ -2793,13 +3379,21 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                 url_arg = node.args[url_index] if len(node.args) > url_index else None
             dynamic_url = self._is_dynamic_url(url_arg)
             self._record_vulnerable_params(url_arg, "ssrf")
+            if self._is_url_validated(url_arg):
+                dynamic_url = False
 
             if verify_disabled and dynamic_url:
-                self.ast_findings.append((node.lineno, "Potential SSRF and SSL Verification Disabled (verify=False)"))
+                issue = "Potential SSRF and SSL Verification Disabled (verify=False)"
+                if self._taint_infos(url_arg, "ssrf"):
+                    self._record_taint_flow(url_arg, "ssrf", issue, node.lineno)
+                self.ast_findings.append((node.lineno, issue))
             elif verify_disabled:
                 self.ast_findings.append((node.lineno, "SSL/TLS Certificate Verification Disabled (verify=False)"))
             elif dynamic_url:
-                self.ast_findings.append((node.lineno, "Potential SSRF (Unvalidated Target URL)"))
+                issue = "Potential SSRF (Unvalidated Target URL)"
+                if self._taint_infos(url_arg, "ssrf"):
+                    self._record_taint_flow(url_arg, "ssrf", issue, node.lineno)
+                self.ast_findings.append((node.lineno, issue))
 
         if func_name == "ssl._create_unverified_context":
             self.ast_findings.append((node.lineno, "SSL/TLS Certificate Verification Disabled (_create_unverified_context)"))
@@ -2919,10 +3513,18 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                         ):
                             continue
                         source_suffix = f"; source line {command_taint[0]}" if command_taint else ""
-                        self.ast_findings.append((
-                            node.lineno,
-                            f"Command Injection Riski ({func_name} shell=True{source_suffix})",
-                        ))
+                        issue = (
+                            f"Command Injection Riski ({func_name} "
+                            f"shell=True{source_suffix})"
+                        )
+                        if command_taint:
+                            self._record_taint_flow(
+                                command_arg,
+                                "command",
+                                issue,
+                                node.lineno,
+                            )
+                        self.ast_findings.append((node.lineno, issue))
 
         subprocess_commands = {
             "subprocess.run", "subprocess.Popen", "subprocess.call",
@@ -2956,19 +3558,23 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                     if command_taints:
                         self._record_vulnerable_params(argv, "command")
                         source_line = min(taint[0] for taint in command_taints)
-                        self.ast_findings.append((
-                            node.lineno,
-                            f"Command Injection Risk ({func_name} shell vector; source line {source_line})",
-                        ))
+                        issue = (
+                            f"Command Injection Risk ({func_name} shell vector; "
+                            f"source line {source_line})"
+                        )
+                        self._record_taint_flow(argv, "command", issue, node.lineno)
+                        self.ast_findings.append((node.lineno, issue))
             elif is_shell_vector and argv is not None:
                 command_taints = self._taint_infos(argv, "command")
                 if command_taints:
                     self._record_vulnerable_params(argv, "command")
                     source_line = min(taint[0] for taint in command_taints)
-                    self.ast_findings.append((
-                        node.lineno,
-                        f"Command Injection Risk ({func_name} shell vector; source line {source_line})",
-                    ))
+                    issue = (
+                        f"Command Injection Risk ({func_name} shell vector; "
+                        f"source line {source_line})"
+                    )
+                    self._record_taint_flow(argv, "command", issue, node.lineno)
+                    self.ast_findings.append((node.lineno, issue))
 
         self.generic_visit(node)
 
@@ -3027,38 +3633,91 @@ def _summary_snapshot(summaries: dict[str, dict[str, set[str]]]) -> tuple:
 def _collect_vulnerable_param_summaries(
     tree: ast.AST,
     function_parameters: dict[str, list[str]],
+    return_taint_summaries: dict[str, set[str]] | None = None,
+    return_taint_sources: dict[str, tuple[int, str]] | None = None,
+    return_taint_lines: dict[str, int] | None = None,
 ) -> dict[str, dict[str, set[str]]]:
     summaries: dict[str, dict[str, set[str]]] = {}
+    return_taint_summaries = (
+        return_taint_summaries if return_taint_summaries is not None else {}
+    )
+    return_taint_sources = (
+        return_taint_sources if return_taint_sources is not None else {}
+    )
+    return_taint_lines = (
+        return_taint_lines if return_taint_lines is not None else {}
+    )
     for _ in range(len(function_parameters) + 1):
         before = _summary_snapshot(summaries)
+        return_before = (
+            tuple(
+                (name, tuple(sorted(parameters)))
+                for name, parameters in sorted(return_taint_summaries.items())
+            ),
+            tuple(sorted(return_taint_sources.items())),
+            tuple(sorted(return_taint_lines.items())),
+        )
         collector = PythonSecurityASTVisitor(
             vulnerable_params=summaries,
             function_parameters=function_parameters,
             collect_summaries=True,
+            return_taint_summaries=return_taint_summaries,
+            return_taint_sources=return_taint_sources,
+            return_taint_lines=return_taint_lines,
         )
         collector.visit(tree)
-        if _summary_snapshot(summaries) == before:
+        return_after = (
+            tuple(
+                (name, tuple(sorted(parameters)))
+                for name, parameters in sorted(return_taint_summaries.items())
+            ),
+            tuple(sorted(return_taint_sources.items())),
+            tuple(sorted(return_taint_lines.items())),
+        )
+        if _summary_snapshot(summaries) == before and return_after == return_before:
             break
     return summaries
 
 
-def _parse_python(content: str) -> tuple[list[tuple[int, str]], bool]:
+def _parse_python(
+    content: str,
+    code_flows: dict[tuple[int, str], list[dict]] | None = None,
+    relative_path: str = "",
+    custom_sanitizers: set[str] | None = None,
+) -> tuple[list[tuple[int, str]], bool]:
     try:
         tree = ast.parse(content)
     except (SyntaxError, ValueError, RecursionError):
         return [], False
     function_parameters = _function_parameter_map(tree)
     has_jwt_decode = _tree_has_jwt_decode(tree)
-    summaries = _collect_vulnerable_param_summaries(tree, function_parameters)
+    return_taint_summaries: dict[str, set[str]] = {}
+    return_taint_sources: dict[str, tuple[int, str]] = {}
+    return_taint_lines: dict[str, int] = {}
+    summaries = _collect_vulnerable_param_summaries(
+        tree,
+        function_parameters,
+        return_taint_summaries,
+        return_taint_sources,
+        return_taint_lines,
+    )
     visitor = PythonSecurityASTVisitor(
         vulnerable_params=summaries,
         function_parameters=function_parameters,
         has_jwt_decode=has_jwt_decode,
+        relative_path=relative_path,
+        source_text=content,
+        return_taint_summaries=return_taint_summaries,
+        return_taint_sources=return_taint_sources,
+        return_taint_lines=return_taint_lines,
+        custom_sanitizers=custom_sanitizers,
     )
     visitor.visit(tree)
     for var_name, lineno in visitor.tainted_paths.items():
         if var_name not in visitor.validated_paths:
             visitor._add_path_finding(lineno)
+    if code_flows is not None:
+        code_flows.update(visitor.code_flows)
     return _deduplicate_ast_findings(visitor.ast_findings), True
 
 
@@ -3212,12 +3871,29 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
         sink = "orm"
         indexes = [0]
         if lowered.endswith(".extra"):
-            return sink, [*call.args, *(keyword.value for keyword in call.keywords)]
-    elif lowered in {
-        "text", "sqlalchemy.text", "sqlalchemy.sql.expression.text",
-    }:
+            return sink, [
+                *call.args[:2],
+                *(
+                    keyword.value for keyword in call.keywords
+                    if keyword.arg in {"where", "select", "tables"}
+                ),
+            ]
+    elif lowered.rsplit(".", 1)[-1] == "rawsql":
         sink = "orm"
         indexes = [0]
+    elif lowered in {
+        "text", "sqlalchemy.text", "sqlalchemy.sql.text",
+        "sqlalchemy.sql.expression.text",
+    } or lowered.startswith("sqlalchemy.") and lowered.endswith(".text"):
+        sink = "sql"
+        indexes = [0]
+    elif (
+        lowered.endswith((".filter", ".exclude"))
+        and ".objects." in lowered
+        and any(keyword.arg is None for keyword in call.keywords)
+    ):
+        sink = "orm"
+        indexes = []
     elif lowered == "os.system" or lowered.endswith(".system"):
         sink = "command"
         indexes = [0]
@@ -3227,7 +3903,7 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
     elif lowered in {"open", "io.open"} or lowered.endswith(".open"):
         sink = "path"
         indexes = [0]
-    elif lowered.startswith(("requests.", "httpx.")):
+    elif lowered.startswith(("requests.", "httpx.", "aiohttp.")):
         sink = "ssrf"
         indexes = [1 if lowered.endswith(".request") else 0]
     elif lowered in {"eval", "exec", "builtins.eval", "builtins.exec"}:
@@ -3257,6 +3933,11 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
 
     arguments = [call.args[index] for index in indexes if index < len(call.args)]
     if not arguments:
+        if sink == "orm" and lowered.endswith((".filter", ".exclude")):
+            return sink, [
+                keyword.value for keyword in call.keywords
+                if keyword.arg is None
+            ]
         keyword_names = {
             "sql": {"sql", "query"},
             "command": {"args", "cmd", "command"},
@@ -3699,6 +4380,54 @@ def _cross_file_python_findings(
                     ]
                     if not chain_files or chain_files[-1] != sink_relative:
                         chain_files.append(sink_relative)
+                    caller_source_lines = sources[caller_path][1].splitlines()
+                    source_flow_code = (
+                        caller_source_lines[source_line - 1].strip()
+                        if 0 < source_line <= len(caller_source_lines)
+                        else source_code
+                    )
+                    sink_source_lines = sources[sink_path][1].splitlines()
+                    sink_flow_code = (
+                        sink_source_lines[sink_line - 1].strip()
+                        if 0 < sink_line <= len(sink_source_lines)
+                        else sink_code
+                    )
+                    call_flow_code = (
+                        caller_source_lines[call.lineno - 1].strip()
+                        if 0 < call.lineno <= len(caller_source_lines)
+                        else call_code
+                    )
+                    intermediate_flow_steps = []
+                    for from_key, to_key in zip(sink_chain, sink_chain[1:]):
+                        from_function = function_nodes.get(from_key)
+                        if from_function is None:
+                            continue
+                        transfer_call = next(
+                            (
+                                item
+                                for item in ast.walk(from_function)
+                                if isinstance(item, ast.Call)
+                                and resolve_project_call(from_key[0], item) == to_key
+                            ),
+                            None,
+                        )
+                        if transfer_call is None:
+                            continue
+                        transfer_lines = sources[from_key[0]][1].splitlines()
+                        transfer_code = (
+                            transfer_lines[transfer_call.lineno - 1].strip()
+                            if 0 < transfer_call.lineno <= len(transfer_lines)
+                            else ast.unparse(transfer_call)
+                        )
+                        intermediate_flow_steps.append({
+                            "file": parsed[from_key[0]][1],
+                            "line": transfer_call.lineno,
+                            "message": (
+                                "Untrusted data is passed to another "
+                                "function that propagates it."
+                            ),
+                            "code": transfer_code,
+                        })
                     chain_steps = [
                         f"{parsed[path][1]}:{function_name}"
                         for path, function_name in function_chain
@@ -3728,6 +4457,32 @@ def _cross_file_python_findings(
                             f"Function chain: {' -> '.join(chain_steps)}"
                             f"\nTarget sink {sink_relative}:{sink_line}: {sink_code}"
                         ),
+                        "code_flow": [
+                            {
+                                "file": caller_relative,
+                                "line": source_line,
+                                "message": "Untrusted data enters the program.",
+                                "code": source_flow_code,
+                            },
+                            {
+                                "file": caller_relative,
+                                "line": call.lineno,
+                                "message": (
+                                    "Untrusted data is passed to a function "
+                                    "that propagates it."
+                                ),
+                                "code": call_flow_code,
+                            },
+                            *intermediate_flow_steps,
+                            {
+                                "file": sink_relative,
+                                "line": sink_line,
+                                "message": (
+                                    "Untrusted data reaches a security-sensitive sink."
+                                ),
+                                "code": sink_flow_code,
+                            },
+                        ],
                         "function_context": function_context[:1500],
                         "call_chain": chain,
                         "encoding": "utf-8",
@@ -3765,7 +4520,7 @@ def _class_attribute_taint_findings(
             ]
             attribute_sources: dict[
                 str,
-                list[tuple[str, int, str, set[str]]],
+                list[tuple[str, int, str, int, str, set[str]]],
             ] = {}
             for method in methods:
                 local_sources: dict[str, tuple[int, str]] = {}
@@ -3847,6 +4602,10 @@ def _class_attribute_taint_findings(
                                     method.name,
                                     source[0],
                                     source[1],
+                                    getattr(target, "lineno", statement.lineno),
+                                    ast.get_source_segment(
+                                        source_text, target
+                                    ) or ast.unparse(target),
                                     set(sanitized_sinks),
                                 )
                                 values = attribute_sources.setdefault(attr, [])
@@ -3886,6 +4645,8 @@ def _class_attribute_taint_findings(
                                 setter_name,
                                 source_line,
                                 source_code,
+                                attribute_line,
+                                attribute_code,
                                 sanitized_sinks,
                             ) in attribute_sources.get(
                                 attribute,
@@ -3896,6 +4657,22 @@ def _class_attribute_taint_findings(
                                 call_code = (
                                     ast.get_source_segment(source_text, call)
                                     or ast.unparse(call)
+                                )
+                                source_lines = source_text.splitlines()
+                                source_flow_code = (
+                                    source_lines[source_line - 1].strip()
+                                    if 0 < source_line <= len(source_lines)
+                                    else source_code
+                                )
+                                attribute_flow_code = (
+                                    source_lines[attribute_line - 1].strip()
+                                    if 0 < attribute_line <= len(source_lines)
+                                    else attribute_code
+                                )
+                                sink_flow_code = (
+                                    source_lines[call.lineno - 1].strip()
+                                    if 0 < call.lineno <= len(source_lines)
+                                    else call_code
                                 )
                                 try:
                                     function_context = (
@@ -3920,6 +4697,34 @@ def _class_attribute_taint_findings(
                                         f"Source {relative_path}:{source_line}: {source_code}\n"
                                         f"Target sink {relative_path}:{call.lineno}: {call_code}"
                                     ),
+                                    "code_flow": [
+                                        {
+                                            "file": relative_path,
+                                            "line": source_line,
+                                            "message": (
+                                                "Untrusted data enters the program."
+                                            ),
+                                            "code": source_flow_code,
+                                        },
+                                        {
+                                            "file": relative_path,
+                                            "line": attribute_line,
+                                            "message": (
+                                                "Untrusted data is stored in a "
+                                                "class attribute."
+                                            ),
+                                            "code": attribute_flow_code,
+                                        },
+                                        {
+                                            "file": relative_path,
+                                            "line": call.lineno,
+                                            "message": (
+                                                "Untrusted data reaches a "
+                                                "security-sensitive sink."
+                                            ),
+                                            "code": sink_flow_code,
+                                        },
+                                    ],
                                     "function_context": function_context[:1500],
                                     "call_chain": (
                                         f"{relative_path}:{class_node.name}.{setter_name} -> "
@@ -4041,6 +4846,94 @@ def _add_iac_finding(line_issues: dict[int, str], lineno: int, issue: str):
         line_issues[lineno] = issue
     elif issue not in existing:
         line_issues[lineno] = f"{existing}; {issue}"
+
+
+_GITHUB_ACTIONS_UNTRUSTED_EXPRESSIONS = re.compile(
+    r"\$\{\{\s*github\.(?:"
+    r"event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body)|"
+    r"comment\.body|discussion\.title)|head_ref"
+    r")\s*\}\}",
+    re.IGNORECASE,
+)
+
+
+def _scan_github_actions_workflow(lines: list[str], line_issues: dict[int, str]):
+    steps_indent: int | None = None
+    step_lines: list[tuple[int, str]] = []
+
+    def inspect_step(step: list[tuple[int, str]]) -> None:
+        for index, (lineno, line) in enumerate(step):
+            run_match = re.match(r"^\s*(?:-\s+)?run\s*:\s*(.*)$", line)
+            if not run_match:
+                continue
+            run_indent = line.index("run")
+            run_value = run_match.group(1).strip()
+            if run_value.startswith(("|", ">")):
+                run_lines = []
+                for body_lineno, body_line in step[index + 1:]:
+                    if body_line.strip() and len(body_line) - len(body_line.lstrip()) <= run_indent:
+                        break
+                    run_lines.append((body_lineno, body_line))
+            else:
+                run_lines = [(lineno, run_value)]
+
+            for body_lineno, body_line in run_lines:
+                match = _GITHUB_ACTIONS_UNTRUSTED_EXPRESSIONS.search(body_line)
+                if match:
+                    issue = "GitHub Actions Workflow Injection"
+                    line_issues[(body_lineno, match.start(), issue)] = issue
+
+    for lineno, line in enumerate(lines, start=1):
+        steps_match = re.match(r"^(\s*)steps\s*:", line)
+        if steps_match:
+            steps_indent = len(steps_match.group(1))
+            step_lines = []
+            continue
+        if steps_indent is None:
+            continue
+
+        indent = len(line) - len(line.lstrip())
+        if line.strip() and indent <= steps_indent:
+            inspect_step(step_lines)
+            steps_indent = None
+            step_lines = []
+            continue
+
+        if re.match(r"^\s*-\s*", line) and indent > steps_indent:
+            inspect_step(step_lines)
+            step_lines = [(lineno, line)]
+        elif step_lines:
+            step_lines.append((lineno, line))
+
+    inspect_step(step_lines)
+
+
+def _scan_kubernetes_manifest(lines: list[str], line_issues: dict[int, str]):
+    has_api_version = any(
+        re.match(r"^\s*apiVersion\s*:", line) for line in lines
+    )
+    has_kind = any(re.match(r"^\s*kind\s*:", line) for line in lines)
+    if not (has_api_version and has_kind):
+        return
+
+    insecure_setting = re.compile(
+        r"^\s*(?:privileged|hostNetwork|hostPID|allowPrivilegeEscalation)"
+        r"\s*:\s*true\s*(?:#.*)?$",
+        re.IGNORECASE,
+    )
+    for lineno, line in enumerate(lines, start=1):
+        match = insecure_setting.match(line)
+        if match:
+            issue = "Insecure Kubernetes Pod Security Context"
+            line_issues[(lineno, match.start(), issue)] = issue
+
+
+def _is_github_actions_workflow(file_path: Path) -> bool:
+    parts = file_path.parts
+    return file_path.suffix.lower() in {".yml", ".yaml"} and any(
+        parts[index:index + 2] == (".github", "workflows")
+        for index in range(len(parts) - 1)
+    )
 
 
 def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
@@ -4262,7 +5155,8 @@ def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
 _TREE_SITTER_SOURCES = re.compile(
     r"""(?:\b(?:req|request)\s*\.\s*(?:query|params|body|GET|POST)|"""
     r"""\bprocess\s*\.\s*argv\b|\bsys\s*\.\s*argv\b|\binput\s*\(|"""
-    r"""\$_(?:GET|POST|REQUEST|COOKIE)\b|\bargv\s*\[)""",
+    r"""\$_(?:GET|POST|REQUEST|COOKIE)\b|\bargv\s*\[|"""
+    r"""\bgetenv\s*\()""",
     re.IGNORECASE,
 )
 _TREE_SITTER_SANITIZERS = re.compile(
@@ -4302,7 +5196,12 @@ def _tree_sitter_parser(ext: str):
         return None
 
 
-def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, str], str]:
+def _tree_sitter_taint_findings(
+    content: str,
+    ext: str,
+    code_flows: dict[tuple[int, str], list[dict]] | None = None,
+    relative_path: str = "",
+) -> dict[tuple[int, int, str], str]:
     """Track simple source-to-assignment-to-sink flows in supported grammars."""
     parser = _tree_sitter_parser(ext)
     if parser is None:
@@ -4310,6 +5209,7 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
     tree = parser.parse(content.encode("utf-8", errors="ignore"))
     root = tree.root_node
     tainted: set[str] = set()
+    taint_paths: dict[str, list[dict]] = {}
     aliases: dict[str, str] = {}
     findings: dict[tuple[int, int, str], str] = {}
     source_pattern = _TREE_SITTER_SOURCES
@@ -4322,6 +5222,16 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
         return content_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
 
     content_bytes = content.encode("utf-8", errors="ignore")
+    source_lines = content.splitlines()
+
+    def flow_step(lineno: int, message: str) -> dict:
+        code = source_lines[lineno - 1].strip()[:500] if 0 < lineno <= len(source_lines) else ""
+        return {
+            "file": relative_path,
+            "line": lineno,
+            "message": message,
+            "code": code,
+        }
 
     def name_from_node(node) -> str:
         text = node_text(node).strip()
@@ -4358,12 +5268,39 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
                 if variable:
                     if sanitizer_pattern.search(expression):
                         tainted.discard(variable)
+                        taint_paths.pop(variable, None)
                     elif source_pattern.search(expression) or any(
                         references_variable(expression, name) for name in tainted
                     ):
+                        referenced_paths = [
+                            taint_paths[name]
+                            for name in tainted
+                            if references_variable(expression, name)
+                            and name in taint_paths
+                        ]
+                        if referenced_paths:
+                            path = list(referenced_paths[0])
+                        else:
+                            source_line = right.start_point[0] + 1
+                            path = [flow_step(
+                                source_line,
+                                "Untrusted data enters the program.",
+                            )]
+                        assignment_line = node.start_point[0] + 1
+                        assignment = flow_step(
+                            assignment_line,
+                            f"Untrusted data is assigned to '{variable}'.",
+                        )
+                        if (
+                            path[-1]["line"] != assignment_line
+                            or path[-1]["code"] != assignment["code"]
+                        ):
+                            path.append(assignment)
+                        taint_paths[variable] = path
                         tainted.add(variable)
                     else:
                         tainted.discard(variable)
+                        taint_paths.pop(variable, None)
 
                     alias = re.fullmatch(r"\s*(eval|Function)\s*", expression)
                     if alias:
@@ -4391,7 +5328,10 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
 
         issue = None
         if is_js:
-            if re.search(r"(?:^|\.)(?:eval|Function|exec|execSync|runInNewContext)$", effective_callee):
+            if re.search(
+                r"(?:^|\.)(?:eval|Function|exec|execSync|spawnSync|runInNewContext)$",
+                effective_callee,
+            ):
                 if is_tainted:
                     issue = "Code Execution Risk (Tree-sitter Taint Flow)"
             elif re.search(r"(?:^|\.)query$", effective_callee) and is_tainted:
@@ -4400,13 +5340,41 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
             if re.search(r"(?:^|::|->)(?:system|exec|shell_exec|passthru|unserialize)$", effective_callee):
                 if is_tainted or effective_callee.endswith("unserialize"):
                     issue = "Dangerous Code / Command Execution (Tree-sitter Taint Flow)"
-        elif is_c and re.search(r"(?:^|\.)(?:strcpy|sprintf|gets|popen)$", effective_callee):
+        elif is_c and re.search(
+            r"(?:^|\.)(?:strcpy|strcat|sprintf|vsprintf)$",
+            effective_callee,
+        ):
+            if is_tainted:
+                issue = "C Buffer Overflow Risk (Tree-sitter Taint Flow)"
+        elif is_c and re.search(r"(?:^|\.)(?:gets|popen)$", effective_callee):
             if is_tainted or effective_callee.endswith(".gets") or effective_callee == "gets":
                 issue = "Unsafe C Sink (Tree-sitter Taint Flow)"
 
         if issue:
             row, column = node.start_point
             findings[(row + 1, column, issue)] = issue
+            if code_flows is not None:
+                flow = next(
+                    (
+                        taint_paths[name]
+                        for name in tainted
+                        if references_variable(argument_text, name)
+                        and name in taint_paths
+                    ),
+                    None,
+                )
+                if flow is None:
+                    flow = [flow_step(
+                        row + 1,
+                        "Untrusted data enters the program.",
+                    )]
+                code_flows[(row + 1, issue)] = [
+                    *flow,
+                    flow_step(
+                        row + 1,
+                        "Untrusted data reaches a security-sensitive sink.",
+                    ),
+                ]
 
     if is_js:
         for node in nodes(root):
@@ -4414,6 +5382,52 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
                 continue
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
+            if left is None or right is None:
+                continue
+            left_text = node_text(left).strip()
+            if re.fullmatch(
+                r"""[\w$]+\s*\[\s*[^\]]+\s*\]\s*\[\s*[^\]]+\s*\]""",
+                left_text,
+            ):
+                right_text = node_text(right)
+                is_tainted = source_pattern.search(right_text) or any(
+                    references_variable(right_text, name) for name in tainted
+                )
+                block = node.parent
+                while block is not None and block.type not in {
+                    "statement_block",
+                    "program",
+                }:
+                    block = block.parent
+                preceding = ""
+                if block is not None:
+                    preceding = content_bytes[
+                        block.start_byte:node.start_byte
+                    ].decode("utf-8", errors="ignore")
+                proto_guard = re.search(
+                    r"""if\s*\([^)]*["']?__proto__["']?[^)]*\)\s*(?:\{\s*)?(?:return|continue|throw)\b""",
+                    preceding,
+                )
+                constructor_guard = re.search(
+                    r"""if\s*\([^)]*["']?constructor["']?[^)]*\)\s*(?:\{\s*)?(?:return|continue|throw)\b""",
+                    preceding,
+                )
+                if is_tainted and not (proto_guard and constructor_guard):
+                    row, column = node.start_point
+                    issue = "Prototype Pollution (Dynamic Nested Object Assignment)"
+                    findings[(row + 1, column, issue)] = issue
+                    if code_flows is not None:
+                        source_line = right.start_point[0] + 1
+                        flow = [flow_step(
+                            source_line,
+                            "Untrusted data enters the program.",
+                        )]
+                        flow.append(flow_step(
+                            row + 1,
+                            "Untrusted data reaches a dynamic nested object assignment.",
+                        ))
+                        code_flows[(row + 1, issue)] = flow
+
             if left is None or right is None or "innerHTML" not in node_text(left):
                 continue
             expression = node_text(right)
@@ -4425,6 +5439,28 @@ def _tree_sitter_taint_findings(content: str, ext: str) -> dict[tuple[int, int, 
                 row, column = node.start_point
                 issue = "XSS (Tree-sitter Taint Flow: innerHTML)"
                 findings[(row + 1, column, issue)] = issue
+                if code_flows is not None:
+                    flow = next(
+                        (
+                            taint_paths[name]
+                            for name in tainted
+                            if references_variable(expression, name)
+                            and name in taint_paths
+                        ),
+                        None,
+                    )
+                    if flow is None:
+                        flow = [flow_step(
+                            right.start_point[0] + 1,
+                            "Untrusted data enters the program.",
+                        )]
+                    code_flows[(row + 1, issue)] = [
+                        *flow,
+                        flow_step(
+                            row + 1,
+                            "Untrusted data reaches an HTML injection sink.",
+                        ),
+                    ]
 
     return findings
 
@@ -4467,6 +5503,9 @@ def _scan_text_content(
     content: str,
     ext: str,
     filename: str | None = None,
+    code_flows: dict[tuple[int, str], list[dict]] | None = None,
+    relative_path: str | None = None,
+    custom_sanitizers: set[str] | None = None,
 ) -> tuple[dict[int, str], bool]:
     """Return (line -> finding name, whether parsing succeeded)."""
     lines = content.splitlines()
@@ -4505,7 +5544,12 @@ def _scan_text_content(
     if ext == ".dockerfile":
         _scan_dockerfile(lines, line_issues)
     elif ext == ".py":
-        findings, parse_ok = _parse_python(content)
+        findings, parse_ok = _parse_python(
+            content,
+            code_flows=code_flows,
+            relative_path=relative_path or filename or "",
+            custom_sanitizers=custom_sanitizers,
+        )
         for lineno, issue in findings:
             if 1 <= lineno <= len(lines) and len(lines[lineno - 1]) > 300:
                 token = re.search(
@@ -4541,7 +5585,12 @@ def _scan_text_content(
             _apply_card_numbers(lines, line_issues)
 
     if ext in JS_EXTENSIONS or ext == ".php" or ext in C_EXTENSIONS:
-        line_issues.update(_tree_sitter_taint_findings(content, ext))
+        line_issues.update(_tree_sitter_taint_findings(
+            content,
+            ext,
+            code_flows=code_flows,
+            relative_path=relative_path or filename or "",
+        ))
 
     if ext in JS_EXTENSIONS:
         decoded_to_sink = re.compile(
@@ -4573,6 +5622,54 @@ def _scan_text_content(
         _scan_docker_compose(lines, line_issues)
 
     _apply_generic_secrets(secret_scan_lines, ext, line_issues)
+
+    def finding_families(issue: str) -> set[str]:
+        lowered = issue.casefold()
+        families = set()
+        if "sql" in lowered:
+            families.add("sql-injection")
+        if "xss" in lowered and "ssti" not in lowered:
+            families.add("xss")
+        if any(term in lowered for term in ("command", "code execution", "eval")):
+            families.add("code-execution")
+        if "path traversal" in lowered:
+            families.add("path-traversal")
+        if "ssrf" in lowered:
+            families.add("ssrf")
+        return families
+
+    if code_flows:
+        for tree_key, tree_issue in list(line_issues.items()):
+            if "Tree-sitter Taint Flow" not in tree_issue:
+                continue
+            lineno = tree_key[0] if isinstance(tree_key, tuple) else tree_key
+            tree_flow = code_flows.get((lineno, tree_issue))
+            if not tree_flow:
+                continue
+            tree_families = finding_families(tree_issue)
+            if not tree_families:
+                continue
+
+            matching_regex_keys = []
+            for regex_key, regex_issue in line_issues.items():
+                if "Tree-sitter Taint Flow" in regex_issue:
+                    continue
+                regex_lineno = (
+                    regex_key[0] if isinstance(regex_key, tuple) else regex_key
+                )
+                if (
+                    regex_lineno == lineno
+                    and finding_families(regex_issue) & tree_families
+                ):
+                    matching_regex_keys.append((regex_key, regex_issue))
+
+            if matching_regex_keys:
+                for _, regex_issue in matching_regex_keys:
+                    if not code_flows.get((lineno, regex_issue)):
+                        code_flows[(lineno, regex_issue)] = [
+                            dict(step) for step in tree_flow
+                        ]
+
     return line_issues, parse_ok
 
 
@@ -4727,11 +5824,15 @@ def _scan_binary_file(file_path: Path, rel_path: str) -> list[dict]:
     return findings
 
 
-def _scan_apk_file(file_path: Path, rel_path: str) -> list[dict]:
+def _scan_apk_file(
+    file_path: Path,
+    rel_path: str,
+    scan_stats: dict,
+) -> list[dict]:
     findings = []
     try:
         if file_path.stat().st_size > MAX_BINARY_BYTES:
-            SCAN_STATS["skipped_large"].append(rel_path)
+            scan_stats["skipped_large"].append(rel_path)
             return findings
     except OSError:
         return findings
@@ -4753,7 +5854,9 @@ def _scan_apk_file(file_path: Path, rel_path: str) -> list[dict]:
                 any(info.file_size > MAX_APK_ENTRY_BYTES for info in relevant_entries)
                 or expanded_size > MAX_APK_UNCOMPRESSED_BYTES
             ):
-                SCAN_STATS["skipped_large"].append(f"{rel_path} (APK expanded content limit)")
+                scan_stats["skipped_large"].append(
+                    f"{rel_path} (APK expanded content limit)"
+                )
                 return findings
 
             if manifest:
@@ -4870,34 +5973,206 @@ def _enclosing_function_context(content: str, lineno: int) -> str:
 # ---------------------------------------------------------------------------
 # Main scanning function.
 # ---------------------------------------------------------------------------
-def scan_directory(target_path: str) -> list[dict]:
-    """Scan text, code, binary, and APK files in a directory and return suspicious findings.
-
-    Note: No findings does not mean the target is clean. Check get_scan_stats()
-    for scanned and skipped file types.
-    """
-    root = Path(target_path).resolve()
+def _scan_single_file(
+    file_path: Path,
+    rel_path: str,
+    ext: str,
+    project_config: ProjectConfig | None = None,
+) -> tuple[list[dict], tuple[str, str] | None, dict]:
+    """Analyze one file without modifying shared scan state."""
     findings: list[dict] = []
-    python_sources: dict[Path, tuple[str, str]] = {}
-
-    SCAN_STATS.clear()
-    SCAN_STATS.update({
+    python_source = None
+    stats = {
         "scanned": 0,
         "scanned_by_ext": {},
         "unsupported": {},
         "parse_errors": [],
         "skipped_large": [],
         "capped": [],
-    })
+    }
+
+    def count_scanned() -> None:
+        stats["scanned"] += 1
+        stats["scanned_by_ext"][ext] = stats["scanned_by_ext"].get(ext, 0) + 1
+
+    if ext in APK_EXTENSIONS:
+        try:
+            if file_path.stat().st_size > MAX_BINARY_BYTES:
+                stats["skipped_large"].append(rel_path)
+                return findings, python_source, stats
+        except OSError:
+            return findings, python_source, stats
+        count_scanned()
+        findings.extend(_scan_apk_file(file_path, rel_path, stats))
+        return findings, python_source, stats
+
+    if ext in BINARY_EXTENSIONS:
+        try:
+            if file_path.stat().st_size > MAX_BINARY_BYTES:
+                stats["skipped_large"].append(rel_path)
+                return findings, python_source, stats
+        except OSError:
+            return findings, python_source, stats
+        count_scanned()
+        findings.extend(_scan_binary_file(file_path, rel_path))
+        return findings, python_source, stats
+
+    if ext in TEXT_EXTENSIONS:
+        try:
+            if file_path.stat().st_size > MAX_TEXT_BYTES:
+                stats["skipped_large"].append(rel_path)
+                return findings, python_source, stats
+            content, source_encoding = decode_source_bytes(file_path.read_bytes())
+        except OSError:
+            return findings, python_source, stats
+
+        count_scanned()
+        lines = content.splitlines()
+        if ext == ".py":
+            python_source = (rel_path, content)
+        file_code_flows: dict[tuple[int, str], list[dict]] = {}
+        line_issues, parse_ok = _scan_text_content(
+            content,
+            ext,
+            file_path.name,
+            code_flows=file_code_flows,
+            relative_path=rel_path,
+            custom_sanitizers=set(project_config.custom_sanitizers)
+            if project_config else None,
+        )
+        if ext in {".yml", ".yaml"}:
+            _scan_kubernetes_manifest(lines, line_issues)
+            if _is_github_actions_workflow(file_path):
+                _scan_github_actions_workflow(lines, line_issues)
+        if not parse_ok:
+            stats["parse_errors"].append(rel_path)
+
+        per_rule: dict[str, int] = {}
+        for issue_key in sorted(
+            line_issues,
+            key=lambda key: (key[0], key[1]) if isinstance(key, tuple) else (key, -1),
+        ):
+            if isinstance(issue_key, tuple):
+                lineno, match_offset, _ = issue_key
+            else:
+                lineno, match_offset = issue_key, None
+            issue = line_issues[issue_key]
+            per_rule[issue] = per_rule.get(issue, 0) + 1
+            if per_rule[issue] > MAX_FINDINGS_PER_RULE:
+                if per_rule[issue] == MAX_FINDINGS_PER_RULE + 1:
+                    stats["capped"].append(f"{rel_path}: {issue}")
+                continue
+
+            idx = lineno - 1
+            if match_offset is not None and len(lines[idx]) > 300:
+                start_offset = max(0, match_offset - 250)
+                end_offset = min(len(lines[idx]), match_offset + 250)
+                code = lines[idx][start_offset:end_offset]
+                context = code
+            else:
+                start = max(0, idx - 6)
+                end = min(len(lines), idx + 7)
+                code = lines[idx].strip()[:500] if idx < len(lines) else ""
+                context = "\n".join(lines[start:end])
+            finding = {
+                "file": rel_path,
+                "abs_path": str(file_path),
+                "line": lineno,
+                "is_binary": False,
+                "issue": issue,
+                "code": code,
+                "context": context,
+                "encoding": source_encoding,
+            }
+            if (
+                "GitHub Actions Workflow Injection" in issue
+                or "Insecure Kubernetes Pod Security Context" in issue
+            ):
+                finding["severity"] = "HIGH"
+            code_flow = file_code_flows.get((lineno, issue))
+            if code_flow:
+                finding["code_flow"] = code_flow
+            function_context = _enclosing_function_context(content, lineno)
+            if function_context:
+                finding["function_context"] = function_context
+            findings.append(finding)
+        if project_config:
+            for rule in project_config.custom_rules:
+                pattern = re.compile(rule["pattern"])
+                for match_index, match in enumerate(pattern.finditer(content)):
+                    if match_index >= MAX_FINDINGS_PER_RULE:
+                        break
+                    line_number = content.count("\n", 0, match.start()) + 1
+                    matched_text = match.group(0)
+                    line = lines[line_number - 1] if line_number <= len(lines) else ""
+                    findings.append({
+                        "file": rel_path,
+                        "abs_path": str(file_path),
+                        "line": line_number,
+                        "is_binary": False,
+                        "issue": rule["issue"],
+                        "code": (line.strip() or matched_text)[:500],
+                        "context": matched_text[:1500],
+                        "severity": rule["severity"].upper(),
+                        "rule_id": rule["id"],
+                    })
+        return findings, python_source, stats
+
+    if ext not in IGNORED_NON_CODE:
+        key = ext or "(no extension)"
+        stats["unsupported"][key] = stats["unsupported"].get(key, 0) + 1
+    return findings, python_source, stats
+
+
+def scan_directory(
+    target_path: str,
+    use_cache: bool = False,
+    baseline_fingerprints: set[str] | None = None,
+) -> list[dict]:
+    """Scan text, code, binary, and APK files in a directory and return suspicious findings.
+
+    Note: No findings does not mean the target is clean. Check get_scan_stats()
+    for scanned and skipped file types.
+    """
+
+    baseline_manager = BaselineManager()
+
+    def filter_baseline(findings: list[dict]) -> list[dict]:
+        if baseline_fingerprints is None:
+            return findings
+        filtered_findings = []
+        for finding in findings:
+            if baseline_manager.compute_fingerprint(finding) in baseline_fingerprints:
+                continue
+            filtered_findings.append(finding)
+        return filtered_findings
+
+    root = Path(target_path).resolve()
+    project_root = root if root.is_dir() else root.parent
+    project_config = ProjectConfig.load(project_root)
+
+    with SCAN_STATS_LOCK:
+        SCAN_STATS.clear()
+        SCAN_STATS.update({
+            "scanned": 0,
+            "scanned_by_ext": {},
+            "unsupported": {},
+            "parse_errors": [],
+            "skipped_large": [],
+            "capped": [],
+        })
 
     if not root.exists():
         raise FileNotFoundError(f"Target path not found: {root}")
 
     files = [root] if root.is_file() else root.rglob("*")
     scan_test_root = root.is_dir() and root.name in DEFAULT_EXCLUDED_TEST_DIRS
+    file_entries: list[tuple[Path, str, str, int, int]] = []
 
     for file_path in files:
         if any(part in IGNORE_DIRS for part in file_path.parts):
+            continue
+        if file_path.name in IGNORE_FILES:
             continue
         if root.is_dir() and not scan_test_root:
             relative_parts = file_path.relative_to(root).parts
@@ -4912,98 +6187,180 @@ def scan_directory(target_path: str) -> list[dict]:
 
         ext = _effective_ext(file_path)
         rel_path = file_path.name if root.is_file() else str(file_path.relative_to(root))
-
-        def count_scanned():
-            SCAN_STATS["scanned"] += 1
-            SCAN_STATS["scanned_by_ext"][ext] = SCAN_STATS["scanned_by_ext"].get(ext, 0) + 1
-
-        if ext in APK_EXTENSIONS:
-            try:
-                if file_path.stat().st_size > MAX_BINARY_BYTES:
-                    SCAN_STATS["skipped_large"].append(rel_path)
-                    continue
-            except OSError:
-                continue
-            count_scanned()
-            findings.extend(_scan_apk_file(file_path, rel_path))
+        if project_config.excludes(rel_path):
             continue
-
-        if ext in BINARY_EXTENSIONS:
-            try:
-                if file_path.stat().st_size > MAX_BINARY_BYTES:
-                    SCAN_STATS["skipped_large"].append(rel_path)
-                    continue
-            except OSError:
-                continue
-            count_scanned()
-            findings.extend(_scan_binary_file(file_path, rel_path))
+        try:
+            file_stat = file_path.stat()
+        except OSError:
             continue
+        file_entries.append(
+            (file_path, rel_path, ext, file_stat.st_size, file_stat.st_mtime_ns)
+        )
 
-        if ext in TEXT_EXTENSIONS:
-            try:
-                if file_path.stat().st_size > MAX_TEXT_BYTES:
-                    SCAN_STATS["skipped_large"].append(rel_path)
-                    continue
-                content, source_encoding = decode_source_bytes(file_path.read_bytes())
-            except OSError:
-                continue
-
-            count_scanned()
-            lines = content.splitlines()
-            if ext == ".py":
-                python_sources[file_path] = (rel_path, content)
-            line_issues, parse_ok = _scan_text_content(content, ext, file_path.name)
-            if not parse_ok:
-                SCAN_STATS["parse_errors"].append(rel_path)
-
-            per_rule: dict[str, int] = {}
-            for issue_key in sorted(
-                line_issues,
-                key=lambda key: (key[0], key[1]) if isinstance(key, tuple) else (key, -1),
+    file_entries.sort(key=lambda item: item[1])
+    cache = ScanCache(root if root.is_dir() else root.parent) if use_cache else None
+    if cache is not None:
+        fingerprint_entries = []
+        for file_path, rel_path, ext, size, mtime_ns in file_entries:
+            digest = None
+            max_size = (
+                MAX_TEXT_BYTES if ext in TEXT_EXTENSIONS
+                else MAX_BINARY_BYTES if ext in BINARY_EXTENSIONS | APK_EXTENSIONS
+                else None
+            )
+            if max_size is not None and size <= max_size:
+                try:
+                    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                except OSError:
+                    pass
+            fingerprint_entries.append(
+                (rel_path, size, mtime_ns, digest)
+            )
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "files": fingerprint_entries,
+                    "config": {
+                        "custom_sanitizers": project_config.custom_sanitizers,
+                        "custom_rules": project_config.custom_rules,
+                    },
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        cached_findings = cache.get_static_findings(fingerprint)
+        if isinstance(cached_findings, list):
+            cached_stats = cache.get_static_stats(fingerprint)
+            if (
+                isinstance(cached_stats, dict)
+                and isinstance(cached_stats.get("scanned"), int)
+                and isinstance(cached_stats.get("scanned_by_ext"), dict)
+                and isinstance(cached_stats.get("unsupported"), dict)
+                and all(
+                    isinstance(cached_stats.get(key), list)
+                    for key in ("parse_errors", "skipped_large", "capped")
+                )
             ):
-                if isinstance(issue_key, tuple):
-                    lineno, match_offset, _ = issue_key
-                else:
-                    lineno, match_offset = issue_key, None
-                issue = line_issues[issue_key]
-                per_rule[issue] = per_rule.get(issue, 0) + 1
-                if per_rule[issue] > MAX_FINDINGS_PER_RULE:
-                    if per_rule[issue] == MAX_FINDINGS_PER_RULE + 1:
-                        SCAN_STATS["capped"].append(f"{rel_path}: {issue}")
-                    continue
+                with SCAN_STATS_LOCK:
+                    SCAN_STATS.update(cached_stats)
+            return filter_baseline(cached_findings)
 
-                idx = lineno - 1
-                if match_offset is not None and len(lines[idx]) > 300:
-                    start_offset = max(0, match_offset - 250)
-                    end_offset = min(len(lines[idx]), match_offset + 250)
-                    code = lines[idx][start_offset:end_offset]
-                    context = code
-                else:
-                    start = max(0, idx - 6)
-                    end = min(len(lines), idx + 7)
-                    code = lines[idx].strip()[:500] if idx < len(lines) else ""
-                    context = "\n".join(lines[start:end])
-                finding = {
-                    "file": rel_path,
-                    "abs_path": str(file_path),
-                    "line": lineno,
-                    "is_binary": False,
-                    "issue": issue,
-                    "code": code,
-                    "context": context,
-                    "encoding": source_encoding,
-                }
-                function_context = _enclosing_function_context(content, lineno)
-                if function_context:
-                    finding["function_context"] = function_context
-                findings.append(finding)
+    scan_parameters = inspect.signature(_scan_single_file).parameters.values()
+    supports_project_config = any(
+        parameter.name == "project_config"
+        and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in scan_parameters
+    )
+
+    def scan_entry(entry):
+        if project_config is not None and supports_project_config:
+            result = _scan_single_file(
+                entry[0], entry[1], entry[2], project_config=project_config
+            )
+        else:
+            result = _scan_single_file(entry[0], entry[1], entry[2])
+        return entry[1], result
+
+    if len(file_entries) > 1:
+        with ThreadPoolExecutor() as executor:
+            scanned_entries = list(executor.map(scan_entry, file_entries))
+    else:
+        scanned_entries = [scan_entry(entry) for entry in file_entries]
+    scanned_entries.sort(key=lambda item: item[0])
+
+    unfiltered_findings: list[dict] = []
+    python_sources: dict[Path, tuple[str, str]] = {}
+    for _, (file_findings, python_source, stats) in scanned_entries:
+        unfiltered_findings.extend(file_findings)
+        if python_source is not None:
+            source_rel_path, content = python_source
+            source_path = root / source_rel_path if root.is_dir() else root
+            python_sources[source_path] = (source_rel_path, content)
+        with SCAN_STATS_LOCK:
+            SCAN_STATS["scanned"] += stats["scanned"]
+            for ext, count in stats["scanned_by_ext"].items():
+                SCAN_STATS["scanned_by_ext"][ext] = (
+                    SCAN_STATS["scanned_by_ext"].get(ext, 0) + count
+                )
+            for ext, count in stats["unsupported"].items():
+                SCAN_STATS["unsupported"][ext] = (
+                    SCAN_STATS["unsupported"].get(ext, 0) + count
+                )
+            for key in ("parse_errors", "skipped_large", "capped"):
+                SCAN_STATS[key].extend(stats[key])
+
+    unfiltered_findings.extend(
+        _cross_file_python_findings(
+            root if root.is_dir() else root.parent,
+            python_sources,
+        )
+    )
+    unfiltered_findings = sorted(
+        unfiltered_findings,
+        key=lambda finding: (
+            finding.get("file", ""),
+            finding.get("line", 0),
+            finding.get("issue", ""),
+            finding.get("code", ""),
+        ),
+    )
+    unfiltered_findings = _deduplicate_findings(unfiltered_findings)
+    _mark_suppressed_findings(unfiltered_findings)
+    if cache is not None:
+        with SCAN_STATS_LOCK:
+            cached_stats = {
+                "scanned": SCAN_STATS["scanned"],
+                "scanned_by_ext": dict(SCAN_STATS["scanned_by_ext"]),
+                "unsupported": dict(SCAN_STATS["unsupported"]),
+                "parse_errors": list(SCAN_STATS["parse_errors"]),
+                "skipped_large": list(SCAN_STATS["skipped_large"]),
+                "capped": list(SCAN_STATS["capped"]),
+            }
+        cache.set_static_findings(
+            fingerprint,
+            unfiltered_findings,
+            stats=cached_stats,
+        )
+    return filter_baseline(unfiltered_findings)
+
+
+def filter_findings_by_changed_lines(
+    findings: list[dict],
+    changed_lines: dict[Path, set[int]],
+    scan_root: Path,
+) -> list[dict]:
+    """Keep findings whose location or code-flow steps touch changed lines."""
+    normalized_changes = {
+        path.resolve(): lines for path, lines in changed_lines.items()
+    }
+
+    def changed_line(path: Path, line: int) -> bool:
+        return line in normalized_changes.get(path.resolve(), set())
+
+    filtered = []
+    for finding in findings:
+        finding_path = Path(finding["abs_path"]).resolve() if finding.get("abs_path") else None
+        line = finding.get("line")
+        if finding_path is not None and isinstance(line, int) and changed_line(finding_path, line):
+            filtered.append(finding)
             continue
 
-        if ext not in IGNORED_NON_CODE:
-            key = ext or "(no extension)"
-            SCAN_STATS["unsupported"][key] = SCAN_STATS["unsupported"].get(key, 0) + 1
+        for step in finding.get("code_flow", []):
+            step_line = step.get("line")
+            step_file = step.get("file")
+            if not isinstance(step_line, int) or not step_file:
+                continue
+            step_path = Path(step_file)
+            if step_path.is_absolute():
+                candidate = step_path
+            elif finding_path is not None and step_file == finding.get("file"):
+                candidate = finding_path
+            else:
+                candidate = scan_root / step_path
+            if changed_line(candidate, step_line):
+                filtered.append(finding)
+                break
 
-    findings.extend(_cross_file_python_findings(root if root.is_dir() else root.parent, python_sources))
-    findings = _deduplicate_findings(findings)
-    _mark_suppressed_findings(findings)
-    return findings
+    return filtered

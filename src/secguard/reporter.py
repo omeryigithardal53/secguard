@@ -145,6 +145,31 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
             },
         }],
     }
+    code_flow = finding.get("code_flow")
+    if isinstance(code_flow, list) and code_flow:
+        locations = []
+        for step in code_flow:
+            if not isinstance(step, dict):
+                continue
+            step_file = str(step.get("file", file_path)).replace("\\", "/")
+            step_line = step.get("line", 1)
+            try:
+                step_line = max(1, int(step_line))
+            except (TypeError, ValueError):
+                step_line = 1
+            locations.append({
+                "location": {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": step_file},
+                        "region": {"startLine": step_line},
+                    },
+                    "message": {"text": str(step.get("message", ""))},
+                },
+            })
+        if locations:
+            result["codeFlows"] = [{
+                "threadFlows": [{"locations": locations}],
+            }]
     properties = {}
     if finding.get("commit"):
         properties["commit"] = str(finding["commit"])

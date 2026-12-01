@@ -1,0 +1,5 @@
+- id: secguard
+  name: SecGuard SAST Scan
+  entry: secguard scan --diff --no-ai --no-deps
+  language: python
+  pass_filenames: false

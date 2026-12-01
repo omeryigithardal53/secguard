@@ -1,5 +1,6 @@
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import hashlib
 import io
 import json
 import math
@@ -12,6 +13,7 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 import httpx
 from openai import APIConnectionError, OpenAI
+from secguard.cache import ScanCache, make_ai_key
 from secguard.config import fetch_active_models, load_config, select_next_active_model
 from secguard.scanner import decode_source_bytes
 
@@ -1450,6 +1452,7 @@ def _analyze_finding_batch(
 def analyze_findings(
     findings: list[dict],
     local: bool = False,
+    cache: ScanCache | None = None,
 ) -> list[dict | None]:
     """Analyze findings in bounded cross-file batches while preserving order."""
     if not findings:
@@ -1484,6 +1487,49 @@ def analyze_findings(
             )
         else:
             uncached_indexes.append(index)
+
+    cache_keys = {}
+    if cache is not None and uncached_indexes:
+        cfg = _local_config() if local else (load_config() or {})
+        provider = str(
+            cfg.get("provider")
+            or cfg.get("base_url")
+            or ("ollama" if local else "unknown")
+        )
+        model = str(cfg.get("model", "unknown"))
+        source_content_cache: dict[str, str] = {}
+        cache_misses = []
+        for index in uncached_indexes:
+            finding = findings[index]
+            abs_path = str(finding.get("abs_path") or "")
+            if abs_path:
+                if abs_path not in source_content_cache:
+                    try:
+                        source_bytes = Path(abs_path).read_bytes()
+                        source_content_cache[abs_path] = hashlib.sha256(
+                            source_bytes
+                        ).hexdigest()
+                    except OSError:
+                        source_content_cache[abs_path] = ""
+                file_content = source_content_cache[abs_path]
+            else:
+                file_content = str(
+                    finding.get("context")
+                    or finding.get("code")
+                    or ""
+                )
+            key = make_ai_key(file_content, finding, provider, model)
+            cache_keys[index] = key
+            cached_verdict = cache.get_ai_verdict(key)
+            if cached_verdict is None:
+                cache_misses.append(index)
+            else:
+                results[index] = _apply_finding_policy(
+                    finding,
+                    cached_verdict,
+                    _detect_language(finding.get("file", "")),
+                )
+        uncached_indexes = cache_misses
 
     grouped_indexes: dict[str, list[int]] = {}
     for index in uncached_indexes:
@@ -1527,6 +1573,8 @@ def analyze_findings(
             verdicts = future.result()
             for index, verdict in zip(indexes, verdicts):
                 results[index] = verdict
+                if cache is not None and verdict is not None:
+                    cache.set_ai_verdict(cache_keys[index], verdict)
     return results
 
 

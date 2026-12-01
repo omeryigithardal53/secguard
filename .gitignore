@@ -17,3 +17,5 @@ dist/
 *.temp
 report.json
 results.json
+.secguard-cache.json
+.secguard-baseline.json

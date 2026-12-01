@@ -1,18 +1,32 @@
 from contextlib import redirect_stdout
+import inspect
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import time
+from typing import Optional
 import typer
+from typer.core import TyperCommand
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
-from secguard.scanner import scan_directory, scan_git_history
+from secguard.scanner import (
+    filter_findings_by_changed_lines,
+    scan_directory,
+    scan_git_history,
+)
 from secguard.patcher import apply_patches, preview_patches
-from secguard.config import detect_provider_from_key, save_config, load_config
+from secguard.config import (
+    BaselineManager,
+    ProjectConfig,
+    detect_provider_from_key,
+    save_config,
+    load_config,
+)
 from secguard.ai_engine import analyze_finding, analyze_findings
+from secguard.cache import ScanCache
 from secguard.reporter import (
     render_json_report,
     render_markdown_report,
@@ -20,6 +34,7 @@ from secguard.reporter import (
     render_table_report,
     render_text_report,
 )
+from secguard.html_report import render_html_report
 from secguard.dependency_scanner import scan_dependencies
 
 app = typer.Typer(
@@ -27,6 +42,19 @@ app = typer.Typer(
     no_args_is_help=True,
     help="SecGuard - AI-assisted static application security testing (SAST) CLI.",
 )
+
+
+class OptionalDiffCommand(TyperCommand):
+    def parse_args(self, ctx, args):
+        normalized_args = []
+        for index, arg in enumerate(args):
+            normalized_args.append(arg)
+            if arg == "--diff" and (
+                index == len(args) - 1 or args[index + 1].startswith("-")
+            ):
+                normalized_args.append("HEAD")
+        return super().parse_args(ctx, normalized_args)
+
 
 from importlib.metadata import version as _pkg_version
 
@@ -57,7 +85,7 @@ def _normalize_fix_text(value: str) -> str:
     return value.replace("\\n", "\n")
 
 
-def _git_changed_lines(target: Path) -> dict[Path, set[int]]:
+def _git_changed_lines(target: Path, base_ref: str = "HEAD") -> dict[Path, set[int]]:
     target_path = target.resolve()
     search_path = target_path if target_path.is_dir() else target_path.parent
     try:
@@ -70,6 +98,12 @@ def _git_changed_lines(target: Path) -> dict[Path, set[int]]:
                 text=True,
             ).stdout.strip()
         ).resolve()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise ValueError(
+            "The target is not inside a Git repository; --diff requires a Git repository."
+        ) from error
+
+    try:
         has_head = subprocess.run(
             ["git", "rev-parse", "--verify", "HEAD"],
             cwd=repository_root,
@@ -77,9 +111,9 @@ def _git_changed_lines(target: Path) -> dict[Path, set[int]]:
             text=True,
         ).returncode == 0
         diff_args = ["git", "diff", "--no-ext-diff", "--no-renames", "--unified=0"]
-        if has_head:
+        if has_head or base_ref != "HEAD":
             diff = subprocess.run(
-                [*diff_args, "HEAD", "--"],
+                [*diff_args, base_ref, "--"],
                 cwd=repository_root,
                 check=True,
                 capture_output=True,
@@ -110,7 +144,7 @@ def _git_changed_lines(target: Path) -> dict[Path, set[int]]:
         ).stdout.splitlines()
     except (OSError, subprocess.CalledProcessError) as error:
         raise ValueError(
-            f"Could not read the Git working tree for --diff: {error}"
+            f"Could not read the Git diff from '{base_ref}': {error}"
         ) from error
 
     changes: dict[Path, set[int]] = {}
@@ -309,8 +343,13 @@ def config(
 app.command("setup", hidden=True)(config)
 
 
-@app.command(help="Scan source code and dependencies for security vulnerabilities.")
+@app.command(
+    cls=OptionalDiffCommand,
+    help="Scan source code and dependencies for security vulnerabilities.",
+    context_settings={"allow_extra_args": True},
+)
 def scan(
+    ctx: typer.Context,
     target: str = typer.Argument(".", help="File or directory to scan."),
     ai: bool = typer.Option(True, "--ai/--no-ai", help="Enable or disable AI verification."),
     fix: bool = typer.Option(False, "--fix", help="Automatically fix detected vulnerabilities in files."),
@@ -318,7 +357,7 @@ def scan(
     report_format: str = typer.Option(
         "table",
         "--format",
-        help="Report format: table, json, sarif, text, or md.",
+        help="Rapor biçimi: table, json, sarif, text, md veya html.",
     ),
     output: Path | None = typer.Option(
         None,
@@ -331,11 +370,12 @@ def scan(
         "--no-deps",
         help="Disable third-party dependency scanning.",
     ),
-    diff: bool = typer.Option(
+    no_cache: bool = typer.Option(
         False,
-        "--diff",
-        help="Scan only files and lines changed in Git.",
+        "--no-cache",
+        help="Disable reading and writing the local .secguard-cache.json cache.",
     ),
+    diff: Optional[str] = typer.Option(None, "--diff", help="Scan only changed Git files and lines; optionally provide a base ref (default: HEAD)."),
     history: bool = typer.Option(
         False,
         "--history",
@@ -352,14 +392,45 @@ def scan(
         "--fail-on",
         help="Exit with status 1 when a finding meets or exceeds this severity.",
     ),
+    baseline: Optional[Path] = typer.Option(
+        None,
+        "--baseline",
+        help="Path to a baseline JSON file; suppresses pre-existing findings.",
+    ),
+    update_baseline: Optional[Path] = typer.Option(
+        None,
+        "--update-baseline",
+        help="Write current findings to the specified baseline JSON file.",
+    ),
 ):
     """Scan source code and dependencies for security vulnerabilities."""
-    if report_format not in {"table", "json", "sarif", "text", "md"}:
+    diff_base = diff or "HEAD"
+    if ctx.args and diff is not None:
         raise typer.BadParameter(
-            "Must be one of: table, json, sarif, text, md.",
+            "--diff accepts at most one base reference.",
+            param_hint="'--diff'",
+        )
+    elif ctx.args:
+        raise typer.BadParameter(
+            "Unexpected argument.",
+            param_hint="scan",
+        )
+
+    if report_format not in {"table", "json", "sarif", "text", "md", "html"}:
+        raise typer.BadParameter(
+            "Şunlardan biri olmalı: table, json, sarif, text, md, html.",
             param_hint="'--format'",
         )
-    fail_on = _validate_fail_on(fail_on)
+    target_path = Path(target).resolve()
+    project_root = target_path if target_path.is_dir() else target_path.parent
+    try:
+        project_config = ProjectConfig.load(project_root)
+    except ValueError as error:
+        console.print(f"[bold red]Could not load project configuration:[/bold red] {error}")
+        raise typer.Exit(code=1) from error
+    fail_on = _validate_fail_on(
+        fail_on if fail_on is not None else project_config.fail_on
+    )
     if history and max_commits < 1:
         raise typer.BadParameter(
             "--max-commits must be at least 1.",
@@ -397,6 +468,8 @@ def scan(
             report = render_sarif_report(findings)
         elif report_format == "md":
             report = render_markdown_report(findings)
+        elif report_format == "html":
+            report = render_html_report(findings, target)
         elif report_format == "table":
             report = render_table_report(findings)
         else:
@@ -409,16 +482,70 @@ def scan(
                 console.print(f"[bold red]Could not write report:[/bold red] {e}")
                 raise typer.Exit(code=1)
             console.print(f"[bold green]Report saved as UTF-8:[/bold green] {output}")
+        elif report_format == "html":
+            typer.echo(report)
         elif report_format in {"json", "sarif"}:
             sys.stdout.write(report)
         elif report_format != "text":
             console.print(report, markup=False, highlight=False)
 
+    def scan_target(path: str) -> list[dict]:
+        scanner_parameters = inspect.signature(scan_directory).parameters.values()
+        supports_cache = any(
+            (
+                parameter.name == "use_cache"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
+        supports_baseline = any(
+            (
+                parameter.name == "baseline_fingerprints"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
+        scan_options = {}
+        if supports_cache:
+            scan_options["use_cache"] = not no_cache
+        if supports_baseline:
+            scan_options["baseline_fingerprints"] = baseline_fingerprints
+        return scan_directory(path, **scan_options)
+
+    baseline_manager = BaselineManager()
+    baseline_fingerprints = None
+    if baseline is not None:
+        try:
+            baseline_fingerprints = set(
+                baseline_manager.load_fingerprints(baseline)
+            )
+        except (OSError, ValueError) as error:
+            console.print(f"[bold red]Could not apply baseline:[/bold red] {error}")
+            raise typer.Exit(code=1) from error
+
+    def is_baseline_finding(finding: dict) -> bool:
+        return (
+            baseline_fingerprints is not None
+            and baseline_manager.compute_fingerprint(finding) in baseline_fingerprints
+        )
+
+    def filter_baseline(findings: list[dict]) -> list[dict]:
+        if baseline is None:
+            return findings
+        try:
+            return baseline_manager.filter_new_findings(baseline, findings)
+        except (OSError, ValueError) as error:
+            console.print(f"[bold red]Could not apply baseline:[/bold red] {error}")
+            raise typer.Exit(code=1) from error
+
     static_started = time.perf_counter()
+    all_candidates = []
     try:
-        if diff:
+        if diff is not None:
             try:
-                changed_lines = _git_changed_lines(Path(target))
+                changed_lines = _git_changed_lines(Path(target), diff_base)
             except ValueError as error:
                 raise typer.BadParameter(
                     str(error),
@@ -427,14 +554,27 @@ def scan(
             candidates = []
             scan_root = Path(target).resolve()
             for changed_file, changed_line_numbers in changed_lines.items():
-                for finding in scan_directory(str(changed_file)):
-                    if finding.get("line") not in changed_line_numbers:
-                        continue
+                scanned_file_findings = scan_target(str(changed_file))
+                for finding in scanned_file_findings:
                     if scan_root.is_dir():
                         finding["file"] = str(changed_file.relative_to(scan_root))
-                    candidates.append(finding)
+                file_findings = filter_baseline(scanned_file_findings)
+                filtered_findings = filter_findings_by_changed_lines(
+                    file_findings,
+                    {changed_file: changed_line_numbers},
+                    scan_root if scan_root.is_dir() else scan_root.parent,
+                )
+                all_candidates.extend(
+                    filter_findings_by_changed_lines(
+                        scanned_file_findings,
+                        {changed_file: changed_line_numbers},
+                        scan_root if scan_root.is_dir() else scan_root.parent,
+                    )
+                )
+                candidates.extend(filtered_findings)
         else:
-            candidates = scan_directory(target)
+            all_candidates = scan_target(target)
+            candidates = filter_baseline(all_candidates)
     except FileNotFoundError as e:
         console.print(f"[bold red]Error:[/bold red] {e}")
         raise typer.Exit(code=1)
@@ -442,15 +582,34 @@ def scan(
     history_findings = []
     if history:
         try:
-            history_findings = scan_git_history(target, max_commits=max_commits)
+            scanned_history = scan_git_history(target, max_commits=max_commits)
         except ValueError as error:
             console.print(f"[bold red]Could not scan Git history:[/bold red] {error}")
             raise typer.Exit(code=1)
+        all_candidates.extend(scanned_history)
+        history_findings = filter_baseline(scanned_history)
         candidates.extend(history_findings)
 
-    dependency_findings = [] if no_deps or diff else scan_dependencies(target)
+    scanned_dependencies = [] if no_deps or diff else scan_dependencies(target)
     static_elapsed = time.perf_counter() - static_started
+    all_candidates.extend(scanned_dependencies)
+    dependency_findings = filter_baseline(scanned_dependencies)
     candidates.extend(dependency_findings)
+    if update_baseline is not None:
+        try:
+            BaselineManager.save_baseline(update_baseline, all_candidates)
+        except OSError as error:
+            console.print(f"[bold red]Could not write baseline:[/bold red] {error}")
+            raise typer.Exit(code=1) from error
+    dependency_findings = [
+        item for item in candidates if item.get("is_dependency")
+    ]
+    history_findings = [
+        item for item in candidates if item.get("is_history")
+    ]
+    target_path = Path(target).resolve()
+    cache_root = target_path if target_path.is_dir() else target_path.parent
+    scan_cache = None if no_cache else ScanCache(cache_root)
     code_candidates = [
         item for item in candidates
         if not item.get("is_dependency")
@@ -480,7 +639,7 @@ def scan(
         )
 
     if not candidates:
-        if output is not None or report_format in {"json", "sarif", "md"}:
+        if output is not None or report_format in {"json", "sarif", "md", "html"}:
             emit_report([])
         else:
             console.print("[bold green]Clean! No suspicious findings were detected.[/bold green]")
@@ -489,6 +648,8 @@ def scan(
 
     if not ai:
         for item in candidates:
+            if is_baseline_finding(item):
+                continue
             if item.get("suppressed"):
                 destination = console if show_progress else diagnostic_console
                 destination.print(
@@ -510,7 +671,7 @@ def scan(
                     f"[yellow][Preliminary finding][/yellow] {item['file']}:{item['line']}"
                     f"{history_commit} - {item['issue']}"
                 )
-        if output is not None or report_format in {"json", "sarif", "md"}:
+        if output is not None or report_format in {"json", "sarif", "md", "html"}:
             if code_candidates and output is not None:
                 console.print(
                     "[yellow]AI verification is disabled; the report contains only verified dependency findings.[/yellow]"
@@ -537,6 +698,8 @@ def scan(
             "OSV dependency findings are still reported.[/yellow]"
         )
         for item in code_candidates:
+            if is_baseline_finding(item):
+                continue
             destination.print(
                 "[yellow][Preliminary finding][/yellow] "
                 f"{item['file']}:{item['line']} - {item['issue']}"
@@ -557,20 +720,33 @@ def scan(
     ai_elapsed = 0.0
 
     if code_candidates:
+        analyzer_parameters = inspect.signature(analyze_findings).parameters.values()
+        supports_cache = any(
+            (
+                parameter.name == "cache"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in analyzer_parameters
+        )
+
+        def analyze_code_candidates():
+            if supports_cache:
+                return analyze_findings(
+                    code_candidates,
+                    local=local,
+                    cache=scan_cache,
+                )
+            return analyze_findings(code_candidates, local=local)
+
         ai_started = time.perf_counter()
         try:
             if show_progress:
                 with console.status("Running file-based AI analysis..."):
-                    batch_verdicts = analyze_findings(
-                        code_candidates,
-                        local=local,
-                    )
+                    batch_verdicts = analyze_code_candidates()
             else:
                 with redirect_stdout(sys.stderr):
-                    batch_verdicts = analyze_findings(
-                        code_candidates,
-                        local=local,
-                    )
+                    batch_verdicts = analyze_code_candidates()
             ai_verdicts = {
                 id(item): verdict
                 for item, verdict in zip(code_candidates, batch_verdicts)
@@ -581,6 +757,8 @@ def scan(
             raise typer.Exit(code=1)
 
     for item in candidates:
+        if is_baseline_finding(item):
+            continue
         if item.get("suppressed"):
             verified_findings.append({**item, "suppressed": True})
             continue
@@ -689,7 +867,7 @@ def scan(
             "(false positives were removed).[/bold green]"
         )
 
-    if output is not None or report_format in {"json", "sarif", "md"}:
+    if output is not None or report_format in {"json", "sarif", "md", "html"}:
         emit_report(verified_findings)
     _fail_if_required(verified_findings, fail_on)
     print_timing_summary(ai_elapsed)

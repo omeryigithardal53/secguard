@@ -1,11 +1,220 @@
-from pathlib import Path
+import ast
+import fnmatch
+import hashlib
 import json
 import os
+import re
 import warnings
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
 import httpx
 
 CONFIG_DIR = Path.home() / ".secguard"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+
+
+def _yaml_scalar(value: str) -> Any:
+    value = value.strip()
+    if not value:
+        return None
+    if value.lower() in {"true", "false"}:
+        return value.lower() == "true"
+    if value.lower() in {"null", "~"}:
+        return None
+    try:
+        return json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        try:
+            return ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            return value.strip("\"'")
+
+
+def _parse_simple_yaml(text: str) -> dict:
+    """Parse the scalar, list, and list-of-mapping YAML used by project config."""
+    result: dict[str, Any] = {}
+    section: str | None = None
+    current_item: dict | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip()
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        content = line.strip()
+        if indent == 0:
+            if ":" not in content:
+                raise ValueError(f"Invalid YAML configuration line: {raw_line}")
+            key, raw_value = content.split(":", 1)
+            section = key.strip()
+            value = raw_value.strip()
+            if value:
+                result[section] = _yaml_scalar(value)
+                section = None
+            else:
+                result[section] = []
+                current_item = None
+            continue
+        if section is None:
+            raise ValueError(f"Invalid YAML configuration line: {raw_line}")
+        if content.startswith("- "):
+            item_text = content[2:].strip()
+            if ":" in item_text:
+                key, raw_value = item_text.split(":", 1)
+                current_item = {key.strip(): _yaml_scalar(raw_value)}
+                result[section].append(current_item)
+            else:
+                current_item = None
+                result[section].append(_yaml_scalar(item_text))
+        elif ":" in content and current_item is not None:
+            key, raw_value = content.split(":", 1)
+            current_item[key.strip()] = _yaml_scalar(raw_value)
+        else:
+            raise ValueError(f"Invalid YAML configuration line: {raw_line}")
+    return result
+
+
+@dataclass
+class ProjectConfig:
+    """Project-level scanning options loaded from the target root."""
+
+    exclude_paths: list[str] = field(default_factory=list)
+    custom_sanitizers: list[str] = field(default_factory=list)
+    custom_rules: list[dict] = field(default_factory=list)
+    fail_on: str | None = None
+
+    @classmethod
+    def load(cls, root: str | Path) -> "ProjectConfig":
+        root = Path(root)
+        yaml_path = root / ".secguard.yml"
+        json_path = root / ".secguard.json"
+        config_path = yaml_path if yaml_path.is_file() else json_path
+        if not config_path.is_file():
+            return cls()
+        try:
+            text = config_path.read_text(encoding="utf-8")
+            data = _parse_simple_yaml(text) if config_path == yaml_path else json.loads(text)
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            raise ValueError(f"Could not parse project configuration '{config_path}': {error}") from error
+        if not isinstance(data, dict):
+            raise ValueError(f"Project configuration '{config_path}' must contain an object.")
+        values = {}
+        for key in ("exclude_paths", "custom_sanitizers", "custom_rules"):
+            value = data.get(key, [])
+            if not isinstance(value, list):
+                raise ValueError(f"Project configuration '{config_path}': '{key}' must be a list.")
+            values[key] = value
+        if not all(isinstance(item, str) for item in values["exclude_paths"]):
+            raise ValueError("'exclude_paths' entries must be strings.")
+        if not all(isinstance(item, str) for item in values["custom_sanitizers"]):
+            raise ValueError("'custom_sanitizers' entries must be strings.")
+        for rule in values["custom_rules"]:
+            if not isinstance(rule, dict) or not all(
+                isinstance(rule.get(key), str) and rule[key]
+                for key in ("id", "pattern", "issue", "severity")
+            ):
+                raise ValueError("Each custom rule must define id, pattern, issue, and severity.")
+            try:
+                re.compile(rule["pattern"])
+            except re.error as error:
+                raise ValueError(f"Invalid custom rule pattern '{rule['id']}': {error}") from error
+        fail_on = data.get("fail_on")
+        if fail_on is not None and not isinstance(fail_on, str):
+            raise ValueError("'fail_on' must be a string or null.")
+        return cls(**values, fail_on=fail_on)
+
+    def excludes(self, relative_path: str) -> bool:
+        normalized = relative_path.replace("\\", "/")
+        if normalized.startswith("./"):
+            normalized = normalized[2:]
+        for pattern in self.exclude_paths:
+            pattern = pattern.replace("\\", "/").rstrip("/")
+            if (
+                fnmatch.fnmatchcase(normalized, pattern)
+                or Path(normalized).match(pattern)
+                or normalized == pattern
+                or normalized.startswith(pattern + "/")
+            ):
+                return True
+        return False
+
+
+class BaselineManager:
+    """Read, write, and compare finding fingerprints in a JSON baseline."""
+
+    @staticmethod
+    def compute_fingerprint(finding: dict) -> str:
+        raw_file = str(finding.get("file") or finding.get("abs_path") or "")
+        file_key = Path(raw_file.replace("\\", "/")).name.strip()
+        issue_key = " ".join(str(finding.get("issue") or "").split())
+        code_key = " ".join(str(finding.get("code") or "").split())
+        return hashlib.sha256(
+            f"{file_key}|{issue_key}|{code_key}".encode("utf-8")
+        ).hexdigest()
+
+    @classmethod
+    def save_baseline(cls, path: str | Path, findings: list[dict]) -> None:
+        for finding in findings:
+            finding["fingerprint"] = cls.compute_fingerprint(finding)
+        fingerprints = sorted({finding["fingerprint"] for finding in findings})
+        destination = Path(path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(
+            json.dumps(
+                {"fingerprints": fingerprints, "findings": findings},
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+
+    @classmethod
+    def load_fingerprints(cls, path: str | Path) -> set[str]:
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return set()
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"Could not read baseline '{path}': {error}") from error
+        if isinstance(data, dict):
+            fingerprints = data.get("fingerprints", [])
+            if not isinstance(fingerprints, list) or not all(
+                isinstance(item, (str, dict)) for item in fingerprints
+            ):
+                raise ValueError(f"Baseline '{path}' must contain a fingerprints list.")
+            known = {entry for entry in fingerprints if isinstance(entry, str)}
+            records = [entry for entry in fingerprints if isinstance(entry, dict)]
+            for key, entries in data.items():
+                if key == "fingerprints":
+                    continue
+                if key in {"findings", "records"} and not isinstance(entries, list):
+                    raise ValueError(
+                        f"Baseline '{path}' must contain finding records as a list."
+                    )
+                if isinstance(entries, list):
+                    records.extend(entry for entry in entries if isinstance(entry, dict))
+            if "file" in data and any(key in data for key in ("issue", "code")):
+                records.append(data)
+        elif isinstance(data, list):
+            if not all(isinstance(entry, (str, dict)) for entry in data):
+                raise ValueError(
+                    f"Baseline '{path}' must contain fingerprints or finding records."
+                )
+            known = {entry for entry in data if isinstance(entry, str)}
+            records = [entry for entry in data if isinstance(entry, dict)]
+        else:
+            raise ValueError(
+                f"Baseline '{path}' must contain fingerprints or finding records."
+            )
+        known.update(cls.compute_fingerprint(entry) for entry in records)
+        return known
+
+    @classmethod
+    def filter_new_findings(cls, path: str | Path, findings: list[dict]) -> list[dict]:
+        known = cls.load_fingerprints(path)
+        return [
+            finding for finding in findings
+            if cls.compute_fingerprint(finding) not in known
+        ]
 
 
 NON_CHAT_MODEL_MARKERS = (
