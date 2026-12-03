@@ -44,7 +44,8 @@ except ImportError:
 # Supported extensions.
 # ---------------------------------------------------------------------------
 TEXT_EXTENSIONS = {
-    ".py", ".js", ".ts", ".cjs", ".mjs", ".php", ".html",
+    ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+    ".php", ".html",
     ".txt", ".log", ".md", ".env", ".json",
     ".yml", ".yaml", ".ini", ".conf", ".cfg",
     ".sh", ".ps1", ".bat", ".sql",
@@ -62,7 +63,10 @@ IGNORE_FILES.update({
 })
 DEFAULT_EXCLUDED_TEST_DIRS = {"tests", "__tests__"}
 
-JS_EXTENSIONS = {".js", ".ts", ".cjs", ".mjs"}
+JS_EXTENSIONS = {
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+}
+TS_EXTENSIONS = {".ts", ".tsx", ".mts", ".cts"}
 C_EXTENSIONS = {".c", ".h", ".cpp", ".cc", ".hpp"}
 CONFIG_EXTENSIONS = {".env", ".ini", ".conf", ".cfg", ".yml", ".yaml", ".json"}
 # File types that may contain unquoted values (KEY=value, key: value).
@@ -5246,9 +5250,13 @@ def _tree_sitter_parser(ext: str):
         return None
     try:
         language_factory = getattr(grammar, "language", None)
-        if ext == ".ts" and tree_sitter_typescript is not None:
+        if ext in TS_EXTENSIONS and tree_sitter_typescript is not None:
             grammar = tree_sitter_typescript
-            language_factory = grammar.language_typescript
+            language_factory = (
+                grammar.language_tsx
+                if ext == ".tsx"
+                else grammar.language_typescript
+            )
         if language_factory is None and ext == ".php":
             language_factory = grammar.language_php
         language = Language(language_factory())
@@ -6489,6 +6497,981 @@ def _enclosing_function_context(content: str, lineno: int) -> str:
 # ---------------------------------------------------------------------------
 # Main scanning function.
 # ---------------------------------------------------------------------------
+def _cross_file_js_taint_findings(
+    root: Path,
+    js_ts_sources: dict[Path, tuple[str, str]],
+) -> list[dict]:
+    """Report source-to-sink flows through imported JavaScript/TypeScript helpers."""
+    parsed = {}
+    source_pattern = re.compile(
+        r"\b(?:req|request)\s*\.\s*(?:body|query|params|cookies|headers)\b"
+        r"|\bprocess\s*\.\s*argv\b|\blocation\s*\.\s*(?:search|hash|href)\b"
+        r"|\bwindow\s*\.\s*name\b|\bdocument\s*\.\s*cookie\b"
+        r"|\blocalStorage\s*\.\s*(?:getItem|[\w$]+)\b"
+        r"|\bsessionStorage\s*\.\s*(?:getItem|[\w$]+)\b"
+        r"|\b(?:input|prompt)\s*\(",
+        re.IGNORECASE,
+    )
+    sanitizer_pattern = _TREE_SITTER_SANITIZERS
+    js_extensions = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+    candidate_extensions = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+
+    def code_expression(expression: str) -> str:
+        def blank(match):
+            return "".join(
+                "\n" if char == "\n" else " "
+                for char in match.group(0)
+            )
+
+        expression = re.sub(
+            r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*""",
+            blank,
+            expression,
+        )
+
+        def mask_template(match):
+            literal = match.group(0)
+            masked = list(blank(match))
+            for interpolation in re.finditer(r"\$\{([^{}]*)\}", literal):
+                start, end = interpolation.span(1)
+                masked[start:end] = literal[start:end]
+            return "".join(masked)
+
+        expression = re.sub(r"`(?:\\.|[^`\\])*`", mask_template, expression)
+        return re.sub(r"/\*[\s\S]*?\*/|//[^\r\n]*", blank, expression)
+
+    def external_source_match(expression: str):
+        return source_pattern.search(code_expression(expression))
+
+    def node_text(node, content_bytes: bytes) -> str:
+        return content_bytes[node.start_byte:node.end_byte].decode(
+            "utf-8", errors="ignore"
+        )
+
+    def nodes(node):
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            yield current
+            pending.extend(reversed(current.children))
+
+    def identifiers(node, content_bytes):
+        if node is None:
+            return []
+        return [
+            node_text(item, content_bytes)
+            for item in nodes(node)
+            if item.type == "identifier"
+        ]
+
+    def source_location(expression_node, expression: str, content_bytes):
+        match = external_source_match(expression)
+        if match is None:
+            return expression_node.start_point[0] + 1
+        prefix = content_bytes[
+            expression_node.start_byte:
+            expression_node.start_byte + len(expression[:match.start()].encode("utf-8"))
+        ].decode("utf-8", errors="ignore")
+        return expression_node.start_point[0] + 1 + prefix.count("\n")
+
+    def get_assignment(node):
+        if node.type == "variable_declarator":
+            return node.child_by_field_name("name"), node.child_by_field_name("value")
+        if node.type == "assignment_expression":
+            return node.child_by_field_name("left"), node.child_by_field_name("right")
+        return None, None
+
+    def parameters_for(function, content_bytes):
+        parameter_node = (
+            function.child_by_field_name("parameters")
+            or function.child_by_field_name("parameter")
+        )
+        if parameter_node is None:
+            return []
+        result = []
+        for parameter in parameter_node.named_children:
+            name_node = (
+                parameter.child_by_field_name("pattern")
+                or parameter.child_by_field_name("name")
+            )
+            candidates = identifiers(name_node or parameter, content_bytes)
+            if candidates:
+                result.append(candidates[0])
+        return result
+
+    def sink_kind(callee: str) -> str | None:
+        name = callee.strip().rsplit(".", 1)[-1].strip()
+        if name in {"exec", "execSync", "spawn", "spawnSync", "execFile", "execFileSync"}:
+            return "command"
+        if name in {"eval", "Function", "runInNewContext", "runInThisContext"}:
+            return "code"
+        if name in {"query", "execute", "executemany", "raw", "rawQuery"}:
+            return "sql"
+        if name == "insertAdjacentHTML" or re.search(
+            r"\bdocument\s*\.\s*(?:write|writeln)$",
+            callee.strip(),
+        ):
+            return "xss"
+        return None
+
+    def issue_name(kind: str) -> str:
+        return {
+            "command": "Command Injection Risk",
+            "code": "Dangerous Code Execution Risk",
+            "sql": "SQL Injection Risk",
+            "xss": "Cross-Site Scripting (XSS) Risk",
+        }[kind]
+
+    for path, (relative_path, content) in js_ts_sources.items():
+        ext = path.suffix.lower()
+        if ext not in js_extensions:
+            continue
+        parser = _tree_sitter_parser(ext)
+        if parser is None:
+            continue
+        content_bytes = content.encode("utf-8", errors="ignore")
+        tree = parser.parse(content_bytes)
+        parsed[path] = {
+            "relative": relative_path,
+            "content": content,
+            "bytes": content_bytes,
+            "root": tree.root_node,
+        }
+
+    if len(parsed) < 2:
+        return []
+
+    files_by_path = {
+        path.resolve(): path
+        for path in parsed
+    }
+
+    def resolve_relative(source_path: Path, module: str) -> Path | None:
+        if not module.startswith("."):
+            return None
+        base = source_path.parent / module
+        candidates = [base]
+        if base.suffix:
+            candidates.append(base.with_suffix(""))
+        else:
+            candidates.extend(base.with_suffix(ext) for ext in candidate_extensions)
+            candidates.extend(
+                base / f"index{ext}" for ext in candidate_extensions
+            )
+        for candidate in candidates:
+            resolved = candidate.resolve()
+            try:
+                resolved.relative_to(root.resolve())
+            except ValueError:
+                continue
+            if resolved in files_by_path:
+                return files_by_path[resolved]
+        return None
+
+    functions = {}
+    exports = {}
+    imports = {}
+    for path, info in parsed.items():
+        content = info["content"]
+        content_bytes = info["bytes"]
+        function_map = {}
+        for candidate in nodes(info["root"]):
+            if candidate.type not in {
+                "function_declaration", "function_expression",
+                "arrow_function", "method_definition",
+            }:
+                continue
+            name_node = candidate.child_by_field_name("name")
+            name = node_text(name_node, content_bytes).strip() if name_node else ""
+            parent = candidate.parent
+            if not name and parent is not None and parent.type == "variable_declarator":
+                name_node = parent.child_by_field_name("name")
+                name = node_text(name_node, content_bytes).strip() if name_node else ""
+            if not name and parent is not None and parent.type == "assignment_expression":
+                left = parent.child_by_field_name("left")
+                name = node_text(left, content_bytes).strip() if left else ""
+            if (
+                not name
+                and parent is not None
+                and parent.type == "export_statement"
+                and re.match(
+                    r"\s*export\s+default\b",
+                    node_text(parent, content_bytes),
+                )
+            ):
+                name = "default"
+            body = candidate.child_by_field_name("body")
+            if name and body is not None:
+                function_map[name] = {
+                    "node": candidate,
+                    "body": body,
+                    "params": parameters_for(candidate, content_bytes),
+                    "content": content,
+                    "bytes": content_bytes,
+                    "relative": info["relative"],
+                    "path": path,
+                }
+        functions[path] = function_map
+
+        exported = {}
+        for match in re.finditer(
+            r"\bexport\s+(?:declare\s+)?(?:async\s+)?(?:function|class|const|let|var)\s+"
+            r"([A-Za-z_$][\w$]*)",
+            content,
+        ):
+            exported[match.group(1)] = match.group(1)
+        for match in re.finditer(
+            r"\bexport\s*\{\s*([^}]+)\s*\}", content, re.DOTALL
+        ):
+            for specifier in match.group(1).split(","):
+                item = re.match(
+                    r"\s*([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$",
+                    specifier,
+                )
+                if item:
+                    exported[item.group(2) or item.group(1)] = item.group(1)
+        for match in re.finditer(
+            r"\b(?:module\s*\.\s*exports|exports)\s*\.\s*"
+            r"([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)",
+            content,
+        ):
+            exported[match.group(1)] = match.group(2)
+        for match in re.finditer(
+            r"\bmodule\s*\.\s*exports\s*=\s*\{([^}]+)\}", content, re.DOTALL
+        ):
+            for item in match.group(1).split(","):
+                pair = re.match(
+                    r"\s*(?:([A-Za-z_$][\w$]*)\s*:\s*)?"
+                    r"([A-Za-z_$][\w$]*)\s*$",
+                    item,
+                )
+                if pair:
+                    exported[pair.group(1) or pair.group(2)] = pair.group(2)
+        default_match = re.search(
+            r"\bexport\s+default\s+(?:async\s+)?function\s*"
+            r"([A-Za-z_$][\w$]*)?",
+            content,
+        )
+        if default_match:
+            exported["default"] = default_match.group(1) or "default"
+        elif re.search(r"\bexport\s+default\s+", content):
+            default_name = "default"
+            default_expression = re.search(
+                r"\bexport\s+default\s+([A-Za-z_$][\w$]*)", content
+            )
+            if default_expression:
+                default_name = default_expression.group(1)
+            exported["default"] = default_name
+        exports[path] = exported
+
+        bindings = {}
+        namespaces = {}
+        import_pattern = re.compile(
+            r"^\s*import\s+([\s\S]*?)\s+from\s*['\"]([^'\"]+)['\"]",
+            re.MULTILINE,
+        )
+        for match in import_pattern.finditer(content):
+            target = resolve_relative(path, match.group(2))
+            if target is None:
+                continue
+            clause = match.group(1).strip()
+            named = re.search(r"\{([^}]+)\}", clause)
+            namespace = re.search(r"\*\s+as\s+([A-Za-z_$][\w$]*)", clause)
+            if namespace:
+                namespaces[namespace.group(1)] = target
+            if named:
+                for specifier in named.group(1).split(","):
+                    item = re.match(
+                        r"\s*([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$",
+                        specifier,
+                    )
+                    if item:
+                        bindings[item.group(2) or item.group(1)] = (
+                            target, item.group(1)
+                        )
+            default_clause = re.sub(r"\{[^}]*\}|\*\s+as\s+\w+", "", clause)
+            default_clause = default_clause.strip().rstrip(",").strip()
+            if default_clause and re.fullmatch(r"[A-Za-z_$][\w$]*", default_clause):
+                bindings[default_clause] = (target, "default")
+
+        for match in re.finditer(
+            r"\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\s*"
+            r"\(\s*['\"]([^'\"]+)['\"]\s*\)",
+            content,
+        ):
+            target = resolve_relative(path, match.group(2))
+            if target is None:
+                continue
+            for specifier in match.group(1).split(","):
+                item = re.match(
+                    r"\s*([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?\s*$",
+                    specifier,
+                )
+                if item:
+                    bindings[item.group(2) or item.group(1)] = (
+                        target, item.group(1)
+                    )
+        for match in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*"
+            r"\(\s*['\"]([^'\"]+)['\"]\s*\)",
+            content,
+        ):
+            target = resolve_relative(path, match.group(2))
+            if target is not None:
+                namespaces[match.group(1)] = target
+        imports[path] = bindings, namespaces
+
+    # Keep only imports that resolve to an exported function.
+    def resolve_import(path: Path, callee: str):
+        bindings, namespaces = imports[path]
+        if callee in bindings:
+            target, exported_name = bindings[callee]
+        elif "." in callee:
+            namespace, exported_name = callee.split(".", 1)
+            target = namespaces.get(namespace)
+            if target is None:
+                return None
+        else:
+            return None
+        local_name = exports.get(target, {}).get(exported_name)
+        if local_name is None:
+            return None
+        function = functions.get(target, {}).get(local_name)
+        if function is None:
+            return None
+        return target, local_name, function
+
+    summaries = {}
+    for path, function_map in functions.items():
+        content = parsed[path]["content"]
+        content_bytes = parsed[path]["bytes"]
+        for name, function in function_map.items():
+            body_nodes = list(nodes(function["body"]))
+            assignments = [
+                node for node in body_nodes
+                if node.type in {"variable_declarator", "assignment_expression"}
+            ]
+            ordered_assignments = sorted(
+                assignments, key=lambda node: node.start_byte
+            )
+
+            def function_state_before(position: int):
+                source_aliases = {}
+                parameter_aliases = {
+                    index: {parameter}
+                    for index, parameter in enumerate(function["params"])
+                }
+                for assignment in ordered_assignments:
+                    if assignment.start_byte >= position:
+                        break
+                    left, right = get_assignment(assignment)
+                    if left is None or right is None:
+                        continue
+                    variable = node_text(left, content_bytes).strip()
+                    if not re.fullmatch(r"[A-Za-z_$][\w$]*", variable):
+                        continue
+                    expression = node_text(right, content_bytes)
+                    if sanitizer_pattern.search(expression):
+                        source_aliases.pop(variable, None)
+                        for known_names in parameter_aliases.values():
+                            known_names.discard(variable)
+                        continue
+                    if external_source_match(expression):
+                        source_aliases[variable] = source_location(
+                            right, expression, content_bytes
+                        )
+                    else:
+                        source_origin = next(
+                            (
+                                source_aliases[alias]
+                                for alias in source_aliases
+                                if re.search(
+                                    rf"(?<![\w$]){re.escape(alias)}(?![\w$])",
+                                    expression,
+                                )
+                            ),
+                            None,
+                        )
+                        if source_origin is None:
+                            source_aliases.pop(variable, None)
+                        else:
+                            source_aliases[variable] = source_origin
+                    for known_names in parameter_aliases.values():
+                        if any(
+                            re.search(
+                                rf"(?<![\w$]){re.escape(alias)}(?![\w$])",
+                                expression,
+                            )
+                            for alias in known_names
+                        ):
+                            known_names.add(variable)
+                        else:
+                            known_names.discard(variable)
+                return source_aliases, parameter_aliases
+
+            return_source = None
+            return_line = None
+            for returned in (
+                node for node in body_nodes if node.type == "return_statement"
+            ):
+                expression_node = returned.child_by_field_name("argument")
+                if expression_node is None and returned.named_children:
+                    expression_node = returned.named_children[-1]
+                if expression_node is None:
+                    continue
+                expression = node_text(expression_node, content_bytes)
+                match = external_source_match(expression)
+                if sanitizer_pattern.search(expression):
+                    continue
+                source_aliases, _ = function_state_before(returned.start_byte)
+                source_line = (
+                    source_location(
+                        expression_node, expression, content_bytes
+                    )
+                    if match else next(
+                        (
+                            source_aliases[alias]
+                            for alias in source_aliases
+                            if re.search(
+                                rf"(?<![\w$]){re.escape(alias)}(?![\w$])",
+                                expression,
+                            )
+                        ),
+                        None,
+                    )
+                )
+                if source_line is not None:
+                    return_source = source_line
+                    return_line = returned.start_point[0] + 1
+                    break
+            if (
+                return_source is None
+                and function["body"].type != "statement_block"
+                and external_source_match(
+                    node_text(function["body"], content_bytes)
+                )
+                and not sanitizer_pattern.search(
+                    node_text(function["body"], content_bytes)
+                )
+            ):
+                return_source = source_location(
+                    function["body"],
+                    node_text(function["body"], content_bytes),
+                    content_bytes,
+                )
+                return_line = function["body"].start_point[0] + 1
+
+            sink_summaries = []
+            for node in body_nodes:
+                _source_aliases, parameter_aliases = function_state_before(
+                    node.start_byte
+                )
+                if node.type in {"call_expression", "new_expression"}:
+                    callee_node = (
+                        node.child_by_field_name("function")
+                        or node.child_by_field_name("constructor")
+                    )
+                    argument_node = node.child_by_field_name("arguments")
+                    if callee_node is None or argument_node is None:
+                        continue
+                    kind = sink_kind(node_text(callee_node, content_bytes))
+                    if kind is None:
+                        continue
+                    for argument in argument_node.named_children:
+                        expression = node_text(argument, content_bytes)
+                        if sanitizer_pattern.search(expression):
+                            continue
+                        for index, known_names in parameter_aliases.items():
+                            if any(
+                                re.search(
+                                    rf"(?<![\w$]){re.escape(alias)}(?![\w$])",
+                                    expression,
+                                )
+                                for alias in known_names
+                            ):
+                                sink_summaries.append({
+                                    "kind": kind,
+                                    "parameter": index,
+                                    "line": node.start_point[0] + 1,
+                                    "code": node_text(node, content_bytes),
+                                })
+                elif node.type == "assignment_expression":
+                    left, right = get_assignment(node)
+                    if left is None or right is None:
+                        continue
+                    left_text = node_text(left, content_bytes)
+                    right_text = node_text(right, content_bytes)
+                    if not re.search(
+                        r"\b(?:innerHTML|outerHTML|dangerouslySetInnerHTML)\b",
+                        left_text,
+                    ):
+                        continue
+                    for index, known_names in parameter_aliases.items():
+                        if any(
+                            re.search(
+                                rf"(?<![\w$]){re.escape(alias)}(?![\w$])",
+                                right_text,
+                            )
+                            for alias in known_names
+                        ):
+                            sink_summaries.append({
+                                "kind": "xss",
+                                "parameter": index,
+                                "line": node.start_point[0] + 1,
+                                "code": node_text(node, content_bytes),
+                            })
+            body_text = node_text(function["body"], content_bytes)
+            for parameter_index, known_names in parameter_aliases.items():
+                if any(
+                    re.search(
+                        rf"dangerouslySetInnerHTML\s*=\s*\{{[^}}]*"
+                        rf"(?<![\w$]){re.escape(alias)}(?![\w$])",
+                        body_text,
+                        re.DOTALL,
+                    )
+                    for alias in known_names
+                ):
+                    match = re.search(
+                        r"dangerouslySetInnerHTML\s*=\s*\{",
+                        body_text,
+                    )
+                    sink_line = (
+                        function["body"].start_point[0] + 1
+                        + body_text[:match.start()].count("\n")
+                        if match else function["body"].start_point[0] + 1
+                    )
+                    sink_summaries.append({
+                        "kind": "xss",
+                        "parameter": parameter_index,
+                        "line": sink_line,
+                        "code": next(
+                            (
+                                line.strip()
+                                for line in content.splitlines()
+                                if "dangerouslySetInnerHTML" in line
+                            ),
+                            "dangerouslySetInnerHTML",
+                        ),
+                    })
+            summaries[(path, name)] = {
+                "return_source": return_source,
+                "return_line": return_line,
+                "sinks": sink_summaries,
+            }
+
+    results = []
+
+    def flow_step(path: Path, line: int, message: str, code: str | None = None):
+        lines = parsed[path]["content"].splitlines()
+        actual_code = (
+            lines[line - 1].strip()[:500]
+            if code is None and 0 < line <= len(lines)
+            else (code or "")[:500]
+        )
+        return {
+            "file": parsed[path]["relative"],
+            "line": line,
+            "message": message,
+            "code": actual_code,
+        }
+
+    def add_finding(
+        source_path: Path,
+        source_line: int,
+        call_path: Path,
+        call_line: int,
+        call_code: str,
+        sink_path: Path,
+        sink_line: int,
+        sink_code: str,
+        kind: str,
+        chain: list[str],
+        flow: list[dict],
+    ):
+        sink_relative = parsed[sink_path]["relative"]
+        call_chain = " -> ".join([
+            *chain,
+            f"{sink_relative}:{sink_line} ({sink_code[:160]})",
+        ])
+        results.append({
+            "file": sink_relative,
+            "abs_path": str(sink_path),
+            "line": sink_line,
+            "is_binary": False,
+            "issue": (
+                f"{issue_name(kind)} (Cross-File Data Flow: "
+                f"{parsed[source_path]['relative']} -> {sink_relative})"
+            ),
+            "code": sink_code[:500],
+            "context": (
+                "Cross-file data flow:\n"
+                f"Source {parsed[source_path]['relative']}:{source_line}\n"
+                f"Call {parsed[call_path]['relative']}:{call_line}: {call_code}\n"
+                f"Sink {sink_relative}:{sink_line}: {sink_code}"
+            ),
+            "code_flow": flow,
+            "call_chain": call_chain,
+            "encoding": "utf-8",
+        })
+
+    for caller_path, info in parsed.items():
+        content = info["content"]
+        content_bytes = info["bytes"]
+        call_nodes = [
+            node for node in nodes(info["root"])
+            if node.type in {"call_expression", "new_expression"}
+        ]
+        return_calls = {}
+        for call in call_nodes:
+            callee_node = (
+                call.child_by_field_name("function")
+                or call.child_by_field_name("constructor")
+            )
+            if callee_node is None:
+                continue
+            resolved = resolve_import(
+                caller_path, node_text(callee_node, content_bytes).strip()
+            )
+            if resolved is None:
+                continue
+            target_path, function_name, _function = resolved
+            summary = summaries.get((target_path, function_name), {})
+            if summary.get("return_source") is not None:
+                return_calls[call] = (
+                    target_path,
+                    function_name,
+                    summary["return_source"],
+                    summary["return_line"],
+                    call.start_point[0] + 1,
+                    node_text(call, content_bytes),
+                )
+
+        assignment_nodes = [
+            node for node in nodes(info["root"])
+            if node.type in {"variable_declarator", "assignment_expression"}
+        ]
+        tainted = {}
+
+        def origin_for(return_info):
+            (
+                target_path, function_name, source_line, return_line,
+                call_line, call_code,
+            ) = return_info
+            return {
+                "path": target_path,
+                "source_line": source_line,
+                "return_line": return_line,
+                "call_path": caller_path,
+                "call_line": call_line,
+                "call_code": call_code,
+                "function": function_name,
+            }
+
+        for assignment in sorted(assignment_nodes, key=lambda node: node.start_byte):
+            left, right = get_assignment(assignment)
+            if left is None or right is None:
+                continue
+            name = node_text(left, content_bytes).strip()
+            if not re.fullmatch(r"[A-Za-z_$][\w$]*", name):
+                continue
+            expression = node_text(right, content_bytes)
+            if sanitizer_pattern.search(expression):
+                tainted.pop(name, None)
+                continue
+            returned_origin = next(
+                (
+                    origin_for(return_info)
+                    for returned_call, return_info in return_calls.items()
+                    if returned_call.start_byte >= right.start_byte
+                    and returned_call.end_byte <= right.end_byte
+                ),
+                None,
+            )
+            if returned_origin is not None:
+                tainted[name] = returned_origin
+                continue
+            source_match = external_source_match(expression)
+            if source_match:
+                tainted[name] = {
+                    "path": caller_path,
+                    "source_line": source_location(
+                        right, expression, content_bytes
+                    ),
+                }
+                continue
+            origin = next(
+                (
+                    item for variable, item in tainted.items()
+                    if re.search(
+                        rf"(?<![\w$]){re.escape(variable)}(?![\w$])",
+                        expression,
+                    )
+                ),
+                None,
+            )
+            if origin is None:
+                tainted.pop(name, None)
+            else:
+                tainted[name] = origin
+
+        for call in call_nodes:
+            callee_node = (
+                call.child_by_field_name("function")
+                or call.child_by_field_name("constructor")
+            )
+            arguments_node = call.child_by_field_name("arguments")
+            if callee_node is None or arguments_node is None:
+                continue
+            callee = node_text(callee_node, content_bytes).strip()
+            kind = sink_kind(callee)
+            arguments = list(arguments_node.named_children)
+            if kind is not None:
+                for argument in arguments:
+                    expression = node_text(argument, content_bytes)
+                    if sanitizer_pattern.search(expression):
+                        continue
+                    returned_origin = next(
+                        (
+                            origin_for(return_info)
+                            for returned_call, return_info in return_calls.items()
+                            if returned_call == argument
+                            or (
+                                returned_call.start_byte >= argument.start_byte
+                                and returned_call.end_byte <= argument.end_byte
+                            )
+                        ),
+                        None,
+                    )
+                    origin = returned_origin or next(
+                        (
+                            tainted[name]
+                            for name in tainted
+                            if re.search(
+                                rf"(?<![\w$]){re.escape(name)}(?![\w$])",
+                                expression,
+                            )
+                            and "return_line" in tainted[name]
+                        ),
+                        None,
+                    )
+                    if origin is None:
+                        continue
+                    flow = [
+                        flow_step(
+                            origin["path"], origin["source_line"],
+                            "Untrusted data enters the program.",
+                        ),
+                        flow_step(
+                            origin["path"], origin["return_line"],
+                            f"Untrusted data is returned by '{origin['function']}'.",
+                        ),
+                        flow_step(
+                            caller_path, origin["call_line"],
+                            "Untrusted data is returned by an imported helper.",
+                            origin["call_code"],
+                        ),
+                        flow_step(
+                            caller_path, call.start_point[0] + 1,
+                            "Untrusted data reaches a security-sensitive sink.",
+                            node_text(call, content_bytes),
+                        ),
+                    ]
+                    add_finding(
+                        origin["path"], origin["source_line"],
+                        caller_path, origin["call_line"],
+                        origin["call_code"], caller_path,
+                        call.start_point[0] + 1, node_text(call, content_bytes),
+                        kind,
+                        [
+                            f"{parsed[origin['path']]['relative']}:{origin['function']}",
+                            f"{info['relative']}:{origin['call_line']}",
+                        ],
+                        flow,
+                    )
+
+            resolved = resolve_import(caller_path, callee)
+            if resolved is None:
+                continue
+            target_path, function_name, _target_function = resolved
+            for sink in summaries.get((target_path, function_name), {}).get("sinks", []):
+                if sink["parameter"] >= len(arguments):
+                    continue
+                argument = arguments[sink["parameter"]]
+                expression = node_text(argument, content_bytes)
+                source_match = external_source_match(expression)
+                source_line = (
+                    source_location(argument, expression, content_bytes)
+                    if source_match and not sanitizer_pattern.search(expression)
+                    else None
+                )
+                if source_line is None:
+                    if sanitizer_pattern.search(expression):
+                        continue
+                    source = next(
+                        (
+                            tainted[name]
+                            for name in tainted
+                            if re.search(
+                                rf"(?<![\w$]){re.escape(name)}(?![\w$])",
+                                expression,
+                            )
+                        ),
+                        None,
+                    )
+                    if source is not None:
+                        source_line = source["source_line"]
+                        source_path = source["path"]
+                    else:
+                        continue
+                else:
+                    source_path = caller_path
+                call_line = call.start_point[0] + 1
+                call_code = node_text(call, content_bytes)
+                flow = [
+                    flow_step(
+                        source_path, source_line,
+                        "Untrusted data enters the program.",
+                    ),
+                    flow_step(
+                        caller_path, call_line,
+                        f"Untrusted data is passed to imported helper '{function_name}'.",
+                        call_code,
+                    ),
+                    flow_step(
+                        target_path, sink["line"],
+                        "Untrusted data reaches a security-sensitive sink.",
+                        sink["code"],
+                    ),
+                ]
+                add_finding(
+                    source_path, source_line, caller_path, call_line, call_code,
+                    target_path, sink["line"], sink["code"], sink["kind"],
+                    [
+                        f"{parsed[source_path]['relative']}:{source_line}",
+                        f"{info['relative']}:{function_name}",
+                    ],
+                    flow,
+                )
+
+        for assignment in assignment_nodes:
+            left, right = get_assignment(assignment)
+            if left is None or right is None:
+                continue
+            left_text = node_text(left, content_bytes)
+            expression = node_text(right, content_bytes)
+            if (
+                not re.search(
+                    r"\b(?:innerHTML|outerHTML|dangerouslySetInnerHTML)\b",
+                    left_text,
+                )
+                or sanitizer_pattern.search(expression)
+            ):
+                continue
+            origin = next(
+                (
+                    origin_for(value)
+                    for returned_call, value in return_calls.items()
+                    if returned_call.start_byte >= right.start_byte
+                    and returned_call.end_byte <= right.end_byte
+                ),
+                None,
+            )
+            if origin is None:
+                origin = next(
+                    (
+                tainted[name]
+                for name in tainted
+                if "return_line" in tainted[name]
+                and re.search(
+                    rf"(?<![\w$]){re.escape(name)}(?![\w$])",
+                    expression,
+                )
+                    ),
+                    None,
+                )
+            if origin is None:
+                continue
+            sink_line = assignment.start_point[0] + 1
+            sink_code = node_text(assignment, content_bytes)
+            flow = [
+                flow_step(
+                    origin["path"], origin["source_line"],
+                    "Untrusted data enters the program.",
+                ),
+                flow_step(
+                    origin["path"], origin["return_line"],
+                    f"Untrusted data is returned by '{origin['function']}'.",
+                ),
+                flow_step(
+                    caller_path, origin["call_line"],
+                    "Untrusted data is returned by an imported helper.",
+                    origin["call_code"],
+                ),
+                flow_step(
+                    caller_path, sink_line,
+                    "Untrusted data reaches a security-sensitive sink.",
+                    sink_code,
+                ),
+            ]
+            add_finding(
+                origin["path"], origin["source_line"],
+                caller_path, origin["call_line"], origin["call_code"],
+                caller_path, sink_line, sink_code, "xss",
+                [
+                    f"{parsed[origin['path']]['relative']}:{origin['function']}",
+                    f"{info['relative']}:{origin['call_line']}",
+                ],
+                flow,
+            )
+
+        for attribute in (
+            node for node in nodes(info["root"])
+            if node.type == "jsx_attribute"
+            and "dangerouslySetInnerHTML" in node_text(node, content_bytes)
+        ):
+            for returned_call, return_info in return_calls.items():
+                if not (
+                    attribute.start_byte <= returned_call.start_byte
+                    and returned_call.end_byte <= attribute.end_byte
+                ):
+                    continue
+                origin = origin_for(return_info)
+                sink_line = attribute.start_point[0] + 1
+                sink_code = node_text(attribute, content_bytes)
+                flow = [
+                    flow_step(
+                        origin["path"], origin["source_line"],
+                        "Untrusted data enters the program.",
+                    ),
+                    flow_step(
+                        origin["path"], origin["return_line"],
+                        f"Untrusted data is returned by '{origin['function']}'.",
+                    ),
+                    flow_step(
+                        caller_path, origin["call_line"],
+                        "Untrusted data is returned by an imported helper.",
+                        origin["call_code"],
+                    ),
+                    flow_step(
+                        caller_path, sink_line,
+                        "Untrusted data reaches a security-sensitive sink.",
+                        sink_code,
+                    ),
+                ]
+                add_finding(
+                    origin["path"], origin["source_line"],
+                    caller_path, origin["call_line"], origin["call_code"],
+                    caller_path, sink_line, sink_code, "xss",
+                    [
+                        f"{parsed[origin['path']]['relative']}:{origin['function']}",
+                        f"{info['relative']}:{origin['call_line']}",
+                    ],
+                    flow,
+                )
+
+    return results
+
+
 def _scan_single_file(
     file_path: Path,
     rel_path: str,
@@ -6505,6 +7488,7 @@ def _scan_single_file(
         "parse_errors": [],
         "skipped_large": [],
         "capped": [],
+        "js_ts_source": None,
     }
 
     def count_scanned() -> None:
@@ -6546,6 +7530,8 @@ def _scan_single_file(
         lines = content.splitlines()
         if ext == ".py":
             python_source = (rel_path, content)
+        elif ext in JS_EXTENSIONS:
+            stats["js_ts_source"] = (rel_path, content)
         file_code_flows: dict[tuple[int, str], list[dict]] = {}
         line_issues, parse_ok = _scan_text_content(
             content,
@@ -6740,6 +7726,7 @@ def scan_directory(
                         "custom_sanitizers": project_config.custom_sanitizers,
                         "custom_rules": project_config.custom_rules,
                     },
+                    "cross_file_js_taint": 1,
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -6788,12 +7775,18 @@ def scan_directory(
 
     unfiltered_findings: list[dict] = []
     python_sources: dict[Path, tuple[str, str]] = {}
+    js_ts_sources: dict[Path, tuple[str, str]] = {}
     for _, (file_findings, python_source, stats) in scanned_entries:
         unfiltered_findings.extend(file_findings)
         if python_source is not None:
             source_rel_path, content = python_source
             source_path = root / source_rel_path if root.is_dir() else root
             python_sources[source_path] = (source_rel_path, content)
+        js_ts_source = stats.get("js_ts_source")
+        if js_ts_source is not None:
+            source_rel_path, content = js_ts_source
+            source_path = root / source_rel_path if root.is_dir() else root
+            js_ts_sources[source_path] = (source_rel_path, content)
         with SCAN_STATS_LOCK:
             SCAN_STATS["scanned"] += stats["scanned"]
             for ext, count in stats["scanned_by_ext"].items():
@@ -6813,6 +7806,30 @@ def scan_directory(
             python_sources,
         )
     )
+    js_cross_file_findings = _cross_file_js_taint_findings(
+        root if root.is_dir() else root.parent,
+        js_ts_sources,
+    )
+    cross_file_keys = {
+        (
+            finding.get("file"),
+            finding.get("line"),
+            finding.get("issue"),
+        )
+        for finding in js_cross_file_findings
+        if finding.get("code_flow")
+    }
+    if cross_file_keys:
+        unfiltered_findings = [
+            finding
+            for finding in unfiltered_findings
+            if (
+                finding.get("file"),
+                finding.get("line"),
+                finding.get("issue"),
+            ) not in cross_file_keys
+        ]
+    unfiltered_findings.extend(js_cross_file_findings)
     unfiltered_findings = sorted(
         unfiltered_findings,
         key=lambda finding: (
