@@ -146,7 +146,8 @@ class BaselineManager:
     def compute_fingerprint(finding: dict) -> str:
         raw_file = str(finding.get("file") or finding.get("abs_path") or "")
         file_key = Path(raw_file.replace("\\", "/")).name.strip()
-        issue_key = " ".join(str(finding.get("issue") or "").split())
+        raw_issue = " ".join(str(finding.get("issue") or "").split())
+        issue_key = re.sub(r"\bsource line \d+\b", "source line <n>", raw_issue, flags=re.IGNORECASE)
         code_key = " ".join(str(finding.get("code") or "").split())
         return hashlib.sha256(
             f"{file_key}|{issue_key}|{code_key}".encode("utf-8")

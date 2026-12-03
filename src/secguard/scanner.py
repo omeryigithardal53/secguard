@@ -17,12 +17,23 @@ from secguard.cache import ScanCache
 
 try:
     from tree_sitter import Language, Parser
-    import tree_sitter_c
-    import tree_sitter_javascript
-    import tree_sitter_php
 except ImportError:
     Language = Parser = None
-    tree_sitter_c = tree_sitter_javascript = tree_sitter_php = None
+
+try:
+    import tree_sitter_c
+except ImportError:
+    tree_sitter_c = None
+
+try:
+    import tree_sitter_javascript
+except ImportError:
+    tree_sitter_javascript = None
+
+try:
+    import tree_sitter_php
+except ImportError:
+    tree_sitter_php = None
 
 try:
     import tree_sitter_typescript
@@ -279,6 +290,9 @@ KNOWN_SECRET_RULES = [
     ("Google API Key (Recognized Secret Format)", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
     ("Slack Token (Recognized Secret Format)", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}")),
     ("Stripe Live Key (Recognized Secret Format)", re.compile(r"\b[sr]k_live_[0-9a-zA-Z]{20,}\b")),
+    ("OpenAI API Key (Recognized Secret Format)", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b")),
+    ("Anthropic API Key (Recognized Secret Format)", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+    ("npm Access Token (Recognized Secret Format)", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
     ("SendGrid API Key (Recognized Secret Format)", re.compile(r"\bSG\.[A-Za-z0-9_\-]{22}\.[A-Za-z0-9_\-]{43}\b")),
     ("Private Key File (PEM Private Key)", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY")),
     ("JWT Token Leak", re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}")),
@@ -814,7 +828,30 @@ def _is_comment(stripped: str, ext: str) -> bool:
 
 
 def _is_placeholder(value: str) -> bool:
-    return bool(PLACEHOLDER_VALUE.match(value.strip()))
+    cleaned = value.strip().strip("\"'`")
+    if PLACEHOLDER_VALUE.match(cleaned):
+        return True
+    placeholder_words = {
+        "changeme", "dummy", "example", "mock", "placeholder", "sample",
+        "test", "your",
+    }
+    words = set(re.findall(r"[a-z0-9]+", cleaned.casefold()))
+    return bool(words & placeholder_words)
+
+
+def _is_example_secret_context(filename: str | None, relative_path: str | None) -> bool:
+    parts = Path(relative_path or filename or "").parts
+    lowered_parts = [part.casefold() for part in parts]
+    if any(part in {"test", "tests", "__tests__", "example", "examples"} for part in lowered_parts):
+        return True
+    name = Path(filename or (parts[-1] if parts else "")).name.casefold()
+    return (
+        name == "test.js"
+        or name == "test.ts"
+        or name.startswith(("test_", "test-", "test."))
+        or re.search(r"(?:^|[._-])tests?(?:[._-]|$)", name) is not None
+        or name.endswith(("_test.js", "_test.ts", ".example", ".example.js", ".example.ts"))
+    )
 
 
 def _secret_issue(line: str, allow_unquoted: bool) -> str | None:
@@ -829,6 +866,10 @@ def _secret_issue(line: str, allow_unquoted: bool) -> str | None:
             if _is_placeholder(m.group("val")):
                 continue
             return "Hardcoded Secret / API Key"
+    for match in re.finditer(r"""(?P<q>["'`])(?P<val>[A-Za-z0-9_+/=-]{32,})(?P=q)""", text):
+        value = match.group("val")
+        if not _is_placeholder(value) and _shannon_entropy(value) >= 4.2:
+            return "High-Entropy Secret / Token"
     return None
 
 
@@ -1001,7 +1042,8 @@ def _apply_known_secrets(lines: list[str], line_issues: dict[int, str]) -> None:
             continue
         text = line[:MAX_LINE_LEN]
         for name, pat in KNOWN_SECRET_RULES:
-            if pat.search(text):
+            match = pat.search(text)
+            if match and not _is_placeholder(match.group(0)):
                 line_issues.setdefault(lineno, name)
                 break
 
@@ -3742,9 +3784,17 @@ def _deduplicate_ast_findings(
 
 
 def _deduplicate_findings(findings: list[dict]) -> list[dict]:
+    ordered = sorted(
+        findings,
+        key=lambda f: (
+            0
+            if "Tree-sitter Taint Flow" in str(f.get("issue", ""))
+            else (1 if bool(f.get("code_flow")) else 2)
+        ),
+    )
     unique = []
     seen = set()
-    for finding in findings:
+    for finding in ordered:
         key = (
             finding.get("file"),
             finding.get("abs_path"),
@@ -3755,6 +3805,14 @@ def _deduplicate_findings(findings: list[dict]) -> list[dict]:
         if key not in seen:
             seen.add(key)
             unique.append(finding)
+    unique.sort(
+        key=lambda f: (
+            f.get("file", ""),
+            f.get("line", 0),
+            f.get("issue", ""),
+            f.get("code", ""),
+        )
+    )
     return unique
 
 
@@ -4739,7 +4797,11 @@ def _class_attribute_taint_findings(
 # ---------------------------------------------------------------------------
 # JavaScript / TypeScript
 # ---------------------------------------------------------------------------
-def _scan_javascript_into(lines: list[str], line_issues: dict[int, str]) -> None:
+def _scan_javascript_into(
+    lines: list[str],
+    line_issues: dict[int, str],
+    suppress_secrets: bool = False,
+) -> None:
     for idx, line in enumerate(lines):
         lineno = idx + 1
         stripped = line.strip()
@@ -4760,6 +4822,10 @@ def _scan_javascript_into(lines: list[str], line_issues: dict[int, str]) -> None
 
         for rule_name, pattern in JS_PATTERNS.items():
             for match in pattern.finditer(text):
+                if rule_name == "Hardcoded Secret / API Key" and (
+                    suppress_secrets or _is_placeholder(match.group(2))
+                ):
+                    continue
                 line_issues[(lineno, match.start(), rule_name)] = rule_name
 
 
@@ -5202,7 +5268,7 @@ def _tree_sitter_taint_findings(
     code_flows: dict[tuple[int, str], list[dict]] | None = None,
     relative_path: str = "",
 ) -> dict[tuple[int, int, str], str]:
-    """Track simple source-to-assignment-to-sink flows in supported grammars."""
+    """Track source-to-sink flows, including summaries for same-file JS helpers."""
     parser = _tree_sitter_parser(ext)
     if parser is None:
         return {}
@@ -5250,6 +5316,362 @@ def _tree_sitter_taint_findings(
             yield current
             pending.extend(reversed(current.children))
 
+    def argument_nodes(arguments):
+        return list(arguments.named_children) if arguments is not None else []
+
+    def call_arguments(call):
+        return argument_nodes(call.child_by_field_name("arguments"))
+
+    def source_line_in_node(node, expression: str) -> int:
+        match = source_pattern.search(expression)
+        if match is None:
+            return node.start_point[0] + 1
+        return node.start_point[0] + 1 + expression[:match.start()].count("\n")
+
+    function_nodes = {}
+    for candidate in nodes(root):
+        if not is_js:
+            break
+        if candidate.type not in {
+            "function_declaration",
+            "function_expression",
+            "arrow_function",
+            "method_definition",
+        }:
+            continue
+        name_node = candidate.child_by_field_name("name")
+        name = name_from_node(name_node) if name_node is not None else ""
+        if not name and candidate.parent is not None:
+            parent_name = candidate.parent.child_by_field_name("name")
+            if parent_name is not None:
+                name = name_from_node(parent_name)
+        parameter_node = candidate.child_by_field_name("parameters")
+        if parameter_node is None:
+            parameter_node = candidate.child_by_field_name("parameter")
+        parameters = []
+        if parameter_node is not None:
+            for parameter in parameter_node.named_children:
+                identifier = next(
+                    (item for item in nodes(parameter) if item.type == "identifier"),
+                    None,
+                )
+                if identifier is not None:
+                    parameters.append(node_text(identifier))
+        body = candidate.child_by_field_name("body")
+        if name and body is not None:
+            function_nodes[name] = (parameters, body)
+
+    function_summaries = {}
+    for function_name, (parameters, body) in function_nodes.items():
+        return_parameters = set()
+        return_source_line = None
+        sink_parameters = {}
+        parameter_aliases = {}
+        source_parameters = {}
+        body_nodes = list(nodes(body))
+        assignment_nodes = [
+            item for item in body_nodes
+            if item.type in {"variable_declarator", "assignment_expression"}
+        ]
+        return_nodes = [item for item in body_nodes if item.type == "return_statement"]
+        call_nodes = [
+            item for item in body_nodes
+            if "call" in item.type or item.type == "new_expression"
+        ]
+        function_source_lines = {}
+        changed = True
+        while changed:
+            changed = False
+            for assignment in assignment_nodes:
+                left = (
+                    assignment.child_by_field_name("name")
+                    or assignment.child_by_field_name("left")
+                )
+                right = (
+                    assignment.child_by_field_name("value")
+                    or assignment.child_by_field_name("right")
+                )
+                if left is None or right is None:
+                    continue
+                assigned_name = name_from_node(left)
+                expression = node_text(right)
+                if not assigned_name or assigned_name in function_source_lines:
+                    continue
+                if source_pattern.search(expression):
+                    function_source_lines[assigned_name] = source_line_in_node(
+                        right,
+                        expression,
+                    )
+                    changed = True
+                else:
+                    source_line = next(
+                        (
+                            line
+                            for alias, line in function_source_lines.items()
+                            if references_variable(expression, alias)
+                        ),
+                        None,
+                    )
+                    if source_line is not None:
+                        function_source_lines[assigned_name] = source_line
+                        changed = True
+
+        for returned in return_nodes:
+            expression_node = returned.child_by_field_name("argument")
+            if expression_node is None and returned.named_children:
+                expression_node = returned.named_children[-1]
+            if expression_node is None:
+                continue
+            expression = node_text(expression_node)
+            if source_pattern.search(expression):
+                return_source_line = source_line_in_node(
+                    expression_node,
+                    expression,
+                )
+                break
+            return_source_line = next(
+                (
+                    line
+                    for alias, line in function_source_lines.items()
+                    if references_variable(expression, alias)
+                ),
+                None,
+            )
+            if return_source_line is not None:
+                break
+
+        for parameter_index, parameter_name in enumerate(parameters):
+            aliases_for_parameter = {parameter_name}
+            source_aliases = set()
+            changed = True
+            while changed:
+                changed = False
+                for assignment in assignment_nodes:
+                    left = (
+                        assignment.child_by_field_name("name")
+                        or assignment.child_by_field_name("left")
+                    )
+                    right = (
+                        assignment.child_by_field_name("value")
+                        or assignment.child_by_field_name("right")
+                    )
+                    if left is None or right is None:
+                        continue
+                    assigned_name = name_from_node(left)
+                    expression = node_text(right)
+                    if assigned_name and source_pattern.search(expression):
+                        source_aliases.add(assigned_name)
+                    if assigned_name and any(
+                        references_variable(expression, alias)
+                        for alias in aliases_for_parameter
+                    ) and assigned_name not in aliases_for_parameter:
+                        aliases_for_parameter.add(assigned_name)
+                        changed = True
+            parameter_aliases[parameter_index] = aliases_for_parameter
+            source_nodes = [
+                item for item in body_nodes
+                if source_pattern.search(node_text(item))
+                and any(
+                    references_variable(node_text(item), alias)
+                    for alias in aliases_for_parameter
+                )
+            ]
+            if source_nodes:
+                source_node = min(
+                    source_nodes,
+                    key=lambda item: item.end_byte - item.start_byte,
+                )
+                source_parameters[parameter_index] = source_node.start_point[0] + 1
+
+            for returned in return_nodes:
+                expression_node = returned.child_by_field_name("argument")
+                if expression_node is None and returned.named_children:
+                    expression_node = returned.named_children[-1]
+                if expression_node is None:
+                    continue
+                expression = node_text(expression_node)
+                if any(
+                    references_variable(expression, alias)
+                    for alias in aliases_for_parameter
+                ):
+                    return_parameters.add(parameter_index)
+            for call in call_nodes:
+                callee = (
+                    call.child_by_field_name("function")
+                    or call.child_by_field_name("constructor")
+                    or call.child_by_field_name("name")
+                )
+                arguments = call.child_by_field_name("arguments")
+                if callee is None:
+                    continue
+                callee_name = node_text(callee).strip()
+                argument_text = node_text(arguments) if arguments is not None else node_text(call)
+                if not any(
+                    references_variable(argument_text, alias)
+                    for alias in aliases_for_parameter
+                ):
+                    continue
+                issue = None
+                if re.search(r"(?:^|\.)(?:eval|Function|exec|execSync|spawnSync|runInNewContext)$", callee_name):
+                    issue = "Code Execution Risk (Tree-sitter Taint Flow)"
+                elif re.search(r"(?:^|\.)query$", callee_name):
+                    issue = "SQL Injection (Tree-sitter Taint Flow)"
+                if issue:
+                    sink_parameters[parameter_index] = (
+                        issue,
+                        call.start_point[0] + 1,
+                        [],
+                    )
+        function_summaries[function_name] = {
+            "return_parameters": return_parameters,
+            "return_source_line": return_source_line,
+            "sink_parameters": sink_parameters,
+            "parameter_aliases": parameter_aliases,
+            "source_parameters": source_parameters,
+        }
+
+    for _ in range(len(function_summaries)):
+        changed = False
+        for function_name, (parameters, body) in function_nodes.items():
+            summary = function_summaries[function_name]
+            for call in nodes(body):
+                if "call" not in call.type:
+                    continue
+                callee = call.child_by_field_name("function")
+                if callee is None:
+                    continue
+                callee_summary = function_summaries.get(node_text(callee).strip())
+                if callee_summary is None:
+                    continue
+                actual_arguments = call_arguments(call)
+                for parameter_index, aliases_for_parameter in summary["parameter_aliases"].items():
+                    if parameter_index >= len(parameters):
+                        continue
+                    for callee_parameter, (issue, sink_line, nested_calls) in callee_summary[
+                        "sink_parameters"
+                    ].items():
+                        if callee_parameter >= len(actual_arguments):
+                            continue
+                        expression = node_text(actual_arguments[callee_parameter])
+                        if not any(
+                            references_variable(expression, alias)
+                            for alias in aliases_for_parameter
+                        ):
+                            continue
+                        if parameter_index not in summary["sink_parameters"]:
+                            summary["sink_parameters"][parameter_index] = (
+                                issue,
+                                sink_line,
+                                [call.start_point[0] + 1, *nested_calls],
+                            )
+                            changed = True
+                    for callee_parameter in callee_summary["return_parameters"]:
+                        if callee_parameter >= len(actual_arguments):
+                            continue
+                        expression = node_text(actual_arguments[callee_parameter])
+                        if (
+                            any(
+                                references_variable(expression, alias)
+                                for alias in aliases_for_parameter
+                            )
+                            and parameter_index not in summary["return_parameters"]
+                        ):
+                            summary["return_parameters"].add(parameter_index)
+                            changed = True
+                    for callee_parameter, source_line in callee_summary[
+                        "source_parameters"
+                    ].items():
+                        if callee_parameter >= len(actual_arguments):
+                            continue
+                        expression = node_text(actual_arguments[callee_parameter])
+                        if (
+                            any(
+                                references_variable(expression, alias)
+                                for alias in aliases_for_parameter
+                            )
+                            and parameter_index not in summary["source_parameters"]
+                        ):
+                            summary["source_parameters"][parameter_index] = source_line
+                            changed = True
+                    if (
+                        callee_summary["return_source_line"] is not None
+                        and any(
+                            references_variable(
+                                node_text(argument),
+                                alias,
+                            )
+                            for argument in actual_arguments
+                            for alias in aliases_for_parameter
+                        )
+                        and summary["return_source_line"] is None
+                    ):
+                        summary["return_source_line"] = callee_summary["return_source_line"]
+                        changed = True
+        if not changed:
+            break
+
+    def taint_path_for_expression(expression: str, source_line: int) -> list[dict]:
+        for name in tainted:
+            if references_variable(expression, name) and name in taint_paths:
+                return list(taint_paths[name])
+        return [flow_step(source_line, "Untrusted data enters the program.")]
+
+    def returned_taint_flow(
+        expression_node,
+    ) -> tuple[list[dict], int] | None:
+        if sanitizer_pattern.search(node_text(expression_node)):
+            return None
+        for call in nodes(expression_node):
+            if "call" not in call.type:
+                continue
+            callee = call.child_by_field_name("function")
+            if callee is None:
+                continue
+            summary = function_summaries.get(node_text(callee).strip())
+            if summary is None:
+                continue
+            call_args = call_arguments(call)
+            if summary["return_source_line"] is not None:
+                call_line = call.start_point[0] + 1
+                return (
+                    [
+                        flow_step(
+                            summary["return_source_line"],
+                            "Untrusted data enters the program.",
+                        ),
+                        flow_step(
+                            call_line,
+                            f"Untrusted data is returned by same-file helper '{node_text(callee).strip()}'.",
+                        ),
+                    ],
+                    call_line,
+                )
+            for parameter_index in summary["return_parameters"]:
+                if parameter_index >= len(call_args):
+                    continue
+                argument = call_args[parameter_index]
+                argument_text = node_text(argument)
+                source_line = summary["source_parameters"].get(
+                    parameter_index,
+                    source_line_in_node(argument, argument_text),
+                )
+                if not (
+                    source_pattern.search(argument_text)
+                    or any(
+                        references_variable(argument_text, name)
+                        for name in tainted
+                    )
+                    or parameter_index in summary["source_parameters"]
+                ):
+                    continue
+                flow = taint_path_for_expression(argument_text, source_line)
+                flow.append(flow_step(
+                    call.start_point[0] + 1,
+                    f"Untrusted data is returned by same-file helper '{node_text(callee).strip()}'.",
+                ))
+                return flow, call.start_point[0] + 1
+        return None
+
     for node in nodes(root):
         node_type = node.type
         if node_type in {"variable_declarator", "init_declarator", "assignment_expression"}:
@@ -5265,37 +5687,51 @@ def _tree_sitter_taint_findings(
             if left is not None and right is not None:
                 variable = name_from_node(left)
                 expression = node_text(right)
+                returned_taint = None
+                if is_js:
+                    returned_taint = returned_taint_flow(right)
                 if variable:
                     if sanitizer_pattern.search(expression):
                         tainted.discard(variable)
                         taint_paths.pop(variable, None)
-                    elif source_pattern.search(expression) or any(
+                    elif returned_taint or source_pattern.search(expression) or any(
                         references_variable(expression, name) for name in tainted
                     ):
-                        referenced_paths = [
-                            taint_paths[name]
-                            for name in tainted
-                            if references_variable(expression, name)
-                            and name in taint_paths
-                        ]
-                        if referenced_paths:
-                            path = list(referenced_paths[0])
+                        if returned_taint:
+                            path = list(returned_taint[0])
+                            call_step = flow_step(
+                                returned_taint[1],
+                                "Untrusted data is returned by a same-file helper function.",
+                            )
+                            if not path or path[-1]["line"] != call_step["line"]:
+                                path.append(call_step)
                         else:
+                            referenced_paths = [
+                                taint_paths[name]
+                                for name in tainted
+                                if references_variable(expression, name)
+                                and name in taint_paths
+                            ]
+                            if referenced_paths:
+                                path = list(referenced_paths[0])
+                            else:
+                                source_line = right.start_point[0] + 1
+                                path = [flow_step(
+                                    source_line,
+                                    "Untrusted data enters the program.",
+                                )]
+                        if not returned_taint and path:
                             source_line = right.start_point[0] + 1
-                            path = [flow_step(
-                                source_line,
-                                "Untrusted data enters the program.",
-                            )]
-                        assignment_line = node.start_point[0] + 1
-                        assignment = flow_step(
-                            assignment_line,
-                            f"Untrusted data is assigned to '{variable}'.",
-                        )
-                        if (
-                            path[-1]["line"] != assignment_line
-                            or path[-1]["code"] != assignment["code"]
-                        ):
-                            path.append(assignment)
+                            assignment_line = node.start_point[0] + 1
+                            assignment = flow_step(
+                                assignment_line,
+                                f"Untrusted data is assigned to '{variable}'.",
+                            )
+                            if (
+                                path[-1]["line"] != assignment_line
+                                or path[-1]["code"] != assignment["code"]
+                            ):
+                                path.append(assignment)
                         taint_paths[variable] = path
                         tainted.add(variable)
                     else:
@@ -5308,15 +5744,72 @@ def _tree_sitter_taint_findings(
                     else:
                         aliases.pop(variable, None)
 
-        if "call" not in node_type:
+        if "call" not in node_type and not (
+            is_js and node_type == "new_expression"
+        ):
             continue
-        callee = node.child_by_field_name("function")
+        callee = (
+            node.child_by_field_name("function")
+            or node.child_by_field_name("constructor")
+            or node.child_by_field_name("name")
+        )
         arguments = node.child_by_field_name("arguments")
         if callee is None:
-            callee = node.child_by_field_name("name")
-        callee_text = node_text(callee).strip() if callee is not None else ""
-        argument_text = node_text(arguments) if arguments is not None else node_text(node)
+            continue
+        callee_text = node_text(callee).strip()
         effective_callee = aliases.get(callee_text, callee_text)
+        argument_text = node_text(arguments) if arguments is not None else node_text(node)
+        actual_arguments = argument_nodes(arguments)
+        helper_return = (
+            returned_taint_flow(arguments)
+            if is_js and arguments is not None
+            else None
+        )
+        helper_return_flow = helper_return[0] if helper_return is not None else None
+        if is_js and effective_callee in function_summaries:
+            summary = function_summaries[effective_callee]
+            for parameter_index, (issue, sink_line, nested_calls) in summary[
+                "sink_parameters"
+            ].items():
+                if parameter_index >= len(actual_arguments):
+                    continue
+                argument = actual_arguments[parameter_index]
+                argument_expression = node_text(argument)
+                if sanitizer_pattern.search(argument_expression):
+                    continue
+                if not (
+                    source_pattern.search(argument_expression)
+                    or any(
+                        references_variable(argument_expression, name)
+                        for name in tainted
+                    )
+                ):
+                    continue
+                call_line = node.start_point[0] + 1
+                call_column = node.start_point[1]
+                findings[(sink_line, call_column, issue)] = issue
+                if code_flows is not None:
+                    flow = taint_path_for_expression(
+                        argument_expression,
+                        summary["source_parameters"].get(
+                            parameter_index,
+                            source_line_in_node(argument, argument_expression),
+                        ),
+                    )
+                    flow.append(flow_step(
+                        call_line,
+                        f"Untrusted data is passed to helper function '{effective_callee}'.",
+                    ))
+                    for helper_line in nested_calls:
+                        flow.append(flow_step(
+                            helper_line,
+                            "Untrusted data is passed to another same-file helper function.",
+                        ))
+                    flow.append(flow_step(
+                        sink_line,
+                        "Untrusted data reaches a security-sensitive sink.",
+                    ))
+                    code_flows[(sink_line, issue)] = flow
         if sanitizer_pattern.search(f"{effective_callee}({argument_text})"):
             continue
         is_tainted = bool(
@@ -5324,7 +5817,7 @@ def _tree_sitter_taint_findings(
             or any(
                 references_variable(argument_text, name) for name in tainted
             )
-        )
+        ) or helper_return_flow is not None
 
         issue = None
         if is_js:
@@ -5354,7 +5847,7 @@ def _tree_sitter_taint_findings(
             row, column = node.start_point
             findings[(row + 1, column, issue)] = issue
             if code_flows is not None:
-                flow = next(
+                flow = helper_return_flow or next(
                     (
                         taint_paths[name]
                         for name in tainted
@@ -5364,8 +5857,24 @@ def _tree_sitter_taint_findings(
                     None,
                 )
                 if flow is None:
+                    source_argument = next(
+                        (
+                            argument
+                            for argument in actual_arguments
+                            if source_pattern.search(node_text(argument))
+                        ),
+                        None,
+                    )
+                    source_line = (
+                        source_line_in_node(
+                            source_argument,
+                            node_text(source_argument),
+                        )
+                        if source_argument is not None
+                        else row + 1
+                    )
                     flow = [flow_step(
-                        row + 1,
+                        source_line,
                         "Untrusted data enters the program.",
                     )]
                 code_flows[(row + 1, issue)] = [
@@ -5539,7 +6048,9 @@ def _scan_text_content(
             mask_string_literals=True,
         )
 
-    _apply_known_secrets(secret_scan_lines, line_issues)
+    example_secret_context = _is_example_secret_context(filename, relative_path)
+    if not example_secret_context:
+        _apply_known_secrets(secret_scan_lines, line_issues)
 
     if ext == ".dockerfile":
         _scan_dockerfile(lines, line_issues)
@@ -5574,7 +6085,11 @@ def _scan_text_content(
         ]
         _apply_rules(rule_scan_lines, py_rules, ext, line_issues)
     elif ext in JS_EXTENSIONS:
-        _scan_javascript_into(lines, line_issues)
+        _scan_javascript_into(
+            lines,
+            line_issues,
+            suppress_secrets=example_secret_context,
+        )
         _remove_sanitized_javascript_xss_findings(content, line_issues)
     elif ext in C_EXTENSIONS:
         _scan_c_memory(lines, line_issues)
@@ -5621,7 +6136,8 @@ def _scan_text_content(
     ):
         _scan_docker_compose(lines, line_issues)
 
-    _apply_generic_secrets(secret_scan_lines, ext, line_issues)
+    if not example_secret_context:
+        _apply_generic_secrets(secret_scan_lines, ext, line_issues)
 
     def finding_families(issue: str) -> set[str]:
         lowered = issue.casefold()
