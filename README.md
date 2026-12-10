@@ -8,6 +8,7 @@ SecGuard, kaynak kodu ve altyapı yapılandırmalarını güvenlik açıklarına
 
 - **Python:** AST tabanlı analiz; dosyalar arası veri akışı, sınıf öznitelikleri üzerinden taint takibi ve sanitizer tanıma.
 - **JavaScript/TypeScript, PHP ve C:** Tree-sitter tabanlı statik analiz ve taint takibi.
+- **Cross-file PHP and C taint analysis:** Resolves relative PHP include/require files and C local-header declarations to implementations, tracking tainted arguments and returned values into command, SQL, file-inclusion, buffer, and format-string sinks. Findings include multi-step SARIF `threadFlows` and call-chain metadata; shell escaping, numeric conversion, parameter binding, and recognized C allow-list guards are considered.
 - **SARIF:** SARIF 2.1.0 raporları; desteklenen taint bulgularında kaynaktan riskli kullanıma `codeFlow` adımları.
 - SQL injection, komut enjeksiyonu, güvensiz eval/deserialization, path traversal ve benzeri yaygın riskler için tespitler.
 
@@ -16,6 +17,7 @@ SecGuard, kaynak kodu ve altyapı yapılandırmalarını güvenlik açıklarına
 - GitHub Actions iş akışlarında workflow injection tespiti.
 - Kubernetes manifestlerinde güvensiz Pod security context tespiti.
 - Dockerfile ve Docker Compose yapılandırmalarında güvenlik kontrolleri.
+- Terraform `.tf` checks for public S3 ACLs, unrestricted inbound security-group rules on sensitive or all ports, and unencrypted storage/RDS resources.
 - Depoda bulunan `.pre-commit-hooks.yaml` ile değişen kodu pre-commit sırasında tarama.
 
 ### Hızlı ve CI/CD odaklı tarama
@@ -23,6 +25,8 @@ SecGuard, kaynak kodu ve altyapı yapılandırmalarını güvenlik açıklarına
 - `.secguard-cache.json` ile statik sonuçları ve AI kararlarını önbelleğe alma; birden fazla dosyayı paralel tarama. `--no-cache` ile önbellek devre dışı bırakılabilir.
 - `--diff` ile yalnızca Git üzerinde değişen dosya ve satırları tarama.
 - `--baseline` ile bilinen bulguları gizleme; `--update-baseline` ile bulguları `.secguard-baseline.json` dosyasına kaydetme.
+- Inline finding suppressions support `# secguard: ignore` and `// secguard: ignore`, including scopes such as `# secguard: ignore[CWE-78]` or `// secguard: ignore[sql-injection]`; suppressed counts are available in scan statistics.
+- `--cwe CWE-78,CWE-89` and `--exclude-cwe CWE-79` filter findings by normalized CWE identifiers.
 - `.secguard.yml` üzerinden özel kurallar, sanitizer adları ve tarama dışı yolları yapılandırma.
 - `--fail-on` ile belirlenen önem düzeyinde veya üzerindeki bulgular için CI sürecini başarısız kılma.
 - `--format html -o rapor.html` ile bağımsız, tek dosyalık HTML raporu oluşturma. Ayrıca `table`, `json`, `sarif`, `text` ve `md` biçimleri desteklenir.
@@ -69,11 +73,15 @@ secguard scan . --baseline .secguard-baseline.json
 # CI için önem eşiği uygula ve SARIF raporu kaydet
 secguard scan . --fail-on high --format sarif -o secguard-results.sarif
 
+# CWE kimliklerine göre sonuçları filtrele
+secguard scan . --cwe CWE-78,CWE-89 --exclude-cwe CWE-89
+
 # Tek dosyalık HTML rapor üret
 secguard scan . --format html -o secguard-report.html
 
 # Önerilen yamaları göster; --apply ile uygula
 secguard fix path/to/file.py
+secguard fix path/to/project --export-patch fixes.patch
 secguard fix path/to/file.py --apply --verify-tests
 ```
 
@@ -103,7 +111,7 @@ custom_rules:
 
 AI, statik analiz bulgularını dosya bazında değerlendirerek gerçek açıklıkları doğrular, yanlış pozitifleri eler ve düzeltme önerileri üretir. `secguard config` ile desteklenen AI sağlayıcısını ayarlayın; yerel Ollama kullanımı için taramaya `--local` ekleyin. `--no-ai` yalnızca statik taramayı çalıştırır.
 
-`secguard fix` yamaları varsayılan olarak önce diff olarak gösterir. `--apply` uygulamayı etkinleştirir; `--verify-tests` uygulamadan sonra pytest çalıştırır ve testler başarısız olursa değişiklikleri geri alır.
+`secguard fix` shows proposed patches as a diff by default. `--export-patch fixes.patch` writes applicable patches to a unified diff compatible with `git apply`; without `--apply`, source files remain unchanged. `--apply` applies patches, and `--verify-tests` runs pytest afterward and rolls back changes if tests fail.
 
 ## Lisans
 

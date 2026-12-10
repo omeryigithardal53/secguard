@@ -14,6 +14,36 @@ import zipfile
 from pathlib import Path
 from secguard.config import BaselineManager, ProjectConfig
 from secguard.cache import ScanCache
+from secguard.analyzers.iac import (
+    _GITHUB_ACTIONS_UNTRUSTED_EXPRESSIONS,
+    _add_iac_finding,
+    _compose_secret_assignment,
+    _docker_secret_assignments,
+    _is_github_actions_workflow,
+    _is_hardcoded_iac_value,
+    _is_sensitive_host_path,
+    _scan_docker_compose,
+    _scan_dockerfile,
+    _scan_github_actions_workflow,
+    _scan_kubernetes_manifest,
+    _scan_terraform_configuration,
+    _terraform_block_end,
+    _terraform_brace_delta,
+    _terraform_open_ingress_line,
+    _terraform_without_comment,
+)
+from secguard.analyzers.suppressions import (
+    _ISSUE_CWE_PATTERNS,
+    _SUPPRESSION_MARKER,
+    _has_suppression_comment,
+    _mark_suppressed_findings,
+    _normalized_issue_slug,
+    _suppression_directives,
+    _suppression_matches,
+    decode_source_bytes,
+    finding_cwe_ids,
+    normalize_cwe_id,
+)
 
 try:
     from tree_sitter import Language, Parser
@@ -50,6 +80,7 @@ TEXT_EXTENSIONS = {
     ".yml", ".yaml", ".ini", ".conf", ".cfg",
     ".sh", ".ps1", ".bat", ".sql",
     ".dockerfile",
+    ".tf",
     ".c", ".h", ".cpp", ".cc", ".hpp",
 }
 BINARY_EXTENSIONS = {".exe", ".dll", ".bin", ".elf", ".so"}
@@ -93,27 +124,6 @@ SCAN_STATS: dict = {}
 SCAN_STATS_LOCK = threading.Lock()
 
 
-def decode_source_bytes(data: bytes) -> tuple[str, str]:
-    """Decode supported UTF encodings and return their reported encoding name."""
-    if data.startswith((b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00")):
-        return data.decode("utf-32", errors="ignore"), "utf-32"
-    if data.startswith((b"\xfe\xff", b"\xff\xfe")):
-        return data.decode("utf-16", errors="ignore"), "utf-16"
-    if data.startswith(b"\xef\xbb\xbf"):
-        return data.decode("utf-8-sig", errors="ignore"), "utf-8-sig"
-
-    sample = data[:4096]
-    if len(sample) >= 4:
-        even_bytes = sample[0::2]
-        odd_bytes = sample[1::2]
-        even_zero_ratio = even_bytes.count(0) / len(even_bytes)
-        odd_zero_ratio = odd_bytes.count(0) / len(odd_bytes)
-        if odd_zero_ratio > 0.3 and even_zero_ratio < 0.1:
-            return data.decode("utf-16-le", errors="ignore"), "utf-16-le"
-        if even_zero_ratio > 0.3 and odd_zero_ratio < 0.1:
-            return data.decode("utf-16-be", errors="ignore"), "utf-16-be"
-
-    return data.decode("utf-8", errors="ignore"), "utf-8"
 
 
 def get_scan_stats() -> dict:
@@ -1064,35 +1074,21 @@ def _apply_generic_secrets(lines: list[str], ext: str, line_issues: dict[int, st
 
 
 _HISTORY_SECRET_TOKEN = re.compile(r"(?<![\w])([A-Za-z0-9_+/=-]{24,})(?![\w])")
-_SUPPRESSION_MARKER = re.compile(r"(?:#|//)\s*secguard:\s*ignore\b", re.IGNORECASE)
 _OS_ENVIRON_UPDATE = re.compile(r"\b(?:os\.)?environ\.update\s*\(", re.IGNORECASE)
 
 
-def _has_suppression_comment(line: str, suffix: str) -> bool:
-    quote = ""
-    escaped = False
-    hash_comments = {
-        ".py", ".php", ".sh", ".ps1", ".yml", ".yaml", ".env",
-        ".ini", ".conf", ".cfg",
-    }
-    for index, character in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if quote:
-            if character == "\\":
-                escaped = True
-            elif character == quote:
-                quote = ""
-            continue
-        if character in {"'", '"', "`"}:
-            quote = character
-            continue
-        if line.startswith("//", index):
-            return bool(_SUPPRESSION_MARKER.match(line[index:]))
-        if character == "#" and suffix in hash_comments:
-            return bool(_SUPPRESSION_MARKER.match(line[index:]))
-    return False
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 def _git_history_secret_issue(line: str) -> str | None:
@@ -1187,40 +1183,6 @@ def scan_git_history(target_path: str, max_commits: int = 50) -> list[dict]:
     return findings
 
 
-def _mark_suppressed_findings(findings: list[dict]) -> None:
-    source_cache: dict[Path, list[str]] = {}
-    for finding in findings:
-        finding.setdefault("suppressed", False)
-        if finding.get("is_history") or finding.get("suppressed"):
-            continue
-        path = Path(str(finding.get("abs_path", "")))
-        try:
-            lineno = int(finding.get("line", 0))
-        except (TypeError, ValueError):
-            continue
-        if lineno < 1:
-            continue
-        try:
-            if path not in source_cache:
-                if not path.is_file() or path.stat().st_size > MAX_TEXT_BYTES:
-                    source_cache[path] = []
-                else:
-                    lines, _ = decode_source_bytes(path.read_bytes())
-                    source_cache[path] = lines.splitlines()
-        except (OSError, ValueError):
-            source_cache[path] = []
-            continue
-        source_lines = source_cache[path]
-        if lineno > len(source_lines):
-            continue
-        current_line = source_lines[lineno - 1]
-        previous_line = source_lines[lineno - 2] if lineno > 1 else ""
-        suffix = path.suffix.lower()
-        if _has_suppression_comment(current_line, suffix) or _has_suppression_comment(
-            previous_line,
-            suffix,
-        ):
-            finding["suppressed"] = True
 
 
 def _apply_rules(lines: list[str], rules, ext: str, line_issues: dict[int, str], skip_comments: bool = True) -> None:
@@ -1880,6 +1842,13 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             for child in ast.walk(value)
         )
 
+    def _is_framework_injected_parameter(
+        self,
+        argument: ast.arg,
+        default: ast.AST | None = None,
+    ) -> bool:
+        return _is_framework_injected_parameter(argument, default)
+
     def _is_framework_request_parameter(self, argument: ast.arg) -> bool:
         return argument.annotation is not None and any(
             isinstance(child, ast.Name) and child.id == "Request"
@@ -2272,14 +2241,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.current_function = node.name
         self.current_parameters = {argument.arg for argument in parameters}
         self._check_missing_authorization(node, parameters)
+        route_parameters = _framework_route_parameters(node)
+        has_route_decorator = _has_framework_route_decorator(node)
         is_external = self.collect_summaries or self._is_external_handler(node)
-        external_parameters = [
-            argument for argument in parameters
-            if is_external or self._is_fastapi_parameter(
-                argument,
-                parameter_defaults.get(argument.arg),
-            )
-        ]
+        external_parameters = []
+        for argument in parameters:
+            default = parameter_defaults.get(argument.arg)
+            if self._is_framework_injected_parameter(argument, default):
+                continue
+            if (
+                argument.arg in route_parameters
+                or self._is_fastapi_parameter(argument, default)
+                or (is_external and not has_route_decorator)
+            ):
+                external_parameters.append(argument)
         for argument in external_parameters:
             if argument.arg in {"self", "cls"}:
                 continue
@@ -3895,6 +3870,86 @@ def _project_sanitized_for_sink(node: ast.AST | None, sink: str) -> bool:
     return sink in _project_sanitizer_sinks(node)
 
 
+def _has_framework_route_decorator(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    route_names = {
+        "route", "api_route", "get", "post", "put", "patch", "delete",
+        "options", "head", "websocket",
+    }
+    for decorator in function.decorator_list:
+        target = decorator.func if isinstance(decorator, ast.Call) else decorator
+        try:
+            name = ast.unparse(target).rsplit(".", 1)[-1].lower()
+        except (AttributeError, ValueError):
+            continue
+        if name in route_names:
+            return True
+    return False
+
+
+def _framework_route_parameters(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> set[str]:
+    path_values = []
+    for decorator in function.decorator_list:
+        if not isinstance(decorator, ast.Call):
+            continue
+        target = decorator.func
+        try:
+            name = ast.unparse(target).rsplit(".", 1)[-1].lower()
+        except (AttributeError, ValueError):
+            continue
+        if name not in {
+            "route", "api_route", "get", "post", "put", "patch", "delete",
+            "options", "head", "websocket",
+        }:
+            continue
+        values = list(decorator.args)
+        values.extend(
+            keyword.value for keyword in decorator.keywords
+            if keyword.arg in {"path", "rule"}
+        )
+        path_values.extend(
+            value.value
+            for value in values
+            if isinstance(value, ast.Constant) and isinstance(value.value, str)
+        )
+
+    names = set()
+    for path in path_values:
+        names.update(
+            re.findall(r"<(?:[^<>:]+:)?([A-Za-z_]\w*)>", path)
+        )
+        names.update(
+            re.findall(r"\{([A-Za-z_]\w*)(?::[^{}]+)?\}", path)
+        )
+    return names
+
+
+def _is_framework_injected_parameter(
+    argument: ast.arg,
+    default: ast.AST | None = None,
+) -> bool:
+    if argument.annotation is not None:
+        for child in ast.walk(argument.annotation):
+            if isinstance(child, (ast.Name, ast.Attribute)) and (
+                ast.unparse(child).rsplit(".", 1)[-1] in {"Request", "Response"}
+            ):
+                return True
+            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+                if child.value.rsplit(".", 1)[-1] in {"Request", "Response"}:
+                    return True
+    return any(
+        isinstance(child, ast.Call)
+        and isinstance(child.func, (ast.Name, ast.Attribute))
+        and ast.unparse(child.func).rsplit(".", 1)[-1] == "Depends"
+        for value in (argument.annotation, default)
+        if value is not None
+        for child in ast.walk(value)
+    )
+
+
 def _is_external_input(node: ast.AST | None) -> bool:
     if node is None:
         return False
@@ -4343,6 +4398,20 @@ def _cross_file_python_findings(
         ):
             tainted_sources: dict[str, tuple[int, str]] = {}
             source_sanitizers: dict[str, set[str]] = {}
+            route_parameters = _framework_route_parameters(function)
+            for argument in [
+                *function.args.posonlyargs,
+                *function.args.args,
+                *function.args.kwonlyargs,
+            ]:
+                if (
+                    argument.arg in route_parameters
+                    and not _is_framework_injected_parameter(argument)
+                ):
+                    tainted_sources[argument.arg] = (
+                        argument.lineno,
+                        f"route parameter {argument.arg}",
+                    )
             for _ in range(len(function.body) + 1):
                 changed = False
                 for statement in ast.walk(function):
@@ -4879,347 +4948,6 @@ def _scan_c_memory(lines: list[str], line_issues: dict[int, str]) -> None:
                 break
 
 
-def _is_hardcoded_iac_value(value: str) -> bool:
-    value = value.strip().strip("\"'").strip()
-    if not value or value.lower() in {"null", "none", "~"}:
-        return False
-    if re.fullmatch(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|<[^>]+>", value):
-        return False
-    return True
-
-
-def _docker_secret_assignments(text: str) -> bool:
-    sensitive_name = re.compile(
-        r"(?i)(?:PASS(?:WORD|WD)?|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)"
-    )
-    assignments = re.finditer(
-        r"""(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(?P<value>"[^"]*"|'[^']*'|[^\s]+)""",
-        text,
-    )
-    for assignment in assignments:
-        if sensitive_name.search(assignment.group("name")) and _is_hardcoded_iac_value(
-            assignment.group("value")
-        ):
-            return True
-
-    legacy = re.match(r"""(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)\s+(?P<value>.+)$""", text.strip())
-    return bool(
-        legacy
-        and sensitive_name.search(legacy.group("name"))
-        and _is_hardcoded_iac_value(legacy.group("value"))
-    )
-
-
-def _add_iac_finding(line_issues: dict[int, str], lineno: int, issue: str):
-    existing = line_issues.get(lineno)
-    if existing is None:
-        line_issues[lineno] = issue
-    elif issue not in existing:
-        line_issues[lineno] = f"{existing}; {issue}"
-
-
-_GITHUB_ACTIONS_UNTRUSTED_EXPRESSIONS = re.compile(
-    r"\$\{\{\s*github\.(?:"
-    r"event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body)|"
-    r"comment\.body|discussion\.title)|head_ref"
-    r")\s*\}\}",
-    re.IGNORECASE,
-)
-
-
-def _scan_github_actions_workflow(lines: list[str], line_issues: dict[int, str]):
-    steps_indent: int | None = None
-    step_lines: list[tuple[int, str]] = []
-
-    def inspect_step(step: list[tuple[int, str]]) -> None:
-        for index, (lineno, line) in enumerate(step):
-            run_match = re.match(r"^\s*(?:-\s+)?run\s*:\s*(.*)$", line)
-            if not run_match:
-                continue
-            run_indent = line.index("run")
-            run_value = run_match.group(1).strip()
-            if run_value.startswith(("|", ">")):
-                run_lines = []
-                for body_lineno, body_line in step[index + 1:]:
-                    if body_line.strip() and len(body_line) - len(body_line.lstrip()) <= run_indent:
-                        break
-                    run_lines.append((body_lineno, body_line))
-            else:
-                run_lines = [(lineno, run_value)]
-
-            for body_lineno, body_line in run_lines:
-                match = _GITHUB_ACTIONS_UNTRUSTED_EXPRESSIONS.search(body_line)
-                if match:
-                    issue = "GitHub Actions Workflow Injection"
-                    line_issues[(body_lineno, match.start(), issue)] = issue
-
-    for lineno, line in enumerate(lines, start=1):
-        steps_match = re.match(r"^(\s*)steps\s*:", line)
-        if steps_match:
-            steps_indent = len(steps_match.group(1))
-            step_lines = []
-            continue
-        if steps_indent is None:
-            continue
-
-        indent = len(line) - len(line.lstrip())
-        if line.strip() and indent <= steps_indent:
-            inspect_step(step_lines)
-            steps_indent = None
-            step_lines = []
-            continue
-
-        if re.match(r"^\s*-\s*", line) and indent > steps_indent:
-            inspect_step(step_lines)
-            step_lines = [(lineno, line)]
-        elif step_lines:
-            step_lines.append((lineno, line))
-
-    inspect_step(step_lines)
-
-
-def _scan_kubernetes_manifest(lines: list[str], line_issues: dict[int, str]):
-    has_api_version = any(
-        re.match(r"^\s*apiVersion\s*:", line) for line in lines
-    )
-    has_kind = any(re.match(r"^\s*kind\s*:", line) for line in lines)
-    if not (has_api_version and has_kind):
-        return
-
-    insecure_setting = re.compile(
-        r"^\s*(?:privileged|hostNetwork|hostPID|allowPrivilegeEscalation)"
-        r"\s*:\s*true\s*(?:#.*)?$",
-        re.IGNORECASE,
-    )
-    for lineno, line in enumerate(lines, start=1):
-        match = insecure_setting.match(line)
-        if match:
-            issue = "Insecure Kubernetes Pod Security Context"
-            line_issues[(lineno, match.start(), issue)] = issue
-
-
-def _is_github_actions_workflow(file_path: Path) -> bool:
-    parts = file_path.parts
-    return file_path.suffix.lower() in {".yml", ".yaml"} and any(
-        parts[index:index + 2] == (".github", "workflows")
-        for index in range(len(parts) - 1)
-    )
-
-
-def _scan_dockerfile(lines: list[str], line_issues: dict[int, str]):
-    user_seen = False
-    logical_run = ""
-    run_start = 0
-    first_instruction_line = 0
-
-    def inspect_run(command: str, lineno: int):
-        if re.search(r"\b(?:curl|wget)\b[^|]*\|\s*(?:bash|sh)\b", command, re.IGNORECASE):
-            _add_iac_finding(
-                line_issues,
-                lineno,
-                "Dockerfile: curl/wget output is piped directly to a shell",
-            )
-
-    for lineno, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not first_instruction_line:
-            first_instruction_line = lineno
-
-        user_match = re.match(r"(?i)^USER\s+([^\s#]+)", stripped)
-        if user_match:
-            user_seen = True
-            user = user_match.group(1).lower()
-            if user.split(":", 1)[0] in {"root", "0"}:
-                _add_iac_finding(line_issues, lineno, "Dockerfile: running as the root user")
-
-        from_match = re.match(
-            r"(?i)^FROM\s+(?:--platform=\S+\s+)?(\S+)",
-            stripped,
-        )
-        if from_match:
-            image = from_match.group(1)
-            image_name = image.split("@", 1)[0].rsplit("/", 1)[-1]
-            has_tag = ":" in image_name
-            has_digest = "@" in image
-            if image.lower().endswith(":latest") or (
-                not has_tag and not has_digest and image.lower() != "scratch"
-            ):
-                _add_iac_finding(
-                    line_issues,
-                    lineno,
-                    "Dockerfile: untagged or uncontrolled :latest base image",
-                )
-
-        copy_match = re.match(r"(?i)^(?:COPY|ADD)\s+(.+)$", stripped)
-        if copy_match and re.search(
-            r"(?i)(?:^|[\s\"'])\.env"
-            r"(?:\.(?!example(?:$|[\s\"']))[\w.-]+)?(?=$|[\s\"'])|"
-            r"(?:^|[\s\"'])[^\s\"']+\.pem(?=$|[\s\"'])|"
-            r"(?:^|[\s\"'])id_rsa(?:\.[\w.-]+)?(?=$|[\s\"'])",
-            copy_match.group(1),
-        ):
-            _add_iac_finding(
-                line_issues,
-                lineno,
-                "Dockerfile: secret or environment file is copied into the image",
-            )
-
-        secret_directive = re.match(r"(?i)^(?:ENV|ARG)\s+(.+)$", stripped)
-        if secret_directive and _docker_secret_assignments(secret_directive.group(1)):
-            _add_iac_finding(
-                line_issues,
-                lineno,
-                "Dockerfile: hardcoded secret in ENV/ARG",
-            )
-
-        if logical_run:
-            logical_run += " " + stripped.rstrip("\\").strip()
-        elif re.match(r"(?i)^RUN\b", stripped):
-            run_start = lineno
-            logical_run = stripped
-        if logical_run and not stripped.endswith("\\"):
-            inspect_run(logical_run, run_start)
-            logical_run = ""
-
-    if logical_run:
-        inspect_run(logical_run, run_start)
-    if not user_seen:
-        _add_iac_finding(
-            line_issues,
-            first_instruction_line or 1,
-            "Dockerfile: no USER directive; the default user is root",
-        )
-
-
-def _compose_secret_assignment(text: str) -> bool:
-    sensitive_name = re.compile(
-        r"(?i)(?:PASS(?:WORD|WD)?|SECRET|TOKEN|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)"
-    )
-    assignment = re.compile(
-        r"""["']?(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)["']?\s*[:=]\s*"""
-        r"""(?P<value>\$\{[^}]+\}|"[^"]*"|'[^']*'|[^,\s}\]]+)"""
-    )
-    return any(
-        sensitive_name.search(match.group("name"))
-        and _is_hardcoded_iac_value(match.group("value"))
-        for match in assignment.finditer(text)
-    )
-
-
-def _is_sensitive_host_path(path: str) -> bool:
-    path = path.strip().strip("\"'")
-    return (
-        path == "/"
-        or path == "/etc"
-        or path.startswith("/etc/")
-        or path == "/var/run/docker.sock"
-    )
-
-
-def _scan_docker_compose(lines: list[str], line_issues: dict[int, str]):
-    volumes_indent: int | None = None
-    environment_indent: int | None = None
-    ports_indent: int | None = None
-    port_entry_indent: int | None = None
-    port_entry_wildcard = False
-    port_entry_database_port = False
-
-    for lineno, line in enumerate(lines, start=1):
-        raw = line.split("#", 1)[0].rstrip()
-        if not raw.strip():
-            continue
-        indent = len(raw) - len(raw.lstrip())
-        content = raw.strip()
-        item = content[2:].strip() if content.startswith("- ") else content
-        key_match = re.match(r"(?i)^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", item)
-
-        if volumes_indent is not None and indent <= volumes_indent:
-            volumes_indent = None
-        if environment_indent is not None and indent <= environment_indent:
-            environment_indent = None
-        if ports_indent is not None and indent <= ports_indent:
-            ports_indent = None
-            port_entry_indent = None
-            port_entry_wildcard = False
-            port_entry_database_port = False
-        if key_match and key_match.group(1).lower() == "ports":
-            ports_indent = indent
-            port_entry_indent = None
-            port_entry_wildcard = False
-            port_entry_database_port = False
-        elif ports_indent is not None and indent > ports_indent:
-            if content.startswith("- ") and (
-                port_entry_indent is None or indent == port_entry_indent
-            ):
-                port_entry_indent = indent
-                port_entry_wildcard = False
-                port_entry_database_port = False
-            if key_match and port_entry_indent is not None:
-                port_key = key_match.group(1).lower()
-                port_value = key_match.group(2).strip().strip("\"'")
-                if port_key == "host_ip" and port_value == "0.0.0.0":
-                    port_entry_wildcard = True
-                elif port_key == "published" and port_value in {
-                    "5432", "3306", "27017", "6379"
-                }:
-                    port_entry_database_port = True
-                if port_entry_wildcard and port_entry_database_port:
-                    _add_iac_finding(
-                        line_issues,
-                        lineno,
-                        "Docker Compose: database/cache port is exposed on all interfaces",
-                    )
-
-        if re.match(r"(?i)^privileged\s*:\s*['\"]?true\b", item):
-            _add_iac_finding(line_issues, lineno, "Docker Compose: privileged: true")
-        if re.match(r"(?i)^network_mode\s*:\s*['\"]?host\b", item):
-            _add_iac_finding(line_issues, lineno, "Docker Compose: network_mode: host")
-
-        if re.search(
-            r"""(?ix)(?:^|["'\s-])0\.0\.0\.0:(?:\d+:)?"""
-            r"""(?:5432|3306|27017|6379)(?:/tcp)?(?:$|["'\s])""",
-            item,
-        ):
-            _add_iac_finding(
-                line_issues,
-                lineno,
-                "Docker Compose: database/cache port is exposed on all interfaces",
-            )
-        if key_match and key_match.group(1).lower() == "volumes":
-            volumes_indent = indent
-        elif key_match and key_match.group(1).lower() == "environment":
-            environment_indent = indent
-            if key_match.group(2) and _compose_secret_assignment(key_match.group(2)):
-                _add_iac_finding(
-                    line_issues,
-                    lineno,
-                    "Docker Compose: hardcoded secret in environment",
-                )
-
-        in_volumes = volumes_indent is not None and indent > volumes_indent
-        if in_volumes:
-            if key_match and key_match.group(1).lower() in {"source", "device"}:
-                volume_source = key_match.group(2).strip().strip("\"'")
-            elif item.strip("\"'").startswith("/"):
-                volume_source = item.strip("\"'").split(":", 1)[0].strip().strip("\"'")
-            else:
-                volume_source = ""
-            if _is_sensitive_host_path(volume_source):
-                _add_iac_finding(
-                    line_issues,
-                    lineno,
-                    "Docker Compose: sensitive host directory or Docker socket is mounted",
-                )
-
-        in_environment = environment_indent is not None and indent > environment_indent
-        if in_environment and _compose_secret_assignment(item):
-            _add_iac_finding(
-                line_issues,
-                lineno,
-                "Docker Compose: hardcoded secret in environment",
-            )
 
 
 _TREE_SITTER_SOURCES = re.compile(
@@ -7114,6 +6842,296 @@ def _cross_file_js_taint_findings(
             "encoding": "utf-8",
         })
 
+    router_exports = {}
+    for path, info in parsed.items():
+        content_bytes = info["bytes"]
+        names = set()
+        for candidate in nodes(info["root"]):
+            if candidate.type != "variable_declarator":
+                continue
+            name_node, value_node = get_assignment(candidate)
+            if name_node is None or value_node is None:
+                continue
+            initializer = node_text(value_node, content_bytes).strip()
+            if re.search(r"(?:^|\.)(?:Router|Router\.Router)\s*\(", initializer):
+                names.add(node_text(name_node, content_bytes).strip())
+        exported = {
+            key: local_name
+            for key, local_name in exports.get(path, {}).items()
+            if local_name in names
+        }
+        commonjs_default = re.search(
+            r"\bmodule\s*\.\s*exports\s*=\s*([A-Za-z_$][\w$]*)",
+            info["content"],
+        )
+        if commonjs_default and commonjs_default.group(1) in names:
+            exported["default"] = commonjs_default.group(1)
+        router_exports[path] = exported
+
+    router_mounts = []
+    for path, info in parsed.items():
+        content_bytes = info["bytes"]
+        bindings, namespaces = imports[path]
+        for call in (
+            node for node in nodes(info["root"])
+            if node.type == "call_expression"
+        ):
+            callee_node = call.child_by_field_name("function")
+            arguments_node = call.child_by_field_name("arguments")
+            if callee_node is None or arguments_node is None:
+                continue
+            callee_text = node_text(callee_node, content_bytes).strip()
+            if not callee_text.endswith(".use"):
+                continue
+            for argument in arguments_node.named_children:
+                argument_text = node_text(argument, content_bytes).strip()
+                target_path = None
+                exported_name = None
+                if argument.type == "identifier":
+                    local_name = argument_text
+                    if local_name in bindings:
+                        target_path, exported_name = bindings[local_name]
+                    elif local_name in namespaces:
+                        target_path = namespaces[local_name]
+                        exported_name = "default"
+                elif argument.type == "member_expression":
+                    object_node = argument.child_by_field_name("object")
+                    property_node = argument.child_by_field_name("property")
+                    if object_node is not None and property_node is not None:
+                        namespace = node_text(object_node, content_bytes).strip()
+                        if namespace in namespaces:
+                            target_path = namespaces[namespace]
+                            exported_name = node_text(
+                                property_node, content_bytes
+                            ).strip()
+                if target_path is None:
+                    continue
+                local_router = router_exports.get(target_path, {}).get(
+                    exported_name or ""
+                )
+                if local_router is None and exported_name == "default":
+                    candidates = router_exports.get(target_path, {})
+                    local_router = next(iter(candidates.values()), None) if len(
+                        candidates
+                    ) == 1 else None
+                if local_router:
+                    router_mounts.append({
+                        "mount_path": path,
+                        "mount_line": call.start_point[0] + 1,
+                        "mount_code": node_text(call, content_bytes),
+                        "router_path": target_path,
+                        "router_name": local_router,
+                    })
+
+    route_methods = {
+        "get", "post", "put", "patch", "delete", "options", "head", "use",
+    }
+    for mount in router_mounts:
+        router_path = mount["router_path"]
+        info = parsed[router_path]
+        content_bytes = info["bytes"]
+        function_map = functions.get(router_path, {})
+        for route_call in (
+            node for node in nodes(info["root"])
+            if node.type == "call_expression"
+        ):
+            callee_node = route_call.child_by_field_name("function")
+            arguments_node = route_call.child_by_field_name("arguments")
+            if callee_node is None or arguments_node is None:
+                continue
+            if callee_node.type != "member_expression":
+                continue
+            receiver = callee_node.child_by_field_name("object")
+            method = callee_node.child_by_field_name("property")
+            if (
+                receiver is None
+                or method is None
+                or node_text(receiver, content_bytes).strip() != mount["router_name"]
+                or node_text(method, content_bytes).strip() not in route_methods
+            ):
+                continue
+            route_arguments = list(arguments_node.named_children)
+            handler_nodes = []
+            for argument in route_arguments:
+                if argument.type in {
+                    "arrow_function", "function_expression",
+                }:
+                    handler_nodes.append((argument, None))
+                elif argument.type == "identifier":
+                    handler_name = node_text(argument, content_bytes).strip()
+                    handler = function_map.get(handler_name)
+                    if handler is not None:
+                        handler_nodes.append((handler["node"], handler_name))
+
+            for handler_node, handler_name in handler_nodes:
+                body = handler_node.child_by_field_name("body")
+                if body is None and handler_name:
+                    body = function_map[handler_name]["body"]
+                if body is None:
+                    continue
+                body_nodes = list(nodes(body))
+                tainted_variables = {}
+                assignments = sorted(
+                    (
+                        node for node in body_nodes
+                        if node.type in {
+                            "variable_declarator", "assignment_expression",
+                        }
+                    ),
+                    key=lambda node: node.start_byte,
+                )
+                for assignment in assignments:
+                    left, right = get_assignment(assignment)
+                    if left is None or right is None:
+                        continue
+                    variable = node_text(left, content_bytes).strip()
+                    if not re.fullmatch(r"[A-Za-z_$][\w$]*", variable):
+                        continue
+                    expression = node_text(right, content_bytes)
+                    if sanitizer_pattern.search(expression):
+                        tainted_variables.pop(variable, None)
+                        continue
+                    source_match = external_source_match(expression)
+                    if source_match:
+                        tainted_variables[variable] = (
+                            router_path,
+                            source_location(right, expression, content_bytes),
+                        )
+                        continue
+                    origin = next(
+                        (
+                            tainted_variables[name]
+                            for name in tainted_variables
+                            if re.search(
+                                rf"(?<![\w$]){re.escape(name)}(?![\w$])",
+                                expression,
+                            )
+                        ),
+                        None,
+                    )
+                    if origin is None:
+                        tainted_variables.pop(variable, None)
+                    else:
+                        tainted_variables[variable] = origin
+
+                route_line = route_call.start_point[0] + 1
+                route_code = node_text(route_call, content_bytes)
+                for call in (
+                    node for node in body_nodes
+                    if node.type == "call_expression"
+                ):
+                    call_callee = call.child_by_field_name("function")
+                    call_arguments_node = call.child_by_field_name("arguments")
+                    if call_callee is None or call_arguments_node is None:
+                        continue
+                    call_name = node_text(call_callee, content_bytes).strip()
+                    arguments = list(call_arguments_node.named_children)
+                    kind = sink_kind(call_name)
+                    candidate_sinks = []
+                    if kind is not None:
+                        candidate_sinks.extend(
+                            (kind, argument, None)
+                            for argument in arguments
+                        )
+                    resolved = resolve_import(router_path, call_name)
+                    if resolved is not None:
+                        target_path, function_name, _ = resolved
+                        for sink in summaries.get(
+                            (target_path, function_name), {}
+                        ).get("sinks", []):
+                            if sink["parameter"] < len(arguments):
+                                candidate_sinks.append((
+                                    sink["kind"],
+                                    arguments[sink["parameter"]],
+                                    sink,
+                                ))
+
+                    for sink_kind_name, argument, imported_sink in candidate_sinks:
+                        expression = node_text(argument, content_bytes)
+                        if sanitizer_pattern.search(expression):
+                            continue
+                        source_match = external_source_match(expression)
+                        origin = (
+                            (
+                                router_path,
+                                source_location(argument, expression, content_bytes),
+                            )
+                            if source_match else next(
+                                (
+                                    tainted_variables[name]
+                                    for name in tainted_variables
+                                    if re.search(
+                                        rf"(?<![\w$]){re.escape(name)}(?![\w$])",
+                                        expression,
+                                    )
+                                ),
+                                None,
+                            )
+                        )
+                        if origin is None:
+                            continue
+                        sink_path = (
+                            resolved[0] if imported_sink is not None
+                            else router_path
+                        )
+                        sink_line = (
+                            imported_sink["line"]
+                            if imported_sink is not None
+                            else call.start_point[0] + 1
+                        )
+                        sink_code = (
+                            imported_sink["code"]
+                            if imported_sink is not None
+                            else node_text(call, content_bytes)
+                        )
+                        flow = [
+                            flow_step(
+                                origin[0], origin[1],
+                                "Untrusted data enters the program.",
+                            ),
+                            flow_step(
+                                router_path, route_line,
+                                "Express router registers the request handler.",
+                                route_code,
+                            ),
+                            flow_step(
+                                mount["mount_path"], mount["mount_line"],
+                                "Express router is mounted with app.use().",
+                                mount["mount_code"],
+                            ),
+                        ]
+                        if imported_sink is not None:
+                            flow.append(flow_step(
+                                router_path, call.start_point[0] + 1,
+                                f"Untrusted data is passed to imported helper '{resolved[1]}'.",
+                                node_text(call, content_bytes),
+                            ))
+                        flow.append(flow_step(
+                            sink_path, sink_line,
+                            "Untrusted data reaches a security-sensitive sink.",
+                            sink_code,
+                        ))
+                        mount_relative = parsed[mount["mount_path"]]["relative"]
+                        router_relative = info["relative"]
+                        chain = [
+                            (
+                                f"{mount_relative}:{mount['mount_line']} "
+                                f"({mount['mount_code'][:120]})"
+                            ),
+                            f"{router_relative}:{route_line} ({route_code[:120]})",
+                        ]
+                        if imported_sink is not None:
+                            chain.append(
+                                f"{parsed[sink_path]['relative']}:{function_name}"
+                            )
+                        add_finding(
+                            origin[0], origin[1],
+                            mount["mount_path"], mount["mount_line"],
+                            mount["mount_code"],
+                            sink_path, sink_line, sink_code,
+                            sink_kind_name, chain, flow,
+                        )
+
     for caller_path, info in parsed.items():
         content = info["content"]
         content_bytes = info["bytes"]
@@ -7472,6 +7490,657 @@ def _cross_file_js_taint_findings(
     return results
 
 
+def _cross_file_php_c_taint_findings(
+    root: Path,
+    sources: dict[Path, tuple[str, str]],
+) -> list[dict]:
+    """Track PHP include and C header-linked taint across project functions."""
+    parsed = {}
+    for path, (relative_path, content) in sources.items():
+        ext = path.suffix.lower()
+        if ext != ".php" and ext not in C_EXTENSIONS:
+            continue
+        parser = _tree_sitter_parser(ext)
+        if parser is None:
+            continue
+        content_bytes = content.encode("utf-8", errors="ignore")
+        parsed[path.resolve()] = {
+            "path": path.resolve(),
+            "relative": relative_path,
+            "content": content,
+            "bytes": content_bytes,
+            "root": parser.parse(content_bytes).root_node,
+            "ext": ext,
+        }
+    if len(parsed) < 2:
+        return []
+
+    def nodes(node):
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            yield current
+            pending.extend(reversed(current.children))
+
+    def text(node, info):
+        return info["bytes"][node.start_byte:node.end_byte].decode(
+            "utf-8", errors="ignore"
+        )
+
+    def identifiers(node, info):
+        return [
+            text(candidate, info)
+            for candidate in nodes(node)
+            if candidate.type == "identifier"
+        ]
+
+    def c_decl_name(node, info):
+        if node is None:
+            return ""
+        if node.type in {"identifier", "name"}:
+            return text(node, info).lstrip("$")
+        declarator = node.child_by_field_name("declarator")
+        if declarator is not None:
+            return c_decl_name(declarator, info)
+        return next(iter(identifiers(node, info)), "")
+
+    def variable_name(node, info):
+        if node is None:
+            return ""
+        value = text(node, info).strip()
+        match = re.search(r"\$?[A-Za-z_]\w*", value)
+        return match.group(0).lstrip("$") if match else ""
+
+    def function_parameters(function, info):
+        if info["ext"] == ".php":
+            parameter_node = function.child_by_field_name("parameters")
+            return [
+                variable_name(parameter.child_by_field_name("name"), info)
+                for parameter in (parameter_node.named_children if parameter_node else [])
+                if parameter.child_by_field_name("name") is not None
+            ]
+        declarator = function.child_by_field_name("declarator")
+        parameter_node = next(
+            (
+                node for node in nodes(declarator)
+                if node.type == "parameter_list"
+            ),
+            None,
+        ) if declarator is not None else None
+        return [
+            c_decl_name(parameter.child_by_field_name("declarator"), info)
+            for parameter in (
+                parameter_node.named_children if parameter_node else []
+            )
+            if parameter.type == "parameter_declaration"
+        ]
+
+    def function_name(function, info):
+        if info["ext"] == ".php":
+            name_node = function.child_by_field_name("name")
+            return text(name_node, info).strip() if name_node else ""
+        return c_decl_name(function.child_by_field_name("declarator"), info)
+
+    functions = {}
+    function_locations = {}
+    for path, info in parsed.items():
+        file_functions = {}
+        for candidate in nodes(info["root"]):
+            expected_type = (
+                "function_definition" if info["ext"] in C_EXTENSIONS
+                else "function_definition"
+            )
+            if candidate.type != expected_type:
+                continue
+            name = function_name(candidate, info)
+            body = candidate.child_by_field_name("body")
+            if not name or body is None:
+                continue
+            function = {
+                "name": name,
+                "params": function_parameters(candidate, info),
+                "body": body,
+                "info": info,
+                "line": candidate.start_point[0] + 1,
+            }
+            file_functions[name] = function
+            function_locations[(path, name)] = function
+        functions[path] = file_functions
+
+    php_includes: dict[Path, set[Path]] = {}
+    c_includes: dict[Path, set[Path]] = {}
+    c_header_declarations: dict[Path, set[str]] = {}
+    for path, info in parsed.items():
+        included = set()
+        include_pattern = (
+            r"\b(?:include|include_once|require|require_once)\b[^;\n]*"
+            if info["ext"] == ".php"
+            else r"^\s*#\s*include\s*\"([^\"]+)\""
+        )
+        for match in re.finditer(include_pattern, info["content"], re.MULTILINE):
+            include_name = (
+                re.search(r"""['"]([^'"]+)['"]""", match.group(0)).group(1)
+                if info["ext"] == ".php"
+                and re.search(r"""['"]([^'"]+)['"]""", match.group(0))
+                else match.group(1) if info["ext"] != ".php"
+                else None
+            )
+            if not include_name:
+                continue
+            if info["ext"] == ".php" and "__DIR__" in match.group(0):
+                include_name = include_name.lstrip("/")
+            candidate = (path.parent / include_name).resolve()
+            if candidate in parsed and candidate != path:
+                included.add(candidate)
+        if info["ext"] == ".php":
+            php_includes[path] = included
+        elif info["ext"] in C_EXTENSIONS:
+            c_includes[path] = included
+            if info["ext"] in {".h", ".hpp"}:
+                for candidate in nodes(info["root"]):
+                    if candidate.type == "declaration":
+                        declarator = candidate.child_by_field_name("declarator")
+                        for item in nodes(declarator) if declarator else ():
+                            if item.type == "function_declarator":
+                                name = c_decl_name(
+                                    item.child_by_field_name("declarator"), info
+                                )
+                                if name:
+                                    c_header_declarations.setdefault(path, set()).add(name)
+
+    def visible_functions(caller_path: Path) -> dict[str, tuple[Path, dict]]:
+        visible = {}
+        if parsed[caller_path]["ext"] == ".php":
+            pending = [caller_path]
+            visited = set()
+            while pending:
+                current = pending.pop()
+                if current in visited:
+                    continue
+                visited.add(current)
+                for name, function in functions.get(current, {}).items():
+                    visible[name] = (current, function)
+                pending.extend(php_includes.get(current, ()))
+            return visible
+
+        headers = {
+            target for target in c_includes.get(caller_path, ())
+            if parsed[target]["ext"] in {".h", ".hpp"}
+        }
+        for name, function in functions.get(caller_path, {}).items():
+            visible[name] = (caller_path, function)
+        for header in headers:
+            declared = c_header_declarations.get(header, set())
+            for implementation, included_headers in c_includes.items():
+                if header not in included_headers:
+                    continue
+                for name, function in functions.get(implementation, {}).items():
+                    if name in declared:
+                        visible[name] = (implementation, function)
+        return visible
+
+    source_patterns = {
+        ".php": re.compile(r"\$_(?:GET|POST|REQUEST|COOKIE)\b", re.IGNORECASE),
+        "c": re.compile(
+            r"\bargv\s*\[\s*\d+\s*\]|\bgetenv\s*\(|"
+            r"\b(?:fgets|gets|scanf|fscanf)\s*\("
+        ),
+    }
+
+    def source_match(expression: str, ext: str):
+        return source_patterns[".php" if ext == ".php" else "c"].search(expression)
+
+    def refs(expression: str, name: str) -> bool:
+        return bool(re.search(rf"(?<![\w$])\$?{re.escape(name)}(?![\w$])", expression))
+
+    def sink_kind(callee: str, ext: str, arg_index: int) -> str | None:
+        name = callee.strip().rsplit("->", 1)[-1].rsplit("::", 1)[-1]
+        name = name.rsplit(".", 1)[-1].strip()
+        if ext == ".php":
+            if name in {"system", "exec", "shell_exec", "passthru", "popen", "proc_open", "pcntl_exec"}:
+                return "command"
+            if name in {"query", "mysqli_query", "mysql_query"}:
+                return "sql"
+            if name in {"include", "include_once", "require", "require_once"}:
+                return "file"
+        else:
+            if name in {"system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execvpe"}:
+                return "command"
+            if name in {"printf", "vprintf", "fprintf", "vfprintf", "sprintf", "snprintf", "vsprintf", "vsnprintf"}:
+                format_index = 0 if name in {"printf", "vprintf"} else 1
+                if arg_index == format_index:
+                    return "format"
+            if name in {"strcpy", "strcat", "sprintf", "vsprintf"}:
+                return "buffer"
+        return None
+
+    def sanitizer_applies(expression: str, kind: str, ext: str) -> bool:
+        if ext == ".php":
+            if kind == "command":
+                return bool(re.search(r"\b(?:escapeshellarg|escapeshellcmd)\s*\(", expression))
+            if kind == "sql":
+                return bool(re.search(r"\b(?:intval|int|floatval)\s*\(", expression))
+            if kind == "file":
+                return bool(re.search(r"\b(?:basename|realpath)\s*\(", expression))
+        if kind == "command":
+            return bool(re.search(r"\b(?:strtol|strtoul|strtoull)\s*\(", expression))
+        return False
+
+    def guarded_by_allowlist(scope, call, expression: str, info) -> bool:
+        if info["ext"] not in C_EXTENSIONS:
+            return False
+        prefix = info["bytes"][scope.start_byte:call.start_byte].decode(
+            "utf-8", errors="ignore"
+        )
+        for variable in re.findall(r"\b[A-Za-z_]\w*\b", expression):
+            guard = re.search(
+                rf"\bif\s*\([^)]*\b(?:is_allowed|is_valid|is_safe|"
+                rf"is_whitelisted|allowed_command|valid_command)\s*"
+                rf"\([^)]*\b{re.escape(variable)}\b[^)]*\)[^)]*\)"
+                rf"\s*(?:\{{\s*)?(?:return|exit|abort)\b",
+                prefix,
+                re.IGNORECASE | re.DOTALL,
+            )
+            if guard:
+                return True
+        return False
+
+    def argument_nodes(call):
+        arguments = call.child_by_field_name("arguments")
+        return list(arguments.named_children) if arguments is not None else []
+
+    def call_name(call, info):
+        callee = call.child_by_field_name("function") or call.child_by_field_name("name")
+        return text(callee, info).strip() if callee is not None else ""
+
+    summaries = {}
+    for key, function in function_locations.items():
+        info = function["info"]
+        body = function["body"]
+        body_nodes = list(nodes(body))
+        assignments = [
+            node for node in body_nodes
+            if node.type in {"assignment_expression", "init_declarator"}
+        ]
+        returns = [node for node in body_nodes if node.type == "return_statement"]
+        summary = {"param_sinks": {}, "return_params": set(), "source_return": None}
+        for param_index, parameter in enumerate(function["params"]):
+            tainted = {parameter: ("param", param_index, function["line"])}
+            for assignment in sorted(assignments, key=lambda node: node.start_byte):
+                left = assignment.child_by_field_name("left") or assignment.child_by_field_name("declarator")
+                right = assignment.child_by_field_name("right") or assignment.child_by_field_name("value")
+                if left is None or right is None:
+                    continue
+                target = variable_name(left, info)
+                expression = text(right, info)
+                if not target:
+                    continue
+                if source_match(expression, info["ext"]) and not sanitizer_applies(expression, "command", info["ext"]):
+                    tainted[target] = ("source", key[0], right.start_point[0] + 1)
+                else:
+                    origin = next((value for name, value in tainted.items() if refs(expression, name)), None)
+                    if origin is not None and not re.search(r"\b(?:escapeshellarg|intval|strtol|strtoul)\s*\(", expression):
+                        tainted[target] = origin
+                    else:
+                        tainted.pop(target, None)
+            for returned in returns:
+                expression = text(returned, info)
+                if any(refs(expression, name) for name in tainted):
+                    summary["return_params"].add(param_index)
+            for call in body_nodes:
+                if call.type not in {
+                    "function_call_expression", "member_call_expression",
+                    "call_expression",
+                }:
+                    continue
+                callee = call_name(call, info)
+                for index, argument in enumerate(argument_nodes(call)):
+                    expression = text(argument, info)
+                    if sanitizer_applies(expression, sink_kind(callee, info["ext"], index) or "", info["ext"]):
+                        continue
+                    origin = next((value for name, value in tainted.items() if refs(expression, name)), None)
+                    if origin is None:
+                        continue
+                    kind = sink_kind(callee, info["ext"], index)
+                    if kind:
+                        summary["param_sinks"].setdefault(param_index, {
+                            "kind": kind,
+                            "line": call.start_point[0] + 1,
+                            "code": text(call, info),
+                        })
+            if info["ext"] == ".php":
+                for include in body_nodes:
+                    if include.type not in {
+                        "include_expression", "include_once_expression",
+                        "require_expression", "require_once_expression",
+                    }:
+                        continue
+                    expression = text(include, info)
+                    if any(refs(expression, name) for name in tainted):
+                        summary["param_sinks"].setdefault(param_index, {
+                            "kind": "file",
+                            "line": include.start_point[0] + 1,
+                            "code": expression,
+                        })
+            for returned in returns:
+                expression = text(returned, info)
+                if source_match(expression, info["ext"]):
+                    summary["source_return"] = returned.start_point[0] + 1
+                    break
+        # A helper can return a source without taking a tainted parameter.
+        if summary["source_return"] is None:
+            for returned in returns:
+                expression = text(returned, info)
+                if source_match(expression, info["ext"]):
+                    summary["source_return"] = returned.start_point[0] + 1
+                    break
+        summaries[key] = summary
+
+    results = []
+    emitted = set()
+
+    def add_finding(source_path, source_line, call_path, call_line, call_code, sink_path, sink):
+        info = parsed[sink_path]
+        source_rel = parsed[source_path]["relative"]
+        sink_rel = info["relative"]
+        issue_label = {
+            "command": "Command Injection Risk",
+            "sql": "SQL Injection Risk",
+            "file": "Local File Inclusion Risk",
+            "format": "Format String Vulnerability",
+            "buffer": "C Buffer Overflow Risk",
+        }[sink["kind"]]
+        issue = (
+            f"{issue_label} (Cross-File Data Flow: "
+            f"{source_rel} -> {sink_rel})"
+        )
+        key = (sink_rel, sink["line"], issue)
+        if key in emitted:
+            return
+        emitted.add(key)
+
+        def step(path, line, message, code=None):
+            file_info = parsed[path]
+            lines = file_info["content"].splitlines()
+            source_code = (
+                lines[line - 1].strip()[:500]
+                if code is None and 0 < line <= len(lines)
+                else (code or "")[:500]
+            )
+            return {
+                "file": file_info["relative"],
+                "line": line,
+                "message": message,
+                "code": source_code,
+            }
+
+        flow = [
+            step(source_path, source_line, "Untrusted data enters the program."),
+            step(
+                call_path,
+                call_line,
+                "Untrusted data is passed to a project function.",
+                call_code,
+            ),
+            step(
+                sink_path,
+                sink["line"],
+                "Untrusted data reaches a security-sensitive sink.",
+                sink["code"],
+            ),
+        ]
+        call_chain = " -> ".join((
+            f"{source_rel}:{source_line}",
+            f"{parsed[call_path]['relative']}:{call_line} ({call_code[:120]})",
+            f"{sink_rel}:{sink['line']} ({sink['code'][:120]})",
+        ))
+        results.append({
+            "file": sink_rel,
+            "abs_path": str(info["path"]),
+            "line": sink["line"],
+            "is_binary": False,
+            "issue": issue,
+            "code": sink["code"][:500],
+            "context": (
+                f"Cross-file data flow:\nSource {source_rel}:{source_line}\n"
+                f"Call {parsed[call_path]['relative']}:{call_line}: {call_code}\n"
+                f"Sink {sink_rel}:{sink['line']}: {sink['code']}"
+            ),
+            "code_flow": flow,
+            "call_chain": call_chain,
+            "encoding": "utf-8",
+        })
+
+    for caller_path, caller_info in parsed.items():
+        visible = visible_functions(caller_path)
+        caller_scopes = [
+            (function["body"], function)
+            for function in functions.get(caller_path, {}).values()
+        ]
+        if caller_scopes:
+            scopes = caller_scopes
+        else:
+            scopes = [(caller_info["root"], None)]
+        for scope, caller_function in scopes:
+            tainted = {}
+            scope_nodes = list(nodes(scope))
+            operations = [
+                node for node in scope_nodes
+                if node.type in {
+                    "assignment_expression", "init_declarator",
+                    "function_call_expression", "member_call_expression",
+                    "call_expression",
+                }
+            ]
+            for operation in sorted(operations, key=lambda node: node.start_byte):
+                if operation.type in {"assignment_expression", "init_declarator"}:
+                    left = operation.child_by_field_name("left") or operation.child_by_field_name("declarator")
+                    right = operation.child_by_field_name("right") or operation.child_by_field_name("value")
+                    if left is None or right is None:
+                        continue
+                    target = variable_name(left, caller_info)
+                    expression = text(right, caller_info)
+                    if not target:
+                        continue
+                    direct_source = source_match(expression, caller_info["ext"])
+                    returned_helper = next(
+                        (
+                            (callee_path, summary, call)
+                            for call in scope_nodes
+                            if call.type in {
+                                "function_call_expression",
+                                "member_call_expression",
+                                "call_expression",
+                            }
+                            and right.start_byte <= call.start_byte
+                            and call.end_byte <= right.end_byte
+                            for callee_path, summary in (
+                                (
+                                    visible[call_name(call, caller_info)][0],
+                                    summaries[(visible[call_name(call, caller_info)][0], call_name(call, caller_info))],
+                                )
+                                if call_name(call, caller_info) in visible
+                                and (visible[call_name(call, caller_info)][0], call_name(call, caller_info)) in summaries
+                                else (None, None)
+                            ,)
+                            if summary and summary["source_return"] is not None
+                        ),
+                        None,
+                    )
+                    origin = None
+                    if direct_source:
+                        origin = (caller_path, right.start_point[0] + 1)
+                    elif returned_helper:
+                        callee_path, summary, returned_call = returned_helper
+                        origin = (callee_path, summary["source_return"])
+                        tainted[target] = {
+                            "origin": origin,
+                            "return": (
+                                callee_path,
+                                summary["source_return"],
+                                returned_call.start_point[0] + 1,
+                                text(returned_call, caller_info),
+                                call_name(returned_call, caller_info),
+                            ),
+                        }
+                        continue
+                    if origin is None:
+                        origin = next(
+                            (
+                                item["origin"] for name, item in tainted.items()
+                                if refs(expression, name)
+                            ),
+                            None,
+                        )
+                    if origin is not None and not re.search(
+                        r"\b(?:escapeshellarg|escapeshellcmd|intval|strtol|strtoul)\s*\(",
+                        expression,
+                    ):
+                        tainted[target] = {"origin": origin}
+                    else:
+                        tainted.pop(target, None)
+                    continue
+
+                callee = call_name(operation, caller_info)
+                arguments = argument_nodes(operation)
+                # Input APIs that fill a C buffer make their destination tainted.
+                if caller_info["ext"] in C_EXTENSIONS and callee in {"fgets", "gets", "scanf", "fscanf"}:
+                    input_index = {
+                        "fgets": 0, "gets": 0, "scanf": 1, "fscanf": 2,
+                    }[callee]
+                    target = (
+                        variable_name(arguments[input_index], caller_info)
+                        if input_index < len(arguments)
+                        else ""
+                    )
+                    if target:
+                        tainted[target] = {
+                            "origin": (caller_path, operation.start_point[0] + 1)
+                        }
+                for index, argument in enumerate(arguments):
+                    expression = text(argument, caller_info)
+                    kind = sink_kind(callee, caller_info["ext"], index)
+                    if (
+                        kind
+                        and source_match(expression, caller_info["ext"])
+                        and not sanitizer_applies(expression, kind, caller_info["ext"])
+                        and not guarded_by_allowlist(
+                            scope, operation, expression, caller_info
+                        )
+                    ):
+                        add_finding(
+                            caller_path,
+                            argument.start_point[0] + 1,
+                            caller_path,
+                            operation.start_point[0] + 1,
+                            text(operation, caller_info),
+                            caller_path,
+                            {"kind": kind, "line": operation.start_point[0] + 1, "code": text(operation, caller_info)},
+                        )
+                    if kind:
+                        continue
+                    resolved = visible.get(callee)
+                    if resolved is None:
+                        continue
+                    target_path, target_function = resolved
+                    target_summary = summaries.get((target_path, callee))
+                    if not target_summary:
+                        continue
+                    if target_path == caller_path:
+                        continue
+                    # Interprocedural parameter-to-sink and source-return summaries.
+                    for parameter_index, sink in target_summary["param_sinks"].items():
+                        if parameter_index >= len(arguments):
+                            continue
+                        argument = arguments[parameter_index]
+                        argument_text = text(argument, caller_info)
+                        if sanitizer_applies(argument_text, sink["kind"], caller_info["ext"]):
+                            continue
+                        if guarded_by_allowlist(
+                            scope, operation, argument_text, caller_info
+                        ):
+                            continue
+                        source = (
+                            (caller_path, argument.start_point[0] + 1)
+                            if source_match(argument_text, caller_info["ext"])
+                            else next(
+                                (
+                                    item["origin"] for name, item in tainted.items()
+                                    if refs(argument_text, name)
+                                ),
+                                None,
+                            )
+                        )
+                        if source is not None:
+                            add_finding(
+                                source[0], source[1], caller_path,
+                                operation.start_point[0] + 1,
+                                text(operation, caller_info), target_path, sink,
+                            )
+                # A tainted value returned by an imported function reaches a direct sink.
+                if sink_kind(callee, caller_info["ext"], 0) is not None:
+                    kind = sink_kind(callee, caller_info["ext"], 0)
+                    for argument in arguments:
+                        expression = text(argument, caller_info)
+                        if sanitizer_applies(expression, kind, caller_info["ext"]):
+                            continue
+                        returned = next(
+                            (
+                                item for item in tainted.values()
+                                if item.get("return") and refs(expression, next(
+                                    (name for name, value in tainted.items() if value is item), ""
+                                ))
+                            ),
+                            None,
+                        )
+                        if returned:
+                            source_path, source_line = returned["origin"]
+                            callee_path, return_line, call_line, call_code, helper_name = returned["return"]
+                            sink = {
+                                "kind": kind,
+                                "line": operation.start_point[0] + 1,
+                                "code": text(operation, caller_info),
+                            }
+                            add_finding(
+                                source_path, source_line, caller_path,
+                                call_line, call_code, caller_path, sink,
+                            )
+
+            # Dynamic PHP include/require expressions are file-access sinks.
+            if caller_info["ext"] == ".php":
+                for include in scope_nodes:
+                    if include.type not in {
+                        "include_expression", "include_once_expression",
+                        "require_expression", "require_once_expression",
+                    }:
+                        continue
+                    expression = text(include, caller_info)
+                    source = (
+                        (caller_path, include.start_point[0] + 1)
+                        if source_match(expression, caller_info["ext"])
+                        else next(
+                            (
+                                item["origin"]
+                                for name, item in tainted.items()
+                                if refs(expression, name)
+                            ),
+                            None,
+                        )
+                    )
+                    if source and not sanitizer_applies(expression, "file", ".php"):
+                        sink = {
+                            "kind": "file",
+                            "line": include.start_point[0] + 1,
+                            "code": expression,
+                        }
+                        add_finding(
+                            source[0], source[1], caller_path,
+                            include.start_point[0] + 1, expression,
+                            caller_path, sink,
+                        )
+    return results
+
+
 def _scan_single_file(
     file_path: Path,
     rel_path: str,
@@ -7546,6 +8215,8 @@ def _scan_single_file(
             _scan_kubernetes_manifest(lines, line_issues)
             if _is_github_actions_workflow(file_path):
                 _scan_github_actions_workflow(lines, line_issues)
+        elif ext == ".tf":
+            _scan_terraform_configuration(lines, line_issues)
         if not parse_ok:
             stats["parse_errors"].append(rel_path)
 
@@ -7662,6 +8333,7 @@ def scan_directory(
             "parse_errors": [],
             "skipped_large": [],
             "capped": [],
+            "suppressed_findings": 0,
         })
 
     if not root.exists():
@@ -7727,6 +8399,8 @@ def scan_directory(
                         "custom_rules": project_config.custom_rules,
                     },
                     "cross_file_js_taint": 1,
+                    "cross_file_php_c_taint": 1,
+                    "inline_suppressions": 1,
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -7740,6 +8414,7 @@ def scan_directory(
                 and isinstance(cached_stats.get("scanned"), int)
                 and isinstance(cached_stats.get("scanned_by_ext"), dict)
                 and isinstance(cached_stats.get("unsupported"), dict)
+                and isinstance(cached_stats.get("suppressed_findings", 0), int)
                 and all(
                     isinstance(cached_stats.get(key), list)
                     for key in ("parse_errors", "skipped_large", "capped")
@@ -7747,6 +8422,10 @@ def scan_directory(
             ):
                 with SCAN_STATS_LOCK:
                     SCAN_STATS.update(cached_stats)
+                    SCAN_STATS["suppressed_findings"] = cached_stats.get(
+                        "suppressed_findings",
+                        sum(bool(item.get("suppressed")) for item in cached_findings),
+                    )
             return filter_baseline(cached_findings)
 
     scan_parameters = inspect.signature(_scan_single_file).parameters.values()
@@ -7776,6 +8455,7 @@ def scan_directory(
     unfiltered_findings: list[dict] = []
     python_sources: dict[Path, tuple[str, str]] = {}
     js_ts_sources: dict[Path, tuple[str, str]] = {}
+    php_c_sources: dict[Path, tuple[str, str]] = {}
     for _, (file_findings, python_source, stats) in scanned_entries:
         unfiltered_findings.extend(file_findings)
         if python_source is not None:
@@ -7799,6 +8479,15 @@ def scan_directory(
                 )
             for key in ("parse_errors", "skipped_large", "capped"):
                 SCAN_STATS[key].extend(stats[key])
+
+    for file_path, rel_path, ext, size, _mtime_ns in file_entries:
+        if (ext != ".php" and ext not in C_EXTENSIONS) or size > MAX_TEXT_BYTES:
+            continue
+        try:
+            content, _encoding = decode_source_bytes(file_path.read_bytes())
+        except OSError:
+            continue
+        php_c_sources[file_path.resolve()] = (rel_path, content)
 
     unfiltered_findings.extend(
         _cross_file_python_findings(
@@ -7830,6 +8519,27 @@ def scan_directory(
             ) not in cross_file_keys
         ]
     unfiltered_findings.extend(js_cross_file_findings)
+    php_c_cross_file_findings = _cross_file_php_c_taint_findings(
+        root if root.is_dir() else root.parent,
+        php_c_sources,
+    )
+    php_c_cross_file_keys = {
+        (
+            finding.get("file"),
+            finding.get("line"),
+        )
+        for finding in php_c_cross_file_findings
+    }
+    if php_c_cross_file_keys:
+        unfiltered_findings = [
+            finding
+            for finding in unfiltered_findings
+            if (
+                finding.get("file"),
+                finding.get("line"),
+            ) not in php_c_cross_file_keys
+        ]
+    unfiltered_findings.extend(php_c_cross_file_findings)
     unfiltered_findings = sorted(
         unfiltered_findings,
         key=lambda finding: (
@@ -7840,7 +8550,12 @@ def scan_directory(
         ),
     )
     unfiltered_findings = _deduplicate_findings(unfiltered_findings)
-    _mark_suppressed_findings(unfiltered_findings)
+    suppressed_count = _mark_suppressed_findings(
+        unfiltered_findings,
+        max_text_bytes=MAX_TEXT_BYTES,
+    )
+    with SCAN_STATS_LOCK:
+        SCAN_STATS["suppressed_findings"] = suppressed_count
     if cache is not None:
         with SCAN_STATS_LOCK:
             cached_stats = {
@@ -7850,6 +8565,7 @@ def scan_directory(
                 "parse_errors": list(SCAN_STATS["parse_errors"]),
                 "skipped_large": list(SCAN_STATS["skipped_large"]),
                 "capped": list(SCAN_STATS["capped"]),
+                "suppressed_findings": SCAN_STATS["suppressed_findings"],
             }
         cache.set_static_findings(
             fingerprint,
