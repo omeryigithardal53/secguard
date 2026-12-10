@@ -777,6 +777,7 @@ def scan(
         )
 
     verified_count = 0
+    unverified_count = 0
     verified_findings = []
     patches_by_file: dict[Path, list[dict]] = {}
     ai_verdicts = {}
@@ -919,6 +920,23 @@ def scan(
                         })
             if table_mode:
                 console.print()
+        elif verdict is None and not is_dependency:
+            unverified_count += 1
+            destination = console if show_progress else diagnostic_console
+            destination.print(
+                "[yellow][Unverified finding][/yellow] "
+                f"{item.get('file', '?')}:{item.get('line', '?')} - "
+                f"{item.get('issue', 'Security finding')}. "
+                "AI could not validate the response; the finding is retained."
+            )
+            verified_findings.append({
+                **item,
+                "ai_verification": "unverified",
+                "triage": "Unverified",
+                "explanation": (
+                    "AI could not validate the response; this remains a preliminary finding."
+                ),
+            })
 
     for target_file, patches in patches_by_file.items():
         applied_indexes, status_msg = apply_patches(
@@ -935,7 +953,7 @@ def scan(
                 f"[bold yellow]{target_file.name}: {status_msg}[/bold yellow]"
             )
 
-    if verified_count == 0 and table_mode:
+    if verified_count == 0 and unverified_count == 0 and table_mode:
         console.print(
             "[bold green]AI review complete: no real vulnerabilities found "
             "(false positives were removed).[/bold green]"

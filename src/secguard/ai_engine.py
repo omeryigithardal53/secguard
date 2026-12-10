@@ -70,7 +70,8 @@ Return ONLY JSON in this format:
 """
 
 BATCH_SYSTEM_PROMPT = """
-Evaluate candidates independently. Return a concise, direct JSON array only.
+Evaluate candidates independently. Return one JSON object with a "results" array.
+Do not return a top-level JSON array or prose outside the JSON object.
 For a safe candidate, return exactly {"index": 0, "is_vulnerable": false}.
 For a vulnerability, return {"index": 0, "is_vulnerable": true, "severity": "HIGH",
 "title": "...", "description": "...", "fix": "..."}.
@@ -315,20 +316,32 @@ def _extract_json_list(raw_text: str) -> list | None:
         if candidate.startswith("json"):
             candidate = candidate[4:].strip()
 
+    def as_result_list(parsed: object) -> list | None:
+        if isinstance(parsed, list):
+            return parsed
+        if not isinstance(parsed, dict):
+            return None
+        for key in ("results", "findings"):
+            if isinstance(parsed.get(key), list):
+                return parsed[key]
+        if "index" in parsed and "is_vulnerable" in parsed:
+            return [parsed]
+        return None
+
     try:
-        parsed = json.loads(candidate)
-        return parsed if isinstance(parsed, list) else None
+        return as_result_list(json.loads(candidate))
     except json.JSONDecodeError:
         decoder = json.JSONDecoder()
         for index, character in enumerate(candidate):
-            if character != "[":
+            if character not in "[{":
                 continue
             try:
                 parsed, _ = decoder.raw_decode(candidate, index)
             except json.JSONDecodeError:
                 continue
-            if isinstance(parsed, list):
-                return parsed
+            result_list = as_result_list(parsed)
+            if result_list is not None:
+                return result_list
         return None
 
 
@@ -755,7 +768,7 @@ def _call_chat_completion(
         "temperature": 0.1,
     }
     if local:
-        options.update({"max_tokens": 512, "timeout": 120.0})
+        options.update({"max_tokens": max_tokens or 512, "timeout": 120.0})
     else:
         normalized_model = model.lower()
         if "gpt-oss" in normalized_model or "qwen" in normalized_model:
@@ -1170,7 +1183,7 @@ def analyze_finding(
         {"role": "user", "content": user_content},
     ]
 
-    raw_text = request_completion(messages)
+    raw_text = request_completion(messages, max_tokens=1000)
     result, feedback = _validate_with_feedback(
         raw_text,
         context,
@@ -1189,7 +1202,7 @@ def analyze_finding(
             "Correct the response and return only valid JSON matching the required schema."
         ),
     })
-    retry_text = request_completion(messages)
+    retry_text = request_completion(messages, max_tokens=1000)
     retry_result, retry_feedback = _validate_with_feedback(
         retry_text,
         context,
@@ -1336,7 +1349,7 @@ def _analyze_finding_batch(
     ]
     user_content = (
         "Evaluate these findings against the supplied code context. "
-        "Return only a JSON array in the required format.\n\n"
+        'Return only a JSON object with a "results" array in the required format.\n\n'
         f"Code context:\n{labeled_context}\n\n"
         "Findings:\n"
         f"{json.dumps(batch_items, ensure_ascii=False)}"
@@ -1349,7 +1362,7 @@ def _analyze_finding_batch(
             },
             {"role": "user", "content": user_content},
         ],
-        max_tokens=min(1800, 240 + 110 * len(findings)),
+        max_tokens=min(4096, 600 + 220 * len(findings)),
     )
 
     parsed = _extract_json_list(raw_text)
@@ -1435,7 +1448,7 @@ def _analyze_finding_batch(
     for index, finding in enumerate(findings):
         verdict = indexed_results.get(index)
         if verdict is None:
-            verdicts.append(None)
+            verdicts.append(analyze_finding(finding, local=local))
             continue
         if verdict.get("is_vulnerable") and verdict.get("fixed_code"):
             verdict.setdefault("suggested_fix", verdict["fixed_code"])

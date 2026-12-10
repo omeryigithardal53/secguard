@@ -211,7 +211,7 @@ def test_analyze_findings_batches_up_to_fifteen_per_file(tmp_path, monkeypatch):
 
     assert len(verdicts) == 15
     assert len(calls) == 1
-    assert calls[0][1] == min(1800, 240 + 110 * 15)
+    assert calls[0][1] == min(4096, 600 + 220 * 15)
     assert len(json.loads(calls[0][0][1]["content"].split("Findings:\n", 1)[1])) == 15
 
 
