@@ -145,6 +145,7 @@ PLACEHOLDER_VALUE = re.compile(
     r"config\[|settings\.|\*{3,}|x{4,}$|\.{3}|none$|null$|true$|false$|yes$|no$|required$|"
     r"string$|prompt$|ollama$|!vault|!secret)"
 )
+PLACEHOLDER_WORD = re.compile(r"[a-z0-9]+")
 
 
 def _shannon_entropy(data: str) -> float:
@@ -166,7 +167,7 @@ def _is_placeholder(value: str) -> bool:
         "changeme", "dummy", "example", "mock", "placeholder", "sample",
         "test", "your",
     }
-    words = set(re.findall(r"[a-z0-9]+", cleaned.casefold()))
+    words = {match.group(0) for match in PLACEHOLDER_WORD.finditer(cleaned.casefold())}
     return bool(words & placeholder_words)
 
 

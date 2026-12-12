@@ -1,10 +1,13 @@
 import json
+from time import perf_counter
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
 from secguard import cli
+from secguard.analyzers import js_taint
+from secguard.analyzers.js_taint import _cross_file_js_taint_findings
 from secguard.scanner import ensure_finding_severity, scan_directory
 
 
@@ -245,6 +248,138 @@ def test_cross_file_js_constant_or_non_tainted_no_false_positive(tmp_path: Path)
     findings = scan_directory(str(project))
     cf = _cross_file_findings(findings)
     assert cf == [], f"Expected no cross-file false positives, got: {cf}"
+
+
+@pytest.mark.parametrize(
+    "helper_relative_path",
+    [
+        "test/helper.js",
+        "tests/helper.js",
+        "cypress/helper.js",
+        "e2e/helper.js",
+        ".angular/cache/helper.js",
+        "frontend/dist/helper.js",
+        "helper.spec.ts",
+        "helper.spec.js",
+        "helper.test.ts",
+        "helper.test.js",
+    ],
+)
+def test_cross_file_analysis_excludes_tests_and_build_outputs(
+    tmp_path: Path,
+    helper_relative_path: str,
+):
+    helper = tmp_path / helper_relative_path
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    helper.write_text(
+        "export function runCode(code: string) {\n"
+        "  eval(code);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    app = tmp_path / "app.ts"
+    module_specifier = "./" + helper_relative_path.rsplit(".", 1)[0]
+    app_content = (
+        f"import {{ runCode }} from '{module_specifier}';\n"
+        "export function handler(req: any) {\n"
+        "  runCode(req.body.code);\n"
+        "}\n"
+    )
+    app.write_text(app_content, encoding="utf-8")
+
+    findings = _cross_file_js_taint_findings(
+        tmp_path,
+        {
+            app: ("app.ts", app_content),
+            helper: (helper_relative_path, helper.read_text(encoding="utf-8")),
+        },
+    )
+
+    assert findings == []
+
+
+def test_same_file_and_cross_file_queries_share_one_parse_per_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    helper = tmp_path / "utils.js"
+    helper_content = (
+        "export function runCode(code) {\n"
+        "  eval(code);\n"
+        "}\n"
+    )
+    helper.write_text(helper_content, encoding="utf-8")
+    app = tmp_path / "app.js"
+    app_content = (
+        "import { runCode } from './utils';\n"
+        "export function handler(req) {\n"
+        "  runCode(req.body.code);\n"
+        "}\n"
+    )
+    app.write_text(app_content, encoding="utf-8")
+
+    parse_count = 0
+    original_parser = js_taint._tree_sitter_parser
+
+    class CountingParser:
+        def __init__(self, parser):
+            self.parser = parser
+
+        def parse(self, source):
+            nonlocal parse_count
+            parse_count += 1
+            return self.parser.parse(source)
+
+    def counting_parser(ext):
+        parser = original_parser(ext)
+        return CountingParser(parser) if parser is not None else None
+
+    monkeypatch.setattr(js_taint, "_tree_sitter_parser", counting_parser)
+    js_taint._tree_sitter_taint_findings(
+        app_content,
+        ".js",
+        relative_path="app.js",
+        file_path=app,
+    )
+    findings = js_taint._cross_file_js_taint_findings(
+        tmp_path,
+        {
+            app: ("app.js", app_content),
+            helper: ("utils.js", helper_content),
+        },
+    )
+
+    assert findings
+    assert parse_count == 2
+
+
+def test_cross_file_taint_scans_300_importers_under_one_second(tmp_path: Path):
+    files = {
+        "shared.js": (
+            "export function runCode(code) {\n"
+            "  eval(code);\n"
+            "}\n"
+        ),
+    }
+    for index in range(298):
+        files[f"src/module_{index}.js"] = (
+            "import { runCode } from '../shared';\n"
+            "export function run() { return runCode('safe'); }\n"
+        )
+    files["src/handler.js"] = (
+        "import { runCode } from '../shared';\n"
+        "export function handler(req) {\n"
+        "  return runCode(req.body.code);\n"
+        "}\n"
+    )
+    project = _write_project(tmp_path, files)
+
+    start = perf_counter()
+    findings = scan_directory(str(project))
+    elapsed = perf_counter() - start
+
+    assert elapsed < 1.0, f"Scanning 300 JS files took {elapsed:.3f}s"
+    assert _cross_file_findings(findings)
 
 
 def test_no_ai_cross_file_command_injection_survives_min_severity_and_has_stable_sarif_id(

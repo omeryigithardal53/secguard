@@ -1,7 +1,10 @@
 """Tree-sitter taint analysis and JavaScript/TypeScript cross-file helpers."""
 
+from concurrent.futures import Future
+from copy import deepcopy
 import re
 from pathlib import Path
+from threading import Lock
 
 try:
     from tree_sitter import Language, Parser
@@ -47,6 +50,89 @@ _TREE_SITTER_SANITIZERS = re.compile(
     r"""shlex\s*\.\s*quote|defusedxml(?:\.[A-Za-z_]\w*)*)\s*\(""",
     re.IGNORECASE,
 )
+_JS_TAINT_FAST_REJECT = re.compile(
+    r"\b(?:req|request)\s*\.|\b(?:params|query|body|headers|cookies)\b|"
+    r"\b(?:location|document|window)\b|\bprocess\s*\.\s*(?:argv|env)\b|"
+    r"\bimport\s+|\brequire\s*\(",
+    re.IGNORECASE,
+)
+_CROSS_FILE_JS_CANDIDATE = re.compile(
+    r"\b(?:req|request)\s*\.|\b(?:params|query|body|headers|cookies)\b|"
+    r"\b(?:location|document|window)\b|\bprocess\s*\.\s*(?:argv|env)\b|"
+    r"\bimport\s+|\brequire\s*\(|"
+    r"\b(?:eval|Function|exec|execSync|spawn|spawnSync|execFile|"
+    r"readFile|readFileSync|createReadStream|sendFile|insertAdjacentHTML|"
+    r"dangerouslySetInnerHTML|innerHTML|query|execute|executemany|rawQuery)\b",
+    re.IGNORECASE,
+)
+_MAX_TAINT_DEPTH = 3
+_MAX_CROSS_FILE_AST_NODES = 4000
+_JS_TAINT_CACHE_LOCK = Lock()
+_JS_PARSE_CACHE: dict[tuple[str, int, int], Future] = {}
+_JS_FILE_FINDINGS_CACHE: dict[tuple, Future] = {}
+_JS_RETURN_FLOW_CACHE: dict[tuple, tuple[str, int] | None] = {}
+_JS_PROJECT_RESULT_CACHE: dict[tuple, Future] = {}
+
+
+def _file_cache_key(file_path: Path | None) -> tuple[str, int, int] | None:
+    if file_path is None:
+        return None
+    try:
+        resolved_path = file_path.resolve()
+        file_stat = resolved_path.stat()
+    except OSError:
+        return None
+    return str(resolved_path), file_stat.st_mtime_ns, file_stat.st_size
+
+
+def _cached_tree_parse(content: str, ext: str, file_path: Path | None):
+    content_bytes = content.encode("utf-8", errors="ignore")
+    cache_key = _file_cache_key(file_path)
+    if cache_key is None:
+        parser = _tree_sitter_parser(ext)
+        return content_bytes, parser.parse(content_bytes) if parser else None, None
+
+    with _JS_TAINT_CACHE_LOCK:
+        future = _JS_PARSE_CACHE.get(cache_key)
+        is_owner = future is None
+        if future is None:
+            future = Future()
+            _JS_PARSE_CACHE[cache_key] = future
+            for old_key, old_future in list(_JS_PARSE_CACHE.items()):
+                if (
+                    old_key[0] == cache_key[0]
+                    and old_key != cache_key
+                    and old_future.done()
+                ):
+                    _JS_PARSE_CACHE.pop(old_key, None)
+            for old_key, old_future in list(_JS_FILE_FINDINGS_CACHE.items()):
+                if (
+                    old_key[0][0] == cache_key[0]
+                    and old_key[0] != cache_key
+                    and old_future.done()
+                ):
+                    _JS_FILE_FINDINGS_CACHE.pop(old_key, None)
+            for old_key in list(_JS_RETURN_FLOW_CACHE):
+                if old_key[0][0] == cache_key[0] and old_key[0] != cache_key:
+                    _JS_RETURN_FLOW_CACHE.pop(old_key, None)
+
+    if is_owner:
+        try:
+            parser = _tree_sitter_parser(ext)
+            future.set_result(
+                (
+                    content_bytes,
+                    parser.parse(content_bytes) if parser is not None else None,
+                )
+            )
+        except Exception as error:
+            future.set_exception(error)
+            with _JS_TAINT_CACHE_LOCK:
+                _JS_PARSE_CACHE.pop(cache_key, None)
+            raise
+
+    cached_bytes, tree = future.result()
+    return cached_bytes, tree, cache_key
 
 
 def _tree_sitter_parser(ext: str):
@@ -87,12 +173,72 @@ def _tree_sitter_taint_findings(
     ext: str,
     code_flows: dict[tuple[int, str], list[dict]] | None = None,
     relative_path: str = "",
+    file_path: Path | None = None,
+) -> dict[tuple[int, int, str], str]:
+    if ext not in _JS_EXTENSIONS:
+        return _tree_sitter_taint_findings_uncached(
+            content, ext, code_flows, relative_path, file_path
+        )
+    if not _JS_TAINT_FAST_REJECT.search(content):
+        return {}
+    file_key = _file_cache_key(file_path)
+    if file_key is None:
+        return _tree_sitter_taint_findings_uncached(
+            content, ext, code_flows, relative_path, file_path
+        )
+
+    cache_key = (file_key, ext, relative_path, code_flows is not None)
+    with _JS_TAINT_CACHE_LOCK:
+        future = _JS_FILE_FINDINGS_CACHE.get(cache_key)
+        is_owner = future is None
+        if future is None:
+            future = Future()
+            _JS_FILE_FINDINGS_CACHE[cache_key] = future
+            for old_key, old_future in list(_JS_FILE_FINDINGS_CACHE.items()):
+                if (
+                    old_key[0][0] == file_key[0]
+                    and old_key != cache_key
+                    and old_future.done()
+                ):
+                    _JS_FILE_FINDINGS_CACHE.pop(old_key, None)
+
+    if is_owner:
+        try:
+            cached_flows = {}
+            findings = _tree_sitter_taint_findings_uncached(
+                content,
+                ext,
+                cached_flows if code_flows is not None else None,
+                relative_path,
+                file_path,
+            )
+            future.set_result((findings, cached_flows))
+        except Exception as error:
+            future.set_exception(error)
+            with _JS_TAINT_CACHE_LOCK:
+                _JS_FILE_FINDINGS_CACHE.pop(cache_key, None)
+            raise
+
+    findings, cached_flows = deepcopy(future.result())
+    if code_flows is not None:
+        code_flows.update(cached_flows)
+    return findings
+
+
+def _tree_sitter_taint_findings_uncached(
+    content: str,
+    ext: str,
+    code_flows: dict[tuple[int, str], list[dict]] | None = None,
+    relative_path: str = "",
+    file_path: Path | None = None,
 ) -> dict[tuple[int, int, str], str]:
     """Track source-to-sink flows, including summaries for same-file JS helpers."""
-    parser = _tree_sitter_parser(ext)
-    if parser is None:
+    is_js = ext in _JS_EXTENSIONS
+    if is_js and not _JS_TAINT_FAST_REJECT.search(content):
         return {}
-    tree = parser.parse(content.encode("utf-8", errors="ignore"))
+    content_bytes, tree, file_key = _cached_tree_parse(content, ext, file_path)
+    if tree is None:
+        return {}
     root = tree.root_node
     tainted: set[str] = set()
     taint_paths: dict[str, list[dict]] = {}
@@ -100,14 +246,12 @@ def _tree_sitter_taint_findings(
     findings: dict[tuple[int, int, str], str] = {}
     source_pattern = _TREE_SITTER_SOURCES
     sanitizer_pattern = _TREE_SITTER_SANITIZERS
-    is_js = ext in _JS_EXTENSIONS
     is_php = ext == ".php"
     is_c = ext in _C_EXTENSIONS
 
     def node_text(node) -> str:
         return content_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
 
-    content_bytes = content.encode("utf-8", errors="ignore")
     source_lines = content.splitlines()
 
     def flow_step(lineno: int, message: str) -> dict:
@@ -438,7 +582,11 @@ def _tree_sitter_taint_findings(
 
     def returned_taint_flow(
         expression_node,
+        depth: int = 0,
+        visited: frozenset[tuple] = frozenset(),
     ) -> tuple[list[dict], int] | None:
+        if depth >= _MAX_TAINT_DEPTH:
+            return None
         if sanitizer_pattern.search(node_text(expression_node)):
             return None
         for call in nodes(expression_node):
@@ -447,47 +595,101 @@ def _tree_sitter_taint_findings(
             callee = call.child_by_field_name("function")
             if callee is None:
                 continue
-            summary = function_summaries.get(node_text(callee).strip())
+            function_name = node_text(callee).strip()
+            summary = function_summaries.get(function_name)
             if summary is None:
                 continue
+            function_marker = (file_key, function_name)
+            if function_marker in visited:
+                continue
             call_args = call_arguments(call)
-            if summary["return_source_line"] is not None:
+            tainted_arg_mask = 0
+            nested_flows = {}
+            for index, argument in enumerate(call_args):
+                argument_text = node_text(argument)
+                is_directly_tainted = (
+                    source_pattern.search(argument_text)
+                    or any(
+                        references_variable(argument_text, name)
+                        for name in tainted
+                    )
+                    or index in summary["source_parameters"]
+                )
+                if is_directly_tainted:
+                    tainted_arg_mask |= 1 << index
+                    continue
+                nested_flow = returned_taint_flow(
+                    argument,
+                    depth + 1,
+                    visited | {function_marker},
+                )
+                if nested_flow is not None:
+                    tainted_arg_mask |= 1 << index
+                    nested_flows[index] = nested_flow
+            memo_key = (
+                file_key,
+                function_name,
+                tainted_arg_mask,
+                depth,
+            )
+            missing = object()
+            with _JS_TAINT_CACHE_LOCK:
+                memoized = (
+                    _JS_RETURN_FLOW_CACHE.get(memo_key, missing)
+                    if file_key is not None
+                    else missing
+                )
+            if memoized is missing:
+                if summary["return_source_line"] is not None:
+                    memoized = ("source", summary["return_source_line"])
+                else:
+                    memoized = next(
+                        (
+                            ("parameter", parameter_index)
+                            for parameter_index in summary["return_parameters"]
+                            if parameter_index < len(call_args)
+                            and tainted_arg_mask & (1 << parameter_index)
+                        ),
+                        None,
+                    )
+                if file_key is not None:
+                    with _JS_TAINT_CACHE_LOCK:
+                        _JS_RETURN_FLOW_CACHE[memo_key] = memoized
+            if memoized is None:
+                continue
+            if memoized[0] == "source":
+                source_line = memoized[1]
                 call_line = call.start_point[0] + 1
                 return (
                     [
                         flow_step(
-                            summary["return_source_line"],
+                            source_line,
                             "Untrusted data enters the program.",
                         ),
                         flow_step(
                             call_line,
-                            f"Untrusted data is returned by same-file helper '{node_text(callee).strip()}'.",
+                            f"Untrusted data is returned by same-file helper '{function_name}'.",
                         ),
                     ],
                     call_line,
                 )
-            for parameter_index in summary["return_parameters"]:
-                if parameter_index >= len(call_args):
-                    continue
+            parameter_index = memoized[1]
+            if parameter_index < len(call_args):
                 argument = call_args[parameter_index]
                 argument_text = node_text(argument)
                 source_line = summary["source_parameters"].get(
                     parameter_index,
                     source_line_in_node(argument, argument_text),
                 )
-                if not (
-                    source_pattern.search(argument_text)
-                    or any(
-                        references_variable(argument_text, name)
-                        for name in tainted
-                    )
-                    or parameter_index in summary["source_parameters"]
-                ):
-                    continue
-                flow = taint_path_for_expression(argument_text, source_line)
+                nested_flow = nested_flows.get(parameter_index)
+                flow = (
+                    list(nested_flow[0])
+                    if nested_flow is not None
+                    else taint_path_for_expression(argument_text, source_line)
+                )
                 flow.append(flow_step(
                     call.start_point[0] + 1,
-                    f"Untrusted data is returned by same-file helper '{node_text(callee).strip()}'.",
+                    f"Untrusted data is returned by same-file helper '{function_name}'.",
                 ))
                 return flow, call.start_point[0] + 1
         return None
@@ -841,7 +1043,91 @@ def _remove_sanitized_javascript_xss_findings(
             del line_issues[key]
 
 
+def _cross_file_js_excluded(path: Path) -> bool:
+    parts = tuple(part.casefold() for part in path.parts)
+    name = path.name.casefold()
+    if any(
+        name.endswith(suffix)
+        for suffix in (
+            ".spec.ts", ".spec.js", ".test.ts", ".test.js",
+        )
+    ):
+        return True
+    if {"test", "tests", "cypress", "e2e", ".angular"}.intersection(parts):
+        return True
+    return any(
+        parts[index:index + 2] == ("frontend", "dist")
+        for index in range(len(parts) - 1)
+    )
+
+
 def _cross_file_js_taint_findings(
+    root: Path,
+    js_ts_sources: dict[Path, tuple[str, str]],
+) -> list[dict]:
+    eligible_sources = {}
+    file_keys = []
+    cacheable = True
+    for path, (relative_path, content) in js_ts_sources.items():
+        if (
+            path.suffix.lower() not in _JS_EXTENSIONS
+            or _cross_file_js_excluded(Path(relative_path))
+            or not _CROSS_FILE_JS_CANDIDATE.search(content)
+        ):
+            continue
+        eligible_sources[path] = (relative_path, content)
+        file_key = _file_cache_key(path)
+        if file_key is None:
+            cacheable = False
+        else:
+            file_keys.append(file_key)
+
+    if not eligible_sources:
+        return []
+    if not cacheable:
+        return _cross_file_js_taint_findings_uncached(root, eligible_sources)
+
+    project_cache_key = (
+        str(root.resolve()),
+        tuple(sorted(file_keys)),
+    )
+    with _JS_TAINT_CACHE_LOCK:
+        future = _JS_PROJECT_RESULT_CACHE.get(project_cache_key)
+        is_owner = future is None
+        if future is None:
+            future = Future()
+            _JS_PROJECT_RESULT_CACHE[project_cache_key] = future
+            for old_key, old_future in list(_JS_PROJECT_RESULT_CACHE.items()):
+                if (
+                    old_key[0] == project_cache_key[0]
+                    and old_key != project_cache_key
+                    and old_future.done()
+                ):
+                    _JS_PROJECT_RESULT_CACHE.pop(old_key, None)
+            while len(_JS_PROJECT_RESULT_CACHE) > 32:
+                oldest_key = next(iter(_JS_PROJECT_RESULT_CACHE))
+                oldest_future = _JS_PROJECT_RESULT_CACHE[oldest_key]
+                if not oldest_future.done():
+                    break
+                _JS_PROJECT_RESULT_CACHE.pop(oldest_key, None)
+
+    if is_owner:
+        try:
+            result = _cross_file_js_taint_findings_uncached(
+                root,
+                eligible_sources,
+            )
+            future.set_result(deepcopy(result))
+        except Exception as error:
+            future.set_exception(error)
+            with _JS_TAINT_CACHE_LOCK:
+                _JS_PROJECT_RESULT_CACHE.pop(project_cache_key, None)
+            raise
+        return result
+    return deepcopy(future.result())
+
+
+def _cross_file_js_taint_findings_uncached(
     root: Path,
     js_ts_sources: dict[Path, tuple[str, str]],
 ) -> list[dict]:
@@ -973,11 +1259,16 @@ def _cross_file_js_taint_findings(
         ext = path.suffix.lower()
         if ext not in js_extensions:
             continue
-        parser = _tree_sitter_parser(ext)
-        if parser is None:
+        content_bytes, tree, _file_key = _cached_tree_parse(content, ext, path)
+        if tree is None:
             continue
-        content_bytes = content.encode("utf-8", errors="ignore")
-        tree = parser.parse(content_bytes)
+        node_count = 0
+        for _ in nodes(tree.root_node):
+            node_count += 1
+            if node_count > _MAX_CROSS_FILE_AST_NODES:
+                break
+        if node_count > _MAX_CROSS_FILE_AST_NODES:
+            continue
         parsed[path] = {
             "relative": relative_path,
             "content": content,
@@ -1169,7 +1460,15 @@ def _cross_file_js_taint_findings(
         imports[path] = bindings, namespaces
 
     # Keep only imports that resolve to an exported function.
-    def resolve_import(path: Path, callee: str):
+    def resolve_import(
+        path: Path,
+        callee: str,
+        depth: int = 0,
+        visited: frozenset[tuple[Path, str]] = frozenset(),
+    ):
+        marker = (path, callee)
+        if depth >= _MAX_TAINT_DEPTH or marker in visited:
+            return None
         bindings, namespaces = imports[path]
         if callee in bindings:
             target, exported_name = bindings[callee]
@@ -1185,7 +1484,12 @@ def _cross_file_js_taint_findings(
             return None
         function = functions.get(target, {}).get(local_name)
         if function is None:
-            return None
+            return resolve_import(
+                target,
+                local_name,
+                depth + 1,
+                visited | {marker},
+            )
         return target, local_name, function
 
     summaries = {}

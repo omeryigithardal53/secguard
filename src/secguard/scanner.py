@@ -147,7 +147,10 @@ TEXT_EXTENSIONS = {
 }
 BINARY_EXTENSIONS = {".exe", ".dll", ".bin", ".elf", ".so"}
 APK_EXTENSIONS = {".apk"}
-IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__"}
+IGNORE_DIRS = {
+    ".git", ".venv", "venv", "node_modules", "__pycache__",
+    "dist", "build", ".angular", ".next", "coverage", "vendor",
+}
 IGNORE_FILES = {".secguard-cache.json"}
 IGNORE_FILES.update({
     ".secguard-baseline.json",
@@ -172,6 +175,10 @@ IGNORED_NON_CODE = {
     ".zip", ".gz", ".tar", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".mp3", ".mp4",
     ".o", ".a", ".class", ".jar", ".whl", ".egg", ".db", ".sqlite", ".sqlite3",
     ".scss", ".less", ".csv", ".tsv", ".dat", ".pem.pub", ".pub",
+}
+RULE_SCAN_EXCLUDED_EXTENSIONS = {
+    ".json", ".svg", ".css", ".scss", ".less", ".md", ".txt", ".csv",
+    ".lock", ".map",
 }
 
 MAX_TEXT_BYTES = 20 * 1024 * 1024
@@ -404,14 +411,46 @@ RULE_NAMES = {
 # ---------------------------------------------------------------------------
 
 SECRET_QUOTED = re.compile(
-    r"(?i)" + SECRET_NAME + r"""\w*["']?\s*(?::=|=>|[:=])\s*(?P<q>["'`])(?P<val>[^"'`\n]{4,}?)(?P=q)"""
+    r"(?i)" + SECRET_NAME + r"""\w*["']?\s*(?::=|=>|[:=])\s*(?P<q>["'`])(?P<val>[^"'`\n]{8,512}?)(?P=q)"""
 )
 SECRET_UNQUOTED = re.compile(
-    r"""(?i)(?P<key>[\w.\-]*""" + SECRET_NAME + r"""(?P<suf>\w*))["']?\s*(?::=|[:=])\s*(?P<val>[^\s"'`#;,{}()\[\]<>]{4,})"""
+    r"""(?i)(?P<key>[\w.\-]*""" + SECRET_NAME + r"""(?P<suf>\w*))["']?\s*(?::=|[:=])\s*(?P<val>[^\s"'`#;,{}()\[\]<>]{8,512})"""
 )
 
 URI_PASSWORD = re.compile(r"[a-zA-Z][a-zA-Z0-9+.\-]*://[^:\s'\"/@]+:[^@\s'\"]+@[^\s'\"]+")
 URI_PLACEHOLDER = re.compile(r"://[^:\s]+:(?:\$|\{|<|%|\*|x{3,}@)", re.IGNORECASE)
+SECRET_FAST_CANDIDATE = re.compile(
+    r"(?i)(?P<key>" + SECRET_NAME + r")|"
+    r"""(?P<token>["'`][A-Za-z0-9_+/=-]{32,512}["'`])"""
+)
+HIGH_ENTROPY_QUOTED = re.compile(
+    r"""(?P<q>["'`])(?P<val>[A-Za-z0-9_+/=-]{32,512})(?P=q)"""
+)
+KNOWN_SECRET_FAST_REJECT = re.compile(
+    r"(?i)(?:AKIA|ASIA|gh[pousr]_|glpat-|AIza|xox[abprs]-|[sr]k_live_|sk-|"
+    r"npm_|SG\.|-----BEGIN |eyJ|[0-9]{8,10}:|discord(?:app)?\.com/api/webhooks/)"
+)
+LONG_LINE_SECRET_PREFIX = re.compile(
+    r"(?i)(?:AKIA|ASIA|ghp_|gho_|glpat-|xox|sk-|-----BEGIN)"
+)
+RULE_KEYWORD_PREFIX = re.compile(
+    r"^(?:\^|\\b|\\s\*|\\s\+)*([A-Za-z][A-Za-z0-9_]*)"
+)
+EXAMPLE_TEST_NAME = re.compile(r"(?:^|[._-])tests?(?:[._-]|$)")
+PYTHON_RULE_NAME = re.compile(r"(?i)(?:pattern|regex|rule)")
+PATH_LIKE_SECRET = re.compile(r"^(?:\.{1,2}[\\/]|[\\/]|~[\\/]|[A-Za-z]:[\\/])")
+STATIC_DATA_DIRS = {"i18n", "locale", "locales"}
+LOCK_FILE_NAMES = {
+    "npm-shrinkwrap.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "poetry.lock",
+    "pipfile.lock",
+    "cargo.lock",
+    "composer.lock",
+}
+LOCK_FILE_NAMES_CASEFOLD = frozenset(name.casefold() for name in LOCK_FILE_NAMES)
 
 # Secret rule labels are fixed English strings to keep findings language-independent.
 KNOWN_SECRET_RULES = [
@@ -960,31 +999,71 @@ def _is_example_secret_context(filename: str | None, relative_path: str | None) 
         name == "test.js"
         or name == "test.ts"
         or name.startswith(("test_", "test-", "test."))
-        or re.search(r"(?:^|[._-])tests?(?:[._-]|$)", name) is not None
+        or EXAMPLE_TEST_NAME.search(name) is not None
         or name.endswith(("_test.js", "_test.ts", ".example", ".example.js", ".example.ts"))
+    )
+
+
+def _is_obvious_natural_language(value: str) -> bool:
+    return len(value.split()) >= 3
+
+
+def _secret_value_is_usable(value: str) -> bool:
+    return (
+        8 <= len(value) <= 512
+        and not _is_obvious_natural_language(value)
+        and PATH_LIKE_SECRET.match(value) is None
     )
 
 
 def _secret_issue(line: str, allow_unquoted: bool) -> str | None:
     text = line[:MAX_LINE_LEN]
-    for m in SECRET_QUOTED.finditer(text):
-        if not _is_placeholder(m.group("val")):
-            return "Hardcoded Secret / API Key"
-    if allow_unquoted:
-        for m in SECRET_UNQUOTED.finditer(text):
-            if m.group("suf").lstrip("_-").lower() in SECRET_SUFFIX_IGNORE:
-                continue
-            if _is_placeholder(m.group("val")):
-                continue
-            return "Hardcoded Secret / API Key"
-    for match in re.finditer(r"""(?P<q>["'`])(?P<val>[A-Za-z0-9_+/=-]{32,})(?P=q)""", text):
-        value = match.group("val")
-        if not _is_placeholder(value) and _shannon_entropy(value) >= 4.2:
-            return "High-Entropy Secret / Token"
+    if len(text) < 8:
+        return None
+    if PATH_LIKE_SECRET.match(text.strip()):
+        return None
+
+    has_secret_key = False
+    has_high_entropy_candidate = False
+    for candidate in SECRET_FAST_CANDIDATE.finditer(text):
+        has_secret_key |= candidate.group("key") is not None
+        has_high_entropy_candidate |= candidate.group("token") is not None
+        if has_secret_key and has_high_entropy_candidate:
+            break
+    if not has_secret_key and not has_high_entropy_candidate:
+        return None
+
+    if has_secret_key:
+        for match in SECRET_QUOTED.finditer(text):
+            value = match.group("val")
+            if _secret_value_is_usable(value) and not _is_placeholder(value):
+                return "Hardcoded Secret / API Key"
+        if allow_unquoted:
+            for match in SECRET_UNQUOTED.finditer(text):
+                value = match.group("val")
+                if (
+                    match.group("suf").lstrip("_-").lower() in SECRET_SUFFIX_IGNORE
+                    or not _secret_value_is_usable(value)
+                    or _is_placeholder(value)
+                ):
+                    continue
+                return "Hardcoded Secret / API Key"
+
+    if has_high_entropy_candidate:
+        for match in HIGH_ENTROPY_QUOTED.finditer(text):
+            value = match.group("val")
+            if (
+                PATH_LIKE_SECRET.match(value) is None
+                and not _is_placeholder(value)
+                and _shannon_entropy(value) >= 4.2
+            ):
+                return "High-Entropy Secret / Token"
     return None
 
 
 def _uri_issue(line: str) -> str | None:
+    if "://" not in line:
+        return None
     m = URI_PASSWORD.search(line[:MAX_LINE_LEN])
     if m and not URI_PLACEHOLDER.search(m.group(0)):
         return "Cleartext Password in Database / Service URI"
@@ -1128,7 +1207,7 @@ def _python_rule_scan_lines(
                 else []
             )
             is_pattern_assignment = any(
-                re.search(r"(?i)(?:pattern|regex|rule)", name)
+                PYTHON_RULE_NAME.search(name)
                 for target in assignment_targets
                 for name in assigned_names(target)
             )
@@ -1147,11 +1226,17 @@ def _python_rule_scan_lines(
 
 
 def _apply_known_secrets(lines: list[str], line_issues: dict[int, str]) -> None:
+    if not KNOWN_SECRET_FAST_REJECT.search("\n".join(lines)):
+        return
     for idx, line in enumerate(lines):
         lineno = idx + 1
+        if len(line) > 2000 and not LONG_LINE_SECRET_PREFIX.search(line):
+            continue
         if _OS_ENVIRON_UPDATE.search(line):
             continue
-        text = line[:MAX_LINE_LEN]
+        text = line if len(line) > 2000 else line[:MAX_LINE_LEN]
+        if not KNOWN_SECRET_FAST_REJECT.search(text):
+            continue
         for name, pat in KNOWN_SECRET_RULES:
             match = pat.search(text)
             if match and not _is_placeholder(match.group(0)):
@@ -1159,7 +1244,31 @@ def _apply_known_secrets(lines: list[str], line_issues: dict[int, str]) -> None:
                 break
 
 
-def _apply_generic_secrets(lines: list[str], ext: str, line_issues: dict[int, str]) -> None:
+def _skip_generic_secret_scan(
+    lines: list[str],
+    ext: str,
+    relative_path: str | None,
+) -> bool:
+    if ext != ".json":
+        return False
+    path = Path(relative_path or "")
+    parts = {part.casefold() for part in path.parts}
+    filename = path.name.casefold()
+    if filename in LOCK_FILE_NAMES_CASEFOLD:
+        return True
+    if STATIC_DATA_DIRS.intersection(parts):
+        return True
+    return len(lines) >= 1000
+
+
+def _apply_generic_secrets(
+    lines: list[str],
+    ext: str,
+    line_issues: dict[int, str],
+    relative_path: str | None = None,
+) -> None:
+    if _skip_generic_secret_scan(lines, ext, relative_path):
+        return
     allow_unquoted = ext in UNQUOTED_SECRET_EXTENSIONS
     for idx, line in enumerate(lines):
         lineno = idx + 1
@@ -1282,9 +1391,35 @@ def scan_git_history(target_path: str, max_commits: int = 50) -> list[dict]:
 
 
 
-def _apply_rules(lines: list[str], rules, ext: str, line_issues: dict[int, str], skip_comments: bool = True) -> None:
+def _apply_rules(
+    lines: list[str],
+    rules,
+    ext: str,
+    line_issues: dict[int, str],
+    skip_comments: bool = True,
+) -> None:
+    if ext in RULE_SCAN_EXCLUDED_EXTENSIONS:
+        return
+
+    content_lower = "\n".join(lines).casefold()
+    prepared_rules = []
+    for name, pattern, exclusion in rules:
+        keyword_match = (
+            RULE_KEYWORD_PREFIX.match(pattern.pattern)
+            if "|" not in pattern.pattern
+            else None
+        )
+        keyword = keyword_match.group(1).casefold() if keyword_match else None
+        if keyword is None or keyword in content_lower:
+            prepared_rules.append((name, pattern, exclusion, keyword))
+
+    if not prepared_rules:
+        return
+
     for idx, line in enumerate(lines):
         lineno = idx + 1
+        if len(line) > 1500:
+            continue
         minified_line = len(line) > 300
         if lineno in line_issues and not minified_line:
             continue
@@ -1294,10 +1429,13 @@ def _apply_rules(lines: list[str], rules, ext: str, line_issues: dict[int, str],
         if skip_comments and _is_comment(stripped, ext):
             continue
         text = line if minified_line else line[:MAX_LINE_LEN]
-        for name, pat, excl in rules:
+        line_lower = text.casefold()
+        for name, pat, excl, keyword in prepared_rules:
+            if keyword and keyword not in line_lower:
+                continue
             matches = list(pat.finditer(text)) if minified_line else []
             if minified_line:
-                if excl and excl.search(text):
+                if not matches or (excl and excl.search(text)):
                     continue
                 for match in matches:
                     line_issues[(lineno, match.start(), name)] = name
@@ -1427,6 +1565,7 @@ def _scan_text_content(
     code_flows: dict[tuple[int, str], list[dict]] | None = None,
     relative_path: str | None = None,
     custom_sanitizers: set[str] | None = None,
+    file_path: Path | None = None,
 ) -> tuple[dict[int, str], bool]:
     """Return (line -> finding name, whether parsing succeeded)."""
     lines = content.splitlines()
@@ -1505,9 +1644,17 @@ def _scan_text_content(
         _remove_sanitized_javascript_xss_findings(content, line_issues)
     elif ext in C_EXTENSIONS:
         _scan_c_memory(lines, line_issues)
-        _apply_rules(lines, RULES_BY_EXT[ext], ext, line_issues)
+        if ext not in RULE_SCAN_EXCLUDED_EXTENSIONS:
+            _apply_rules(lines, RULES_BY_EXT[ext], ext, line_issues)
     elif ext in RULES_BY_EXT:
-        _apply_rules(lines, RULES_BY_EXT[ext], ext, line_issues, skip_comments=ext not in {".html", ".log"})
+        if ext not in RULE_SCAN_EXCLUDED_EXTENSIONS:
+            _apply_rules(
+                lines,
+                RULES_BY_EXT[ext],
+                ext,
+                line_issues,
+                skip_comments=ext not in {".html", ".log"},
+            )
         if ext == ".log":
             _apply_card_numbers(lines, line_issues)
 
@@ -1517,6 +1664,7 @@ def _scan_text_content(
             ext,
             code_flows=code_flows,
             relative_path=relative_path or filename or "",
+            file_path=file_path,
         ))
         if ext == ".php":
             safe_command_lines = _php_sanitized_command_lines(content)
@@ -1563,7 +1711,12 @@ def _scan_text_content(
         _scan_docker_compose(lines, line_issues)
 
     if not example_secret_context:
-        _apply_generic_secrets(secret_scan_lines, ext, line_issues)
+        _apply_generic_secrets(
+            secret_scan_lines,
+            ext,
+            line_issues,
+            relative_path=relative_path or filename,
+        )
 
     def finding_families(issue: str) -> set[str]:
         lowered = issue.casefold()
@@ -1985,6 +2138,7 @@ def _scan_single_file(
             relative_path=rel_path,
             custom_sanitizers=set(project_config.custom_sanitizers)
             if project_config else None,
+            file_path=file_path,
         )
         if ext in {".yml", ".yaml"}:
             _scan_kubernetes_manifest(lines, line_issues)
@@ -2133,7 +2287,24 @@ def scan_directory(
     if not root.exists():
         raise FileNotFoundError(f"Target path not found: {root}")
 
-    files = [root] if root.is_file() else root.rglob("*")
+    if root.is_file():
+        files = [root]
+    elif any(part in IGNORE_DIRS for part in root.parts):
+        files = ()
+    else:
+        def iter_files():
+            for directory, dirs, filenames in os.walk(root, topdown=True):
+                dirs[:] = [
+                    name
+                    for name in dirs
+                    if name not in IGNORE_DIRS
+                    and name not in DEFAULT_EXCLUDED_TEST_DIRS
+                ]
+                current = Path(directory)
+                for filename in filenames:
+                    yield current / filename
+
+        files = iter_files()
     scan_test_root = root.is_dir() and root.name in DEFAULT_EXCLUDED_TEST_DIRS
     file_entries: list[tuple[Path, str, str, int, int]] = []
 
