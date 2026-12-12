@@ -54,13 +54,15 @@ def test_xml_parser_with_any_receiver_and_nested_input_detects_noent(tmp_path):
     findings = _findings_for(
         tmp_path,
         "xml.js",
+        "libxml.parseXml(loadXml(readInput()), { noent: true });\n"
+        "libxmljs2.parseXmlString(readInput(), { noent: true });\n"
         "xmlParser.parseXml(loadXml(readInput()), { noent: true });\n"
         "parseXmlString(readInput(), { noent: false });\n",
     )
 
     xxe = [finding for finding in findings if "XXE" in finding["issue"]]
-    assert len(xxe) == 1
-    assert xxe[0]["severity"] == "HIGH"
+    assert len(xxe) == 3
+    assert all(finding["severity"] == "HIGH" for finding in xxe)
 
 
 def test_unzipper_stream_pipeline_is_reported_as_zip_slip(tmp_path):
@@ -68,6 +70,19 @@ def test_unzipper_stream_pipeline_is_reported_as_zip_slip(tmp_path):
         tmp_path,
         "upload.js",
         "uploadStream.pipe(unzipper.Extract({ path: destination }));\n",
+    )
+
+    zip_slip = [finding for finding in findings if "Zip Slip" in finding["issue"]]
+    assert len(zip_slip) == 1
+    assert zip_slip[0]["severity"] == "HIGH"
+
+
+def test_adm_zip_extract_entry_to_is_reported_as_zip_slip(tmp_path):
+    findings = _findings_for(
+        tmp_path,
+        "adm-zip.js",
+        "const archive = new AdmZip(req.file.path);\n"
+        "archive.extractEntryTo(entryName, destination);\n",
     )
 
     zip_slip = [finding for finding in findings if "Zip Slip" in finding["issue"]]

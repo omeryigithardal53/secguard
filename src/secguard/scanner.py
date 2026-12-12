@@ -467,7 +467,8 @@ _UNSAFE_XML_OPTIONS = re.compile(
     re.IGNORECASE,
 )
 _ARCHIVE_EXTRACT_CALL = re.compile(
-    r"\b(?:unzipper\s*\.\s*Extract|\w+\s*\.\s*extractAllTo)\s*\(",
+    r"\b(?:unzipper\s*\.\s*Extract|"
+    r"\w+\s*\.\s*(?:extractAllTo|extractEntryTo))\s*\(",
     re.IGNORECASE,
 )
 _ARCHIVE_PATH_VALIDATION = re.compile(
@@ -1714,7 +1715,7 @@ def _apply_javascript_extended_rules(
             issue = "XXE Risk (External Entity Resolution Enabled)"
             line_issues[(line, column, issue)] = issue
 
-    if "unzipper" in lowered or ".extractallto" in lowered:
+    if "unzipper" in lowered or ".extract" in lowered:
         for match in _ARCHIVE_EXTRACT_CALL.finditer(content):
             context = content[max(0, match.start() - 600):match.end() + 600]
             if _ARCHIVE_PATH_VALIDATION.search(context):
