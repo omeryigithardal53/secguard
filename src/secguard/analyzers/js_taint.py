@@ -65,6 +65,42 @@ _CROSS_FILE_JS_CANDIDATE = re.compile(
     r"dangerouslySetInnerHTML|innerHTML|query|execute|executemany|rawQuery)\b",
     re.IGNORECASE,
 )
+_JS_SSRF_SINKS = frozenset({
+    "fetch",
+    "axios",
+    "axios.get",
+    "axios.post",
+    "axios.put",
+    "axios.delete",
+    "axios.request",
+    "request",
+    "request.get",
+    "request.post",
+    "request.put",
+    "request.delete",
+    "request.request",
+    "http.get",
+    "https.get",
+    "got",
+    "superagent",
+    "superagent.get",
+    "superagent.post",
+    "superagent.put",
+    "superagent.delete",
+})
+_JS_TEMPLATE_SINKS = frozenset({
+    "pug.compile",
+    "ejs.render",
+    "handlebars.compile",
+    "nunjucks.renderString",
+})
+_JS_VM_SINKS = frozenset({
+    "vm.runInNewContext",
+    "vm.runInThisContext",
+    "runInNewContext",
+    "runInThisContext",
+})
+_JS_REDIRECT_SINKS = frozenset({"res.redirect", "response.redirect"})
 _MAX_TAINT_DEPTH = 3
 _MAX_CROSS_FILE_AST_NODES = 4000
 _JS_TAINT_CACHE_LOCK = Lock()
@@ -273,6 +309,18 @@ def _tree_sitter_taint_findings_uncached(
             re.search(rf"(?<![\w])\$?{re.escape(name)}(?![\w])", expression)
         )
 
+    def taint_sink_issue(callee: str) -> str | None:
+        normalized = "".join(callee.split())
+        if normalized in _JS_SSRF_SINKS:
+            return "Potential SSRF (User-Controlled URL)"
+        if normalized in _JS_TEMPLATE_SINKS:
+            return "Server-Side Template Injection (SSTI; Untrusted User Input)"
+        if normalized in _JS_VM_SINKS:
+            return "Code Execution Risk (Untrusted vm Input)"
+        if normalized in _JS_REDIRECT_SINKS:
+            return "Open Redirect (Untrusted Redirect Target)"
+        return None
+
     def nodes(node):
         pending = [node]
         while pending:
@@ -475,10 +523,14 @@ def _tree_sitter_taint_findings_uncached(
                     for alias in aliases_for_parameter
                 ):
                     continue
-                issue = None
-                if re.search(r"(?:^|\.)(?:eval|Function|exec|execSync|spawnSync|runInNewContext)$", callee_name):
+                issue = taint_sink_issue(callee_name) if is_js else None
+                if issue is None and re.search(
+                    r"(?:^|\.)(?:eval|Function|exec|execSync|spawnSync|"
+                    r"runInNewContext|runInThisContext)$",
+                    callee_name,
+                ):
                     issue = "Code Execution Risk (Tree-sitter Taint Flow)"
-                elif re.search(r"(?:^|\.)query$", callee_name):
+                elif issue is None and re.search(r"(?:^|\.)query$", callee_name):
                     issue = "SQL Injection (Tree-sitter Taint Flow)"
                 if issue:
                     sink_parameters[parameter_index] = (
@@ -843,15 +895,21 @@ def _tree_sitter_taint_findings_uncached(
 
         issue = None
         if is_js:
-            if re.search(
-                r"(?:^|\.)(?:eval|Function|exec|execSync|spawnSync|runInNewContext)$",
+            issue = taint_sink_issue(effective_callee) if is_tainted else None
+            if issue is None and re.search(
+                r"(?:^|\.)(?:eval|Function|exec|execSync|spawnSync|"
+                r"runInNewContext|runInThisContext)$",
                 effective_callee,
             ):
                 if is_tainted:
                     issue = "Code Execution Risk (Tree-sitter Taint Flow)"
-            elif re.search(r"(?:^|\.)query$", effective_callee) and is_tainted:
-                issue = "SQL Injection (Tree-sitter Taint Flow)"
             elif (
+                issue is None
+                and re.search(r"(?:^|\.)query$", effective_callee)
+                and is_tainted
+            ):
+                issue = "SQL Injection (Tree-sitter Taint Flow)"
+            elif issue is None and (
                 re.match(
                     r"^(?:res|response)\s*\.\s*(?:type|status|set)\s*\(",
                     effective_callee,
@@ -1230,6 +1288,15 @@ def _cross_file_js_taint_findings_uncached(
         return result
 
     def sink_kind(callee: str) -> str | None:
+        normalized = "".join(callee.split())
+        if normalized in _JS_SSRF_SINKS:
+            return "ssrf"
+        if normalized in _JS_TEMPLATE_SINKS:
+            return "ssti"
+        if normalized in _JS_VM_SINKS:
+            return "vm"
+        if normalized in _JS_REDIRECT_SINKS:
+            return "redirect"
         name = callee.strip().rsplit(".", 1)[-1].strip()
         if name in {"exec", "execSync", "spawn", "spawnSync", "execFile", "execFileSync"}:
             return "command"
@@ -1253,6 +1320,10 @@ def _cross_file_js_taint_findings_uncached(
             "path": "Path Traversal (CWE-22) Risk",
             "sql": "SQL Injection Risk",
             "xss": "Cross-Site Scripting (XSS) Risk",
+            "ssrf": "Potential SSRF (User-Controlled URL)",
+            "ssti": "Server-Side Template Injection (SSTI; Untrusted User Input)",
+            "vm": "Code Execution Risk (Untrusted vm Input)",
+            "redirect": "Open Redirect (Untrusted Redirect Target)",
         }[kind]
 
     for path, (relative_path, content) in js_ts_sources.items():

@@ -413,6 +413,11 @@ def scan(
         "--no-deps",
         help="Disable third-party dependency scanning.",
     ),
+    include_tests: bool = typer.Option(
+        False,
+        "--include-tests",
+        help="Include test, spec, Cypress, and end-to-end files in the scan.",
+    ),
     no_cache: bool = typer.Option(
         False,
         "--no-cache",
@@ -655,6 +660,14 @@ def scan(
             or parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in scanner_parameters
         )
+        supports_include_tests = any(
+            (
+                parameter.name == "include_tests"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
         scan_options = {}
         if supports_cache:
             scan_options["use_cache"] = not no_cache
@@ -668,6 +681,8 @@ def scan(
             scan_options["project_config"] = project_config
         if supports_external_rules:
             scan_options["external_rules"] = external_rules
+        if supports_include_tests:
+            scan_options["include_tests"] = include_tests
         return scan_directory(path, **scan_options)
 
     baseline_manager = BaselineManager()

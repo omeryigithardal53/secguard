@@ -138,7 +138,7 @@ except ImportError:
 TEXT_EXTENSIONS = {
     ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".css",
     ".php", ".html",
-    ".txt", ".log", ".md", ".env", ".json",
+    ".txt", ".log", ".md", ".rst", ".env", ".json",
     ".yml", ".yaml", ".ini", ".conf", ".cfg",
     ".sh", ".ps1", ".bat", ".sql",
     ".dockerfile",
@@ -158,7 +158,7 @@ IGNORE_FILES.update({
     ".secguard.yaml",
     ".secguard.json",
 })
-DEFAULT_EXCLUDED_TEST_DIRS = {"tests", "__tests__"}
+DEFAULT_EXCLUDED_TEST_DIRS = {"test", "tests", "__tests__", "cypress", "e2e"}
 
 JS_EXTENSIONS = {
     ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
@@ -177,7 +177,7 @@ IGNORED_NON_CODE = {
     ".scss", ".less", ".csv", ".tsv", ".dat", ".pem.pub", ".pub",
 }
 RULE_SCAN_EXCLUDED_EXTENSIONS = {
-    ".json", ".svg", ".css", ".scss", ".less", ".md", ".txt", ".csv",
+    ".json", ".svg", ".css", ".scss", ".less", ".md", ".rst", ".txt", ".csv",
     ".lock", ".map",
 }
 
@@ -204,6 +204,14 @@ HIGH_ISSUE_MARKERS = (
     "unrestricted ingress",
     "unrestricted inbound",
 )
+HIGH_OVERRIDE_ISSUE_MARKERS = (
+    "ssrf",
+    "xxe",
+    "ssti; untrusted user input",
+    "zip slip",
+    "open redirect (untrusted redirect target)",
+    "code execution risk (untrusted vm",
+)
 
 
 def ensure_finding_severity(finding: dict) -> dict:
@@ -213,7 +221,9 @@ def ensure_finding_severity(finding: dict) -> dict:
         return finding
 
     issue = str(finding.get("issue") or "").lower()
-    if (
+    if any(marker in issue for marker in HIGH_OVERRIDE_ISSUE_MARKERS):
+        finding["severity"] = "HIGH"
+    elif (
         any(marker in issue for marker in CRITICAL_ISSUE_MARKERS)
         or re.search(r"\brce\b", issue)
     ):
@@ -233,6 +243,13 @@ MINIFIED_FILENAME_SUFFIXES = (
     ".chunk.js",
     ".map",
 )
+VENDORED_JS_FILENAMES = {
+    "three.js",
+    "jquery.js",
+    "bootstrap.js",
+    "vendor.js",
+    "bundle.js",
+}
 MAX_BINARY_BYTES = 100 * 1024 * 1024
 MAX_APK_ENTRY_BYTES = 32 * 1024 * 1024
 MAX_APK_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
@@ -251,7 +268,18 @@ def get_scan_stats() -> dict:
 
 
 def _is_known_minified_filename(filename: str) -> bool:
-    return filename.lower().endswith(MINIFIED_FILENAME_SUFFIXES)
+    lowered = filename.lower()
+    return (
+        lowered in VENDORED_JS_FILENAMES
+        or lowered.endswith((".min.js", ".bundle.js"))
+        or lowered.endswith(MINIFIED_FILENAME_SUFFIXES)
+    )
+
+
+def _is_skipped_filename(filename: str, explicit_target: bool = False) -> bool:
+    return not (
+        explicit_target and filename.casefold() in VENDORED_JS_FILENAMES
+    ) and _is_known_minified_filename(filename)
 
 
 def _is_minified_content(file_path: Path) -> bool:
@@ -426,6 +454,31 @@ SECRET_FAST_CANDIDATE = re.compile(
 HIGH_ENTROPY_QUOTED = re.compile(
     r"""(?P<q>["'`])(?P<val>[A-Za-z0-9_+/=-]{32,512})(?P=q)"""
 )
+_LIBXMLJS_PARSER_CALL = re.compile(
+    r"\b(?:[\w$]+\s*\.\s*)*parseXml(?:String)?\s*\(",
+    re.IGNORECASE,
+)
+_UNSAFE_XML_OPTIONS = re.compile(
+    r"\b(?:noent|dtdload|dtdattr|resolveExternals|externalEntities)"
+    r"\s*:\s*true\b",
+    re.IGNORECASE,
+)
+_ARCHIVE_EXTRACT_CALL = re.compile(
+    r"\b(?:unzipper\s*\.\s*Extract|\w+\s*\.\s*extractAllTo)\s*\(",
+    re.IGNORECASE,
+)
+_ARCHIVE_PATH_VALIDATION = re.compile(
+    r"\b(?:startsWith|secure_filename|sanitizePath|validateArchivePath|"
+    r"isPathInside)\s*\(",
+    re.IGNORECASE,
+)
+_HASHIDS_CALL = re.compile(r"\b(?:new\s+)?Hashids\s*\([^)]*\)", re.IGNORECASE)
+_EVM_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}\Z")
+_CHARACTER_SET_SEQUENCES = (
+    "abcdefghijklmnopqrstuvwxyz",
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "0123456789",
+)
 KNOWN_SECRET_FAST_REJECT = re.compile(
     r"(?i)(?:AKIA|ASIA|gh[pousr]_|glpat-|AIza|xox[abprs]-|[sr]k_live_|sk-|"
     r"npm_|SG\.|-----BEGIN |eyJ|[0-9]{8,10}:|discord(?:app)?\.com/api/webhooks/)"
@@ -456,6 +509,7 @@ LOCK_FILE_NAMES_CASEFOLD = frozenset(name.casefold() for name in LOCK_FILE_NAMES
 KNOWN_SECRET_RULES = [
     ("AWS Access Key ID (Recognized Secret Format)", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("GitHub Token (Recognized Secret Format)", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("GitLab Token (Recognized Secret Format)", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b")),
     ("Google API Key (Recognized Secret Format)", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
     ("Slack Token (Recognized Secret Format)", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}")),
     ("Stripe Live Key (Recognized Secret Format)", re.compile(r"\b[sr]k_live_[0-9a-zA-Z]{20,}\b")),
@@ -468,6 +522,15 @@ KNOWN_SECRET_RULES = [
     ("Telegram Bot Token Leak", re.compile(r"\b\d{8,10}:[A-Za-z0-9_\-]{35}\b")),
     ("Discord Webhook Leak", re.compile(r"discord(?:app)?\.com/api/webhooks/\d+/[\w\-]+")),
 ]
+DOCUMENT_SECRET_RULES = {
+    "AWS Access Key ID (Recognized Secret Format)",
+    "GitHub Token (Recognized Secret Format)",
+    "GitLab Token (Recognized Secret Format)",
+    "Slack Token (Recognized Secret Format)",
+    "OpenAI API Key (Recognized Secret Format)",
+    "Anthropic API Key (Recognized Secret Format)",
+    "Private Key File (PEM Private Key)",
+}
 
 # ---------------------------------------------------------------------------
 # Python (fallback regex rules for cases missed by AST and legacy rules)
@@ -549,7 +612,7 @@ JS_PATTERNS = {
         r"""\.(?:find|findOne|findOneAndUpdate|updateOne|updateMany|deleteOne|deleteMany|aggregate)\s*\(\s*(?:req\.(?:body|query|params)\b|\{[^}]*req\.(?:body|query|params))|\$where"""
     ),
     "Potential SSRF (User-Controlled URL)": re.compile(
-        r"""\b(?:axios|got|fetch|request|superagent|http\.get|https\.get)(?:\.(?:get|post|put|delete|request))?\s*\(\s*req\."""
+        r"""\b(?:fetch|axios(?:\.(?:get|post|put|delete|request))?|request(?:\.(?:get|post|put|delete|request))?|http\.get|https\.get|got|superagent(?:\.(?:get|post|put|delete))?)\s*\(\s*(?:req|request)\s*\.\s*(?:query|body|params)\b"""
     ),
     "TLS Verification Disabled (rejectUnauthorized=false)": re.compile(
         r"""rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["'`]?0"""
@@ -987,20 +1050,45 @@ def _is_comment(stripped: str, ext: str) -> bool:
     return False
 
 
+def _is_default_test_file(relative_path: str) -> bool:
+    parts = Path(relative_path).parts
+    if any(part.casefold() in DEFAULT_EXCLUDED_TEST_DIRS for part in parts[:-1]):
+        return True
+    filename = parts[-1].casefold() if parts else ""
+    return (
+        filename.endswith((".spec.ts", ".spec.js", ".test.ts", ".test.js"))
+        or (filename.startswith("test_") and filename.endswith(".py"))
+        or (filename.endswith("_test.py"))
+    )
 
 
-def _is_example_secret_context(filename: str | None, relative_path: str | None) -> bool:
+
+
+def _is_example_secret_context(
+    filename: str | None,
+    relative_path: str | None,
+    include_tests: bool = False,
+) -> bool:
     parts = Path(relative_path or filename or "").parts
     lowered_parts = [part.casefold() for part in parts]
-    if any(part in {"test", "tests", "__tests__", "example", "examples"} for part in lowered_parts):
+    if any(part in {"example", "examples"} for part in lowered_parts):
         return True
+    in_test_directory = any(
+        part in DEFAULT_EXCLUDED_TEST_DIRS for part in lowered_parts
+    )
     name = Path(filename or (parts[-1] if parts else "")).name.casefold()
-    return (
+    is_test_filename = (
         name == "test.js"
         or name == "test.ts"
         or name.startswith(("test_", "test-", "test."))
         or EXAMPLE_TEST_NAME.search(name) is not None
-        or name.endswith(("_test.js", "_test.ts", ".example", ".example.js", ".example.ts"))
+        or name.endswith(("_test.js", "_test.ts"))
+    )
+    is_example_filename = name.endswith(
+        (".example", ".example.js", ".example.ts")
+    )
+    return is_example_filename or (
+        not include_tests and (in_test_directory or is_test_filename)
     )
 
 
@@ -1008,11 +1096,24 @@ def _is_obvious_natural_language(value: str) -> bool:
     return len(value.split()) >= 3
 
 
+def _is_character_set(value: str) -> bool:
+    return any(sequence in value for sequence in _CHARACTER_SET_SEQUENCES)
+
+
+def _is_hashids_literal(line: str, start: int, end: int) -> bool:
+    return any(
+        call.start() <= start and end <= call.end()
+        for call in _HASHIDS_CALL.finditer(line)
+    )
+
+
 def _secret_value_is_usable(value: str) -> bool:
     return (
         8 <= len(value) <= 512
         and not _is_obvious_natural_language(value)
         and PATH_LIKE_SECRET.match(value) is None
+        and not _is_character_set(value)
+        and _EVM_ADDRESS.fullmatch(value) is None
     )
 
 
@@ -1036,7 +1137,15 @@ def _secret_issue(line: str, allow_unquoted: bool) -> str | None:
     if has_secret_key:
         for match in SECRET_QUOTED.finditer(text):
             value = match.group("val")
-            if _secret_value_is_usable(value) and not _is_placeholder(value):
+            if (
+                _secret_value_is_usable(value)
+                and not _is_hashids_literal(
+                    text,
+                    match.start("val"),
+                    match.end("val"),
+                )
+                and not _is_placeholder(value)
+            ):
                 return "Hardcoded Secret / API Key"
         if allow_unquoted:
             for match in SECRET_UNQUOTED.finditer(text):
@@ -1044,6 +1153,11 @@ def _secret_issue(line: str, allow_unquoted: bool) -> str | None:
                 if (
                     match.group("suf").lstrip("_-").lower() in SECRET_SUFFIX_IGNORE
                     or not _secret_value_is_usable(value)
+                    or _is_hashids_literal(
+                        text,
+                        match.start("val"),
+                        match.end("val"),
+                    )
                     or _is_placeholder(value)
                 ):
                     continue
@@ -1054,6 +1168,13 @@ def _secret_issue(line: str, allow_unquoted: bool) -> str | None:
             value = match.group("val")
             if (
                 PATH_LIKE_SECRET.match(value) is None
+                and not _is_character_set(value)
+                and _EVM_ADDRESS.fullmatch(value) is None
+                and not _is_hashids_literal(
+                    text,
+                    match.start("val"),
+                    match.end("val"),
+                )
                 and not _is_placeholder(value)
                 and _shannon_entropy(value) >= 4.2
             ):
@@ -1225,7 +1346,11 @@ def _python_rule_scan_lines(
     return masked
 
 
-def _apply_known_secrets(lines: list[str], line_issues: dict[int, str]) -> None:
+def _apply_known_secrets(
+    lines: list[str],
+    line_issues: dict[int, str],
+    documents_only: bool = False,
+) -> None:
     if not KNOWN_SECRET_FAST_REJECT.search("\n".join(lines)):
         return
     for idx, line in enumerate(lines):
@@ -1238,6 +1363,8 @@ def _apply_known_secrets(lines: list[str], line_issues: dict[int, str]) -> None:
         if not KNOWN_SECRET_FAST_REJECT.search(text):
             continue
         for name, pat in KNOWN_SECRET_RULES:
+            if documents_only and name not in DOCUMENT_SECRET_RULES:
+                continue
             match = pat.search(text)
             if match and not _is_placeholder(match.group(0)):
                 line_issues.setdefault(lineno, name)
@@ -1249,6 +1376,8 @@ def _skip_generic_secret_scan(
     ext: str,
     relative_path: str | None,
 ) -> bool:
+    if ext in {".md", ".rst"}:
+        return True
     if ext != ".json":
         return False
     path = Path(relative_path or "")
@@ -1297,7 +1426,12 @@ _OS_ENVIRON_UPDATE = re.compile(r"\b(?:os\.)?environ\.update\s*\(", re.IGNORECAS
 
 
 
-def _git_history_secret_issue(line: str) -> str | None:
+def _git_history_secret_issue(line: str, extension: str = "") -> str | None:
+    if extension in {".md", ".rst"}:
+        for issue, pattern in KNOWN_SECRET_RULES:
+            if issue in DOCUMENT_SECRET_RULES and pattern.search(line[:MAX_LINE_LEN]):
+                return issue
+        return None
     for issue, pattern in KNOWN_SECRET_RULES:
         if pattern.search(line[:MAX_LINE_LEN]):
             return issue
@@ -1362,7 +1496,10 @@ def scan_git_history(target_path: str, max_commits: int = 50) -> list[dict]:
             continue
         if line.startswith("+") and not line.startswith("+++"):
             added_line = line[1:]
-            issue = _git_history_secret_issue(added_line)
+            issue = _git_history_secret_issue(
+                added_line,
+                Path(file_path).suffix.casefold(),
+            )
             if issue and file_path:
                 findings.append({
                     "file": file_path,
@@ -1503,10 +1640,86 @@ def _scan_javascript_into(
         for rule_name, pattern in JS_PATTERNS.items():
             for match in pattern.finditer(text):
                 if rule_name == "Hardcoded Secret / API Key" and (
-                    suppress_secrets or _is_placeholder(match.group(2))
+                    suppress_secrets
+                    or _is_placeholder(match.group(2))
+                    or _is_character_set(match.group(2))
+                    or _EVM_ADDRESS.fullmatch(match.group(2)) is not None
+                    or _is_hashids_literal(
+                        text,
+                        match.start(2),
+                        match.end(2),
+                    )
                 ):
                     continue
-                line_issues[(lineno, match.start(), rule_name)] = rule_name
+                issue = rule_name
+                if (
+                    rule_name == "Potential Open Redirect (Unvalidated Redirect)"
+                    and re.search(
+                        r"\b(?:req|request)\s*\.\s*(?:query|body|params)\b",
+                        text[match.start():],
+                        re.IGNORECASE,
+                    )
+                ):
+                    issue = "Open Redirect (Untrusted Redirect Target)"
+                line_issues[(lineno, match.start(), issue)] = issue
+
+
+def _apply_javascript_extended_rules(
+    content: str,
+    line_issues: dict[int | tuple[int, int, str], str],
+) -> None:
+    lowered = content.casefold()
+    if "parsexml" in lowered:
+        for match in _LIBXMLJS_PARSER_CALL.finditer(content):
+            depth = 1
+            quote = None
+            escaped = False
+            args_end = None
+            index = match.end()
+            limit = min(len(content), index + 2000)
+            while index < limit:
+                char = content[index]
+                if quote is not None:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == quote:
+                        quote = None
+                elif char in {"'", '"', "`"}:
+                    quote = char
+                elif content.startswith("//", index):
+                    newline = content.find("\n", index + 2, limit)
+                    index = limit if newline < 0 else newline
+                elif content.startswith("/*", index):
+                    comment_end = content.find("*/", index + 2, limit)
+                    index = limit if comment_end < 0 else comment_end + 1
+                elif char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if depth == 0:
+                        args_end = index
+                        break
+                index += 1
+            if args_end is None or not _UNSAFE_XML_OPTIONS.search(
+                content[match.end():args_end]
+            ):
+                continue
+            line = content.count("\n", 0, match.start()) + 1
+            column = match.start() - content.rfind("\n", 0, match.start()) - 1
+            issue = "XXE Risk (External Entity Resolution Enabled)"
+            line_issues[(line, column, issue)] = issue
+
+    if "unzipper" in lowered or ".extractallto" in lowered:
+        for match in _ARCHIVE_EXTRACT_CALL.finditer(content):
+            context = content[max(0, match.start() - 600):match.end() + 600]
+            if _ARCHIVE_PATH_VALIDATION.search(context):
+                continue
+            line = content.count("\n", 0, match.start()) + 1
+            column = match.start() - content.rfind("\n", 0, match.start()) - 1
+            issue = "Path Traversal (Zip Slip)"
+            line_issues[(line, column, issue)] = issue
 
 
 def _scan_javascript(lines: list[str]) -> dict[int, str]:
@@ -1566,6 +1779,7 @@ def _scan_text_content(
     relative_path: str | None = None,
     custom_sanitizers: set[str] | None = None,
     file_path: Path | None = None,
+    include_tests: bool = False,
 ) -> tuple[dict[int, str], bool]:
     """Return (line -> finding name, whether parsing succeeded)."""
     lines = content.splitlines()
@@ -1599,9 +1813,17 @@ def _scan_text_content(
             mask_string_literals=True,
         )
 
-    example_secret_context = _is_example_secret_context(filename, relative_path)
+    example_secret_context = _is_example_secret_context(
+        filename,
+        relative_path,
+        include_tests=include_tests,
+    )
     if not example_secret_context:
-        _apply_known_secrets(secret_scan_lines, line_issues)
+        _apply_known_secrets(
+            secret_scan_lines,
+            line_issues,
+            documents_only=ext in {".md", ".rst"},
+        )
 
     if ext == ".dockerfile":
         _scan_dockerfile(lines, line_issues)
@@ -1641,6 +1863,7 @@ def _scan_text_content(
             line_issues,
             suppress_secrets=example_secret_context,
         )
+        _apply_javascript_extended_rules(content, line_issues)
         _remove_sanitized_javascript_xss_findings(content, line_issues)
     elif ext in C_EXTENSIONS:
         _scan_c_memory(lines, line_issues)
@@ -1666,6 +1889,34 @@ def _scan_text_content(
             relative_path=relative_path or filename or "",
             file_path=file_path,
         ))
+        if ext in JS_EXTENSIONS:
+            untrusted_redirect_lines = {
+                key[0]
+                for key, issue in line_issues.items()
+                if isinstance(key, tuple)
+                and "Open Redirect (Untrusted Redirect Target)" in issue
+            }
+            untrusted_vm_lines = {
+                key[0]
+                for key, issue in line_issues.items()
+                if isinstance(key, tuple) and "Untrusted vm Input" in issue
+            }
+            line_issues = {
+                key: issue
+                for key, issue in line_issues.items()
+                if not (
+                    issue == "Potential Open Redirect (Unvalidated Redirect)"
+                    and (
+                        key[0] if isinstance(key, tuple) else key
+                    ) in untrusted_redirect_lines
+                )
+                and not (
+                    "Code Execution Risk" in issue
+                    and "Untrusted vm Input" not in issue
+                    and (key[0] if isinstance(key, tuple) else key)
+                    in untrusted_vm_lines
+                )
+            }
         if ext == ".php":
             safe_command_lines = _php_sanitized_command_lines(content)
             line_issues = {
@@ -2074,6 +2325,7 @@ def _scan_single_file(
     ext: str,
     project_config: ProjectConfig | None = None,
     external_rules: list[CustomRule] | None = None,
+    include_tests: bool = False,
 ) -> tuple[list[dict], tuple[str, str] | None, dict]:
     """Analyze one file without modifying shared scan state."""
     findings: list[dict] = []
@@ -2139,6 +2391,7 @@ def _scan_single_file(
             custom_sanitizers=set(project_config.custom_sanitizers)
             if project_config else None,
             file_path=file_path,
+            include_tests=include_tests,
         )
         if ext in {".yml", ".yaml"}:
             _scan_kubernetes_manifest(lines, line_issues)
@@ -2244,6 +2497,7 @@ def scan_directory(
     workers: int = min(8, os.cpu_count() or 4),
     project_config: ProjectConfig | None = None,
     external_rules: list[CustomRule] | None = None,
+    include_tests: bool = False,
 ) -> list[dict]:
     """Scan text, code, binary, and APK files in a directory and return suspicious findings.
 
@@ -2289,6 +2543,12 @@ def scan_directory(
 
     if root.is_file():
         files = [root]
+    elif (
+        root.is_dir()
+        and not include_tests
+        and root.name.casefold() in DEFAULT_EXCLUDED_TEST_DIRS
+    ):
+        files = ()
     elif any(part in IGNORE_DIRS for part in root.parts):
         files = ()
     else:
@@ -2298,14 +2558,16 @@ def scan_directory(
                     name
                     for name in dirs
                     if name not in IGNORE_DIRS
-                    and name not in DEFAULT_EXCLUDED_TEST_DIRS
+                    and (
+                        include_tests
+                        or name.casefold() not in DEFAULT_EXCLUDED_TEST_DIRS
+                    )
                 ]
                 current = Path(directory)
                 for filename in filenames:
                     yield current / filename
 
         files = iter_files()
-    scan_test_root = root.is_dir() and root.name in DEFAULT_EXCLUDED_TEST_DIRS
     file_entries: list[tuple[Path, str, str, int, int]] = []
 
     for file_path in files:
@@ -2313,19 +2575,13 @@ def scan_directory(
             continue
         if file_path.name in IGNORE_FILES:
             continue
-        if root.is_dir() and not scan_test_root:
-            relative_parts = file_path.relative_to(root).parts
-            if any(
-                part in DEFAULT_EXCLUDED_TEST_DIRS
-                for part in relative_parts[:-1]
-            ):
-                continue
-
         if not file_path.is_file():
             continue
 
         ext = _effective_ext(file_path)
         rel_path = file_path.name if root.is_file() else str(file_path.relative_to(root))
+        if root.is_dir() and not include_tests and _is_default_test_file(rel_path):
+            continue
         if project_config.excludes(rel_path):
             continue
         try:
@@ -2347,7 +2603,7 @@ def scan_directory(
     skipped_minified_files = 0
     for entry in file_entries:
         file_path, rel_path, ext, size, _mtime_ns = entry
-        if _is_known_minified_filename(file_path.name):
+        if _is_skipped_filename(file_path.name, explicit_target=root.is_file()):
             skipped_minified_files += 1
             continue
         if max_file_size and size > max_file_size:
@@ -2379,7 +2635,10 @@ def scan_directory(
                 max_size is not None
                 and size <= max_size
                 and rel_path not in skipped_paths
-                and not _is_known_minified_filename(file_path.name)
+                and not _is_skipped_filename(
+                    file_path.name,
+                    explicit_target=root.is_file(),
+                )
                 and rel_path in scanned_paths
             ):
                 try:
@@ -2400,11 +2659,14 @@ def scan_directory(
                             rule.cache_record() for rule in external_rules
                         ],
                         "max_file_size": max_file_size,
+                        "include_tests": include_tests,
                     },
                     "cross_file_js_taint": 1,
                     "cross_file_php_c_taint": 1,
                     "inline_suppressions": 1,
                     "minified_file_filter": 1,
+                    "test_file_filter": 1,
+                    "security_rule_set": 2,
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -2449,6 +2711,12 @@ def scan_directory(
         or parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in scan_parameters
     )
+    supports_include_tests = any(
+        parameter.name == "include_tests"
+        and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in scan_parameters
+    )
 
     def scan_entry(entry):
         options = {}
@@ -2456,6 +2724,8 @@ def scan_directory(
             options["project_config"] = project_config
         if supports_external_rules:
             options["external_rules"] = external_rules
+        if supports_include_tests:
+            options["include_tests"] = include_tests
         result = _scan_single_file(entry[0], entry[1], entry[2], **options)
         return entry[1], result
 
