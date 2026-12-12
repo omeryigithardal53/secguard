@@ -29,7 +29,11 @@ from secguard.config import (
     save_config,
     load_config,
 )
-from secguard.analyzers.custom_rules import CustomRule, load_custom_rules
+from secguard.rules_loader import (
+    CustomRule,
+    discover_default_rule_paths,
+    load_custom_rules,
+)
 from secguard.ai_engine import analyze_finding, analyze_findings
 from secguard.cache import ScanCache
 from secguard.reporter import (
@@ -438,7 +442,12 @@ def scan(
     rules: list[Path] | None = typer.Option(
         None,
         "--rules",
-        help="YAML custom-rules file; repeat this option to load multiple files.",
+        help="YAML custom-rules file or directory; repeat to load multiple paths.",
+    ),
+    no_default_rules: bool = typer.Option(
+        False,
+        "--no-default-rules",
+        help="Do not load .secguard-rules.yml or .secguard/rules/ automatically.",
     ),
     config: Optional[Path] = typer.Option(
         None,
@@ -516,8 +525,17 @@ def scan(
         console.print(f"[bold red]Could not load project configuration:[/bold red] {error}")
         raise typer.Exit(code=1) from error
     try:
+        automatic_rule_paths = (
+            []
+            if no_default_rules
+            else discover_default_rule_paths(project_root)
+        )
         external_rules: list[CustomRule] = load_custom_rules(
-            [*project_config.rules_file, *(rules or [])]
+            [
+                *project_config.rules_file,
+                *automatic_rule_paths,
+                *(rules or []),
+            ]
         )
     except ValueError as error:
         console.print(f"[bold red]Could not load custom rules:[/bold red] {error}")

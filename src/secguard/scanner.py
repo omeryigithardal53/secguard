@@ -15,8 +15,9 @@ import zipfile
 from pathlib import Path
 from secguard.config import BaselineManager, ProjectConfig
 from secguard.cache import ScanCache
-from secguard.analyzers.custom_rules import (
+from secguard.rules_loader import (
     CustomRule,
+    discover_default_rule_paths,
     find_custom_rule_findings,
     load_custom_rules,
 )
@@ -137,6 +138,7 @@ except ImportError:
 # ---------------------------------------------------------------------------
 TEXT_EXTENSIONS = {
     ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".css",
+    ".go", ".java",
     ".php", ".html",
     ".txt", ".log", ".md", ".rst", ".env", ".json",
     ".yml", ".yaml", ".ini", ".conf", ".cfg",
@@ -157,6 +159,7 @@ IGNORE_FILES.update({
     ".secguard.yml",
     ".secguard.yaml",
     ".secguard.json",
+    ".secguard-rules.yml",
 })
 DEFAULT_EXCLUDED_TEST_DIRS = {"test", "tests", "__tests__", "cypress", "e2e"}
 
@@ -2522,7 +2525,10 @@ def scan_directory(
     if project_config is None:
         project_config = ProjectConfig.load(project_root)
     if external_rules is None:
-        external_rules = load_custom_rules(project_config.rules_file)
+        external_rules = load_custom_rules([
+            *project_config.rules_file,
+            *discover_default_rule_paths(project_root),
+        ])
 
     with SCAN_STATS_LOCK:
         SCAN_STATS.clear()
@@ -2580,6 +2586,8 @@ def scan_directory(
 
         ext = _effective_ext(file_path)
         rel_path = file_path.name if root.is_file() else str(file_path.relative_to(root))
+        if root.is_dir() and rel_path.startswith(".secguard/rules/"):
+            continue
         if root.is_dir() and not include_tests and _is_default_test_file(rel_path):
             continue
         if project_config.excludes(rel_path):

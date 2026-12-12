@@ -144,19 +144,24 @@ def _sarif_rule(finding: dict, rule_id: str) -> dict:
         "shortDescription": {"text": issue},
         "help": {
             "text": str(
-                finding.get("fix_hint")
+                finding.get("remediation")
+                or finding.get("fix_hint")
                 or "Review the finding and apply a secure fix."
             )
         },
         "defaultConfiguration": {"level": SARIF_LEVELS.get(severity, "warning")},
     }
+    properties = {}
     cwe = finding.get("cwe")
     if isinstance(cwe, str) and re.fullmatch(r"CWE-\d+", cwe, re.IGNORECASE):
         cwe_number = cwe.split("-", 1)[1]
         rule["helpUri"] = f"https://cwe.mitre.org/data/definitions/{cwe_number}.html"
-        rule["properties"] = {
-            "tags": ["security", f"external/cwe/{cwe.lower()}"],
-        }
+        properties["tags"] = ["security", f"external/cwe/{cwe.lower()}"]
+    for field in ("category", "owasp", "remediation"):
+        if finding.get(field):
+            properties[field] = finding[field]
+    if properties:
+        rule["properties"] = properties
     return rule
 
 
@@ -250,6 +255,9 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
         properties["ai_verified"] = bool(finding["ai_verified"])
     if finding.get("fix_hint"):
         properties["fix_hint"] = str(finding["fix_hint"])
+    for field in ("category", "owasp", "remediation"):
+        if finding.get(field):
+            properties[field] = finding[field]
     cwe = finding.get("cwe")
     if cwe:
         properties["cwe"] = str(cwe)
@@ -390,6 +398,9 @@ def _json_finding(finding: dict) -> dict:
         "fix_hint",
         "rule_id",
         "custom_rule",
+        "category",
+        "owasp",
+        "remediation",
     ):
         if field in finding:
             result[field] = finding[field]
