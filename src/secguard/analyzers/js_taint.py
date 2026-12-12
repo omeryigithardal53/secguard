@@ -65,6 +65,8 @@ _CROSS_FILE_JS_CANDIDATE = re.compile(
     r"\b(?:location|document|window)\b|\bprocess\s*\.\s*(?:argv|env)\b|"
     r"\bimport\s+|\brequire\s*\(|"
     r"\b(?:eval|Function|exec|execSync|spawn|spawnSync|execFile|"
+    r"pug\s*\.\s*compile|ejs\s*\.\s*render|"
+    r"handlebars\s*\.\s*compile|nunjucks\s*\.\s*renderString|"
     r"readFile|readFileSync|createReadStream|sendFile|insertAdjacentHTML|"
     r"dangerouslySetInnerHTML|innerHTML|query|execute|executemany|rawQuery)\b",
     re.IGNORECASE,
@@ -112,6 +114,22 @@ _JS_PARSE_CACHE: dict[tuple[str, int, int], Future] = {}
 _JS_FILE_FINDINGS_CACHE: dict[tuple, Future] = {}
 _JS_RETURN_FLOW_CACHE: dict[tuple, tuple[str, int] | None] = {}
 _JS_PROJECT_RESULT_CACHE: dict[tuple, Future] = {}
+_PROMISIFIED_EXEC_EXPRESSION = re.compile(
+    r"\s*(?:(?:[\w$]+)\s*\.\s*)?promisify\s*\(\s*"
+    r"(?:(?:[\w$]+)\s*\.\s*)*exec\s*\)\s*"
+)
+
+
+def _promisified_exec_aliases(content: str) -> set[str]:
+    return {
+        match.group(1)
+        for match in re.finditer(
+            r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*"
+            r"(?:(?:[\w$]+)\s*\.\s*)?promisify\s*\(\s*"
+            r"(?:(?:[\w$]+)\s*\.\s*)*exec\s*\)",
+            content,
+        )
+    }
 
 
 def _file_cache_key(file_path: Path | None) -> tuple[str, int, int] | None:
@@ -283,6 +301,11 @@ def _tree_sitter_taint_findings_uncached(
     tainted: set[str] = set()
     taint_paths: dict[str, list[dict]] = {}
     aliases: dict[str, str] = {}
+    if is_js:
+        aliases.update({
+            name: "promisified_exec"
+            for name in _promisified_exec_aliases(content)
+        })
     dynamic_template_variables: set[str] = set()
     findings: dict[tuple[int, int, str], str] = {}
     source_pattern = _TREE_SITTER_SOURCES
@@ -843,6 +866,8 @@ def _tree_sitter_taint_findings_uncached(
                     alias = re.fullmatch(r"\s*(eval|Function)\s*", expression)
                     if alias:
                         aliases[variable] = alias.group(1)
+                    elif _PROMISIFIED_EXEC_EXPRESSION.fullmatch(expression):
+                        aliases[variable] = "promisified_exec"
                     else:
                         aliases.pop(variable, None)
 
@@ -937,7 +962,9 @@ def _tree_sitter_taint_findings_uncached(
                 taint_sink_issue(effective_callee)
                 if is_tainted or dynamic_template else None
             )
-            if issue is None and re.search(
+            if effective_callee == "promisified_exec" and is_tainted:
+                issue = "Command Injection Risk (Tree-sitter Taint Flow)"
+            elif issue is None and re.search(
                 r"(?:^|\.)(?:eval|Function|exec|execSync|spawnSync|"
                 r"runInNewContext|runInThisContext)$",
                 effective_callee,
@@ -1329,8 +1356,13 @@ def _cross_file_js_taint_findings_uncached(
                 result.append(candidates[0])
         return result
 
-    def sink_kind(callee: str) -> str | None:
+    def sink_kind(
+        callee: str,
+        aliases: set[str] | None = None,
+    ) -> str | None:
         normalized = "".join(callee.split())
+        if normalized in (aliases or set()):
+            return "command"
         if normalized in _JS_SSRF_SINKS:
             return "ssrf"
         if normalized in _JS_TEMPLATE_SINKS:
@@ -1406,6 +1438,11 @@ def _cross_file_js_taint_findings_uncached(
 
     if len(parsed) < 2:
         return []
+
+    promisified_aliases = {
+        path: _promisified_exec_aliases(info["content"])
+        for path, info in parsed.items()
+    }
 
     files_by_path = {
         path.resolve(): path
@@ -1620,6 +1657,20 @@ def _cross_file_js_taint_findings_uncached(
             )
         return target, local_name, function
 
+    def has_path_boundary_check(body, content_bytes: bytes) -> bool:
+        has_resolve = False
+        has_startswith = False
+        for node in nodes(body):
+            if node.type not in {"call_expression", "new_expression"}:
+                continue
+            callee = node.child_by_field_name("function")
+            if callee is None:
+                continue
+            name = node_text(callee, content_bytes).strip()
+            has_resolve |= bool(re.search(r"(?:^|\.)resolve$", name))
+            has_startswith |= bool(re.search(r"\.startsWith$", name))
+        return has_resolve and has_startswith
+
     summaries = {}
     for path, function_map in functions.items():
         content = parsed[path]["content"]
@@ -1754,10 +1805,14 @@ def _cross_file_js_taint_findings_uncached(
                     if callee_node is None or argument_node is None:
                         continue
                     callee = node_text(callee_node, content_bytes)
-                    kind = sink_kind(callee)
+                    kind = sink_kind(callee, promisified_aliases[path])
                     if kind is None and is_unsafe_xml_sink(callee, content):
                         kind = "xxe"
                     if kind is None:
+                        continue
+                    if kind == "path" and has_path_boundary_check(
+                        function["body"], content_bytes
+                    ):
                         continue
                     for argument in argument_node.named_children:
                         expression = node_text(argument, content_bytes)
@@ -2032,6 +2087,9 @@ def _cross_file_js_taint_findings_uncached(
                 if body is None:
                     continue
                 body_nodes = list(nodes(body))
+                has_validated_path = has_path_boundary_check(
+                    body, content_bytes
+                )
                 tainted_variables = {}
                 assignments = sorted(
                     (
@@ -2046,19 +2104,39 @@ def _cross_file_js_taint_findings_uncached(
                     left, right = get_assignment(assignment)
                     if left is None or right is None:
                         continue
-                    variable = node_text(left, content_bytes).strip()
-                    if not re.fullmatch(r"[A-Za-z_$][\w$]*", variable):
+                    target_vars: list[str] = []
+                    raw_left = node_text(left, content_bytes).strip()
+                    if re.fullmatch(r"[A-Za-z_$][\w$]*", raw_left):
+                        target_vars = [raw_left]
+                    elif left.type in {"object_pattern", "array_pattern"}:
+                        for item in nodes(left):
+                            if item.type == "pair_pattern":
+                                val_node = item.child_by_field_name("value")
+                                if val_node is not None and val_node.type == "identifier":
+                                    target_vars.append(node_text(val_node, content_bytes).strip())
+                            elif item.type in {"shorthand_property_identifier_pattern", "identifier"}:
+                                parent = item.parent
+                                if (
+                                    parent is not None
+                                    and parent.type == "pair_pattern"
+                                    and parent.child_by_field_name("key") == item
+                                ):
+                                    continue
+                                name = node_text(item, content_bytes).strip()
+                                if re.fullmatch(r"[A-Za-z_$][\w$]*", name):
+                                    target_vars.append(name)
+                    if not target_vars:
                         continue
                     expression = node_text(right, content_bytes)
                     if sanitizer_pattern.search(expression):
-                        tainted_variables.pop(variable, None)
+                        for var in target_vars:
+                            tainted_variables.pop(var, None)
                         continue
                     source_match = external_source_match(expression)
                     if source_match:
-                        tainted_variables[variable] = (
-                            router_path,
-                            source_location(right, expression, content_bytes),
-                        )
+                        loc = source_location(right, expression, content_bytes)
+                        for var in target_vars:
+                            tainted_variables[var] = (router_path, loc)
                         continue
                     origin = next(
                         (
@@ -2071,10 +2149,11 @@ def _cross_file_js_taint_findings_uncached(
                         ),
                         None,
                     )
-                    if origin is None:
-                        tainted_variables.pop(variable, None)
-                    else:
-                        tainted_variables[variable] = origin
+                    for var in target_vars:
+                        if origin is not None:
+                            tainted_variables[var] = origin
+                        else:
+                            tainted_variables.pop(var, None)
 
                 route_line = route_call.start_point[0] + 1
                 route_code = node_text(route_call, content_bytes)
@@ -2088,7 +2167,10 @@ def _cross_file_js_taint_findings_uncached(
                         continue
                     call_name = node_text(call_callee, content_bytes).strip()
                     arguments = list(call_arguments_node.named_children)
-                    kind = sink_kind(call_name)
+                    kind = sink_kind(
+                        call_name,
+                        promisified_aliases[router_path],
+                    )
                     candidate_sinks = []
                     if kind is not None:
                         candidate_sinks.extend(
@@ -2109,6 +2191,8 @@ def _cross_file_js_taint_findings_uncached(
                                 ))
 
                     for sink_kind_name, argument, imported_sink in candidate_sinks:
+                        if sink_kind_name == "path" and has_validated_path:
+                            continue
                         expression = node_text(argument, content_bytes)
                         if sanitizer_pattern.search(expression):
                             continue
@@ -2303,7 +2387,7 @@ def _cross_file_js_taint_findings_uncached(
             if callee_node is None or arguments_node is None:
                 continue
             callee = node_text(callee_node, content_bytes).strip()
-            kind = sink_kind(callee)
+            kind = sink_kind(callee, promisified_aliases[caller_path])
             arguments = list(arguments_node.named_children)
             if kind is not None:
                 for argument in arguments:

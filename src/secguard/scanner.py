@@ -212,21 +212,204 @@ HIGH_OVERRIDE_ISSUE_MARKERS = (
     "xxe",
     "ssti; untrusted user input",
     "zip slip",
+    "zip/tar slip",
+    "extractall",
     "open redirect (untrusted redirect target)",
     "code execution risk (untrusted vm",
+    "insecure jwt verification",
+    "aws access key id",
+    "stripe live key",
 )
+STATIC_CODE_LITERAL_CALL = re.compile(
+    r"""(?:new\s+)?(?:eval|Function|setTimeout|setInterval)\s*\(\s*"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*\)"""
+)
+
+
+def _static_javascript_eval_locations(
+    content: str,
+    ext: str,
+) -> set[tuple[int, int]]:
+    parser = _tree_sitter_parser(ext)
+    if parser is None:
+        return set()
+
+    content_bytes = content.encode("utf-8")
+    tree = parser.parse(content_bytes)
+    function_scopes = {
+        "function_declaration",
+        "function_expression",
+        "arrow_function",
+        "method_definition",
+        "generator_function_declaration",
+        "generator_function",
+    }
+
+    def walk(node):
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            yield current
+            pending.extend(reversed(current.named_children))
+
+    def scope_bindings(scope) -> dict[str, bool]:
+        declarations: dict[str, list[bool]] = {}
+        writes: dict[str, int] = {}
+        pending = [scope]
+        while pending:
+            node = pending.pop()
+            if node is not scope and node.type in function_scopes:
+                continue
+            if node.type in {"formal_parameters", "parameter"}:
+                for child in walk(node):
+                    if child.type == "identifier":
+                        declarations.setdefault(
+                            content_bytes[child.start_byte:child.end_byte].decode(
+                                "utf-8", errors="ignore"
+                            ),
+                            [],
+                        ).append(False)
+                        name = content_bytes[
+                            child.start_byte:child.end_byte
+                        ].decode("utf-8", errors="ignore")
+                        writes[name] = writes.get(name, 0) + 1
+            if node.type == "variable_declarator":
+                name_node = node.child_by_field_name("name")
+                value_node = node.child_by_field_name("value")
+                names = (
+                    [content_bytes[name_node.start_byte:name_node.end_byte].decode(
+                        "utf-8", errors="ignore"
+                    )]
+                    if name_node is not None and name_node.type == "identifier"
+                    else [
+                        content_bytes[item.start_byte:item.end_byte].decode(
+                            "utf-8", errors="ignore"
+                        )
+                        for item in walk(name_node)
+                        if item.type == "identifier"
+                    ]
+                )
+                literal_value = bool(
+                    value_node is not None
+                    and (
+                        value_node.type in {"string", "number"}
+                        or value_node.type == "template_string"
+                        and all(
+                            item.type == "string_fragment"
+                            for item in value_node.named_children
+                        )
+                    )
+                )
+                for name in names:
+                    declarations.setdefault(name, []).append(literal_value)
+                    writes[name] = writes.get(name, 0) + 1
+            elif node.type == "assignment_expression":
+                target = node.child_by_field_name("left")
+                if target is not None and target.type == "identifier":
+                    name = content_bytes[target.start_byte:target.end_byte].decode(
+                        "utf-8", errors="ignore"
+                    )
+                    writes[name] = writes.get(name, 0) + 1
+            elif node.type == "update_expression":
+                for child in node.named_children:
+                    if child.type == "identifier":
+                        name = content_bytes[child.start_byte:child.end_byte].decode(
+                            "utf-8", errors="ignore"
+                        )
+                        writes[name] = writes.get(name, 0) + 1
+            pending.extend(reversed(node.named_children))
+
+        return {
+            name: len(values) == 1 and values[0] and writes.get(name) == 1
+            for name, values in declarations.items()
+        }
+
+    def expression_is_static(node, visible_bindings: list[dict[str, bool]]) -> bool:
+        if node.type in {"string", "number"}:
+            return True
+        if node.type == "template_string":
+            return all(
+                child.type == "string_fragment"
+                for child in node.named_children
+            )
+        if node.type == "identifier":
+            name = content_bytes[node.start_byte:node.end_byte].decode(
+                "utf-8", errors="ignore"
+            )
+            for bindings in visible_bindings:
+                if name in bindings:
+                    return bindings[name]
+            return False
+        if node.type == "parenthesized_expression":
+            children = node.named_children
+            return len(children) == 1 and expression_is_static(
+                children[0], visible_bindings
+            )
+        if node.type == "binary_expression":
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            operator = next(
+                (
+                    child.type
+                    for child in node.children
+                    if child.type in {"+", "-", "*", "/", "%", "**"}
+                ),
+                "",
+            )
+            return (
+                operator == "+"
+                and left is not None
+                and right is not None
+                and expression_is_static(left, visible_bindings)
+                and expression_is_static(right, visible_bindings)
+            )
+        return False
+
+    safe_locations = set()
+    for node in walk(tree.root_node):
+        if node.type != "call_expression":
+            continue
+        callee = node.child_by_field_name("function")
+        arguments = node.child_by_field_name("arguments")
+        if (
+            callee is None
+            or content_bytes[callee.start_byte:callee.end_byte] != b"eval"
+            or arguments is None
+            or not arguments.named_children
+        ):
+            continue
+
+        scopes = []
+        ancestor = node.parent
+        while ancestor is not None:
+            if ancestor.type in function_scopes or ancestor.type == "program":
+                scopes.append(scope_bindings(ancestor))
+            ancestor = ancestor.parent
+        visible_bindings = scopes
+        if expression_is_static(
+            arguments.named_children[0],
+            visible_bindings,
+        ):
+            safe_locations.add(
+                (node.start_point[0] + 1, node.start_point[1])
+            )
+    return safe_locations
 
 
 def ensure_finding_severity(finding: dict) -> dict:
     """Assign a conservative default severity when static rules omit one."""
     severity = finding.get("severity")
+    issue = str(finding.get("issue") or "").lower()
+    if any(marker in issue for marker in HIGH_OVERRIDE_ISSUE_MARKERS):
+        if not isinstance(severity, str) or severity.upper() not in {
+            "HIGH", "CRITICAL",
+        }:
+            finding["severity"] = "HIGH"
+        return finding
     if isinstance(severity, str) and severity.strip():
         return finding
 
-    issue = str(finding.get("issue") or "").lower()
-    if any(marker in issue for marker in HIGH_OVERRIDE_ISSUE_MARKERS):
-        finding["severity"] = "HIGH"
-    elif (
+    if (
         any(marker in issue for marker in CRITICAL_ISSUE_MARKERS)
         or re.search(r"\brce\b", issue)
     ):
@@ -1543,6 +1726,11 @@ def _apply_rules(
         return
 
     content_lower = "\n".join(lines).casefold()
+    static_eval_locations = (
+        _static_javascript_eval_locations("\n".join(lines), ext)
+        if ext in JS_EXTENSIONS
+        else set()
+    )
     prepared_rules = []
     for name, pattern, exclusion in rules:
         keyword_match = (
@@ -1573,6 +1761,20 @@ def _apply_rules(
         line_lower = text.casefold()
         for name, pat, excl, keyword in prepared_rules:
             if keyword and keyword not in line_lower:
+                continue
+            if name == "Code Execution Risk (eval / Function / string setTimeout)":
+                matches = [
+                    match for match in pat.finditer(text)
+                    if not STATIC_CODE_LITERAL_CALL.match(text, match.start())
+                    and (lineno, match.start()) not in static_eval_locations
+                ]
+                if not matches or (excl and excl.search(text)):
+                    continue
+                if minified_line:
+                    for match in matches:
+                        line_issues[(lineno, match.start(), name)] = name
+                else:
+                    line_issues[lineno] = name
                 continue
             matches = list(pat.finditer(text)) if minified_line else []
             if minified_line:
@@ -1622,7 +1824,12 @@ def _scan_javascript_into(
     lines: list[str],
     line_issues: dict[int, str],
     suppress_secrets: bool = False,
+    ext: str = ".js",
 ) -> None:
+    static_eval_locations = _static_javascript_eval_locations(
+        "\n".join(lines),
+        ext,
+    )
     for idx, line in enumerate(lines):
         lineno = idx + 1
         stripped = line.strip()
@@ -1643,6 +1850,14 @@ def _scan_javascript_into(
 
         for rule_name, pattern in JS_PATTERNS.items():
             for match in pattern.finditer(text):
+                if (
+                    rule_name == "Code Execution Risk (eval / Function / string setTimeout)"
+                    and (
+                        STATIC_CODE_LITERAL_CALL.match(text, match.start())
+                        or (lineno, match.start()) in static_eval_locations
+                    )
+                ):
+                    continue
                 if rule_name == "Hardcoded Secret / API Key" and (
                     suppress_secrets
                     or _is_placeholder(match.group(2))
@@ -1866,6 +2081,7 @@ def _scan_text_content(
             lines,
             line_issues,
             suppress_secrets=example_secret_context,
+            ext=ext,
         )
         _apply_javascript_extended_rules(content, line_issues)
         _remove_sanitized_javascript_xss_findings(content, line_issues)

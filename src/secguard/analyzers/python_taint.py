@@ -4,6 +4,7 @@ import ast
 import math
 import re
 import string
+from collections import Counter
 from pathlib import Path
 
 SQL_KEYWORDS = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\b", re.IGNORECASE)
@@ -119,6 +120,62 @@ def _is_static_quoted_command_expression(node: ast.AST) -> bool:
     return False
 
 
+def _scope_written_names(
+    scope: ast.Module | ast.FunctionDef | ast.AsyncFunctionDef,
+) -> Counter[str]:
+    writes: Counter[str] = Counter()
+    pending = list(scope.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            writes[node.id] += 1
+        pending.extend(ast.iter_child_nodes(node))
+
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        writes.update(
+            argument.arg
+            for argument in [
+                *scope.args.posonlyargs,
+                *scope.args.args,
+                *scope.args.kwonlyargs,
+            ]
+        )
+    return writes
+
+
+def _immutable_string_names(
+    scope: ast.Module | ast.FunctionDef | ast.AsyncFunctionDef,
+) -> set[str]:
+    writes = _scope_written_names(scope)
+    literal_assignments: set[str] = set()
+    pending = list(scope.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(
+            node,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            continue
+        if (
+            isinstance(node, (ast.Assign, ast.AnnAssign))
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                literal_assignments.update(_ast_assigned_names(target))
+        pending.extend(ast.iter_child_nodes(node))
+    return {
+        name for name in literal_assignments
+        if writes[name] == 1
+    }
+
+
 def _resolve_ast_name(node: ast.AST) -> str:
     try:
         return ast.unparse(node)
@@ -220,6 +277,8 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         self.template_vars: set[str] = set()
         self.static_values: dict[str, object] = {}
         self.module_static_values: dict[str, object] = {}
+        self.immutable_string_names: set[str] = set()
+        self.module_immutable_string_names: set[str] = set()
         self.module_session_clients: dict[str, str] = {}
         self.dict_tainted_values: dict[str, dict[object, set[tuple[int, str]]]] = {}
         self.module_dict_tainted_values: dict[
@@ -1106,6 +1165,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         old_tainted_paths = self.tainted_paths
         old_validated_paths = self.validated_paths
         old_static_values = self.static_values
+        old_immutable_string_names = self.immutable_string_names
         old_dict_tainted_values = self.dict_tainted_values
         old_session_clients = self.session_clients
         old_request_parameter_names = self.request_parameter_names
@@ -1134,6 +1194,10 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             name: value.copy() if isinstance(value, dict) else value
             for name, value in self.module_static_values.items()
         }
+        local_writes = _scope_written_names(node)
+        self.immutable_string_names = (
+            self.module_immutable_string_names - set(local_writes)
+        ) | _immutable_string_names(node)
         self.dict_tainted_values = {
             name: {key: set(taints) for key, taints in values.items()}
             for name, values in self.module_dict_tainted_values.items()
@@ -1235,6 +1299,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             self.tainted_paths = old_tainted_paths
             self.validated_paths = old_validated_paths
             self.static_values = old_static_values
+            self.immutable_string_names = old_immutable_string_names
             self.dict_tainted_values = old_dict_tainted_values
             self.session_clients = old_session_clients
             self.request_parameter_names = old_request_parameter_names
@@ -1300,6 +1365,11 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
         self._visit_function_scope(node)
+
+    def visit_Module(self, node: ast.Module):
+        self.module_immutable_string_names = _immutable_string_names(node)
+        self.immutable_string_names = set(self.module_immutable_string_names)
+        self.generic_visit(node)
 
     def _add_sql_finding(self, lineno: int, msg: str):
         if lineno not in self.sql_reported_lines:
@@ -1571,11 +1641,19 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             for child in ast.walk(node)
         )
 
-    @staticmethod
-    def _is_constant_string(node: ast.AST | None) -> bool:
+    def _is_constant_string(self, node: ast.AST | None) -> bool:
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, str)
+        if isinstance(node, ast.Name):
+            return (
+                node.id in self.immutable_string_names
+                and isinstance(self.static_values.get(node.id), str)
+            )
         return (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
+            isinstance(node, ast.BinOp)
+            and isinstance(node.op, ast.Add)
+            and self._is_constant_string(node.left)
+            and self._is_constant_string(node.right)
         )
 
     def _contains_sql(self, node: ast.AST) -> bool:
@@ -2363,13 +2441,20 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         if func_name == "ssl._create_unverified_context":
             self.ast_findings.append((node.lineno, "SSL/TLS Certificate Verification Disabled (_create_unverified_context)"))
 
-        if func_name == "jwt.decode":
+        if func_name in {"jwt.decode", "pyjwt.decode"} or func_name.endswith(".jwt.decode"):
             for kw in node.keywords:
-                if kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False:
-                    self.ast_findings.append((node.lineno, "Insecure JWT Verification (verify=False)"))
+                if (
+                    kw.arg in {"verify", "verify_signature"}
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value is False
+                ):
+                    self.ast_findings.append((
+                        node.lineno,
+                        "Insecure JWT Verification (verify_signature=False)",
+                    ))
                 if kw.arg == "options" and isinstance(kw.value, ast.Dict):
                     for k, v in zip(kw.value.keys, kw.value.values):
-                        if (isinstance(k, ast.Constant) and k.value == "verify_signature"
+                        if (isinstance(k, ast.Constant) and k.value in {"verify_signature", "verify"}
                                 and isinstance(v, ast.Constant) and v.value is False):
                             self.ast_findings.append((node.lineno, "Insecure JWT Verification (verify_signature=False)"))
 
@@ -2812,6 +2897,19 @@ def _project_sanitizer_sinks(node: ast.AST | None) -> set[str]:
     return set()
 
 
+def _function_has_path_boundary_check(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> bool:
+    has_resolve = False
+    has_startswith = False
+    for node in ast.walk(function):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        has_resolve |= node.func.attr == "resolve"
+        has_startswith |= node.func.attr == "startswith"
+    return has_resolve and has_startswith
+
+
 def _project_sanitized_for_sink(node: ast.AST | None, sink: str) -> bool:
     return sink in _project_sanitizer_sinks(node)
 
@@ -2870,6 +2968,14 @@ def _framework_route_parameters(
         names.update(
             re.findall(r"\{([A-Za-z_]\w*)(?::[^{}]+)?\}", path)
         )
+    if any(isinstance(p, str) and p.startswith("/") for p in path_values):
+        for argument in [
+            *function.args.posonlyargs,
+            *function.args.args,
+            *function.args.kwonlyargs,
+        ]:
+            if not _is_framework_injected_parameter(argument):
+                names.add(argument.arg)
     return names
 
 
@@ -2963,12 +3069,34 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
     elif lowered.startswith("subprocess."):
         sink = "command"
         indexes = [0]
-    elif lowered in {"open", "io.open"} or lowered.endswith(".open"):
+    elif lowered in {"open", "io.open", "os.open"}:
+        sink = "path"
+        indexes = [0]
+    elif lowered.endswith(".open"):
+        sink = "path"
+        indexes = []
+    elif lowered.endswith((
+        ".read_text", ".read_bytes", ".write_text", ".write_bytes",
+        ".read", ".write", ".read_text_async",
+    )):
+        sink = "path"
+        indexes = []
+    elif lowered in {
+        "send_file",
+        "flask.send_file",
+        "werkzeug.utils.send_file",
+        "fileresponse",
+        "starlette.responses.fileresponse",
+        "fastapi.responses.fileresponse",
+    } or lowered.endswith(".fileresponse"):
         sink = "path"
         indexes = [0]
     elif lowered.startswith(("requests.", "httpx.", "aiohttp.")):
         sink = "ssrf"
         indexes = [1 if lowered.endswith(".request") else 0]
+    elif lowered == "urllib.request.urlopen":
+        sink = "ssrf"
+        indexes = [0]
     elif lowered in {"eval", "exec", "builtins.eval", "builtins.exec"}:
         sink = "code"
         indexes = [0]
@@ -2995,6 +3123,9 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
         return "", []
 
     arguments = [call.args[index] for index in indexes if index < len(call.args)]
+    if sink == "path" and isinstance(call.func, ast.Attribute):
+        if not indexes:
+            arguments.insert(0, call.func.value)
     if not arguments:
         if sink == "orm" and lowered.endswith((".filter", ".exclude")):
             return sink, [
@@ -3004,7 +3135,7 @@ def _sink_arguments(call: ast.Call, resolved_name: str) -> tuple[str, list[ast.A
         keyword_names = {
             "sql": {"sql", "query"},
             "command": {"args", "cmd", "command"},
-            "path": {"file"},
+            "path": {"file", "file_path", "filename", "path", "path_or_file"},
             "ssrf": {"url"},
             "code": {"source", "expression"},
             "redirect": {"location"},
@@ -3185,19 +3316,18 @@ def _cross_file_python_findings(
     def resolve_imported_module(path: Path, module: str) -> Path | None:
         if not module:
             return None
-        if "." not in module:
-            directory = path.parent
-            while directory == root or root in directory.parents:
-                module_path = Path(*module.split("."))
-                for candidate in (
-                    directory / module_path.with_suffix(".py"),
-                    directory / module_path / "__init__.py",
-                ):
-                    if candidate in parsed:
-                        return candidate
-                if directory == root:
-                    break
-                directory = directory.parent
+        directory = path.parent
+        module_path = Path(*module.split("."))
+        while directory == root or root in directory.parents:
+            for candidate in (
+                directory / module_path.with_suffix(".py"),
+                directory / module_path / "__init__.py",
+            ):
+                if candidate in parsed:
+                    return candidate
+            if directory == root:
+                break
+            directory = directory.parent
         return module_paths.get(module)
 
     function_nodes = {
@@ -3332,6 +3462,8 @@ def _cross_file_python_findings(
                 sink, args = _sink_arguments(call, name)
                 if not sink:
                     continue
+                if sink == "path" and _function_has_path_boundary_check(function):
+                    continue
                 args = [
                     argument
                     for argument in args
@@ -3375,6 +3507,8 @@ def _cross_file_python_findings(
                 for callee_summary in summaries.get(callee_key, []):
                     parameter, sink, sink_path, sink_line, sink_code, chain = callee_summary
                     if caller_key in chain or len(chain) >= max_depth:
+                        continue
+                    if sink == "path" and _function_has_path_boundary_check(function):
                         continue
                     argument = _call_argument_for_parameter(
                         call,
@@ -3483,6 +3617,8 @@ def _cross_file_python_findings(
                 except (AttributeError, ValueError):
                     call_code = ast.unparse(call)
                 for parameter, sink, sink_path, sink_line, sink_code, sink_chain in target_sinks:
+                    if sink == "path" and _function_has_path_boundary_check(function):
+                        continue
                     argument = _call_argument_for_parameter(call, target_node, parameter)
                     if _project_sanitized_for_sink(argument, sink) or (
                         isinstance(argument, ast.Name)
@@ -3513,6 +3649,9 @@ def _cross_file_python_findings(
                         "command": "Command Injection Risk",
                         "path": "Potential Path Traversal",
                         "ssrf": "Potential SSRF",
+                        "ssti": "Potential SSTI",
+                        "xxe": "XXE Risk",
+                        "deserialization": "Insecure Deserialization Risk",
                         "code": "Dangerous Code Execution Risk",
                         "redirect": "Potential Open Redirect",
                     }
@@ -3632,7 +3771,7 @@ def _cross_file_python_findings(
                         "line": sink_line,
                         "is_binary": False,
                         "issue": (
-                            f"{issue_names[sink]} (Cross-File Data Flow: "
+                            f"{issue_names.get(sink, f"Potential {sink.upper()} Risk")} (Cross-File Data Flow: "
                             f"{' -> '.join(chain_files)})"
                         ),
                         "code": sink_flow_code[:500],
