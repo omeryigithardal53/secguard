@@ -1,6 +1,11 @@
+import json
 from pathlib import Path
 
-from secguard.scanner import scan_directory
+import pytest
+from typer.testing import CliRunner
+
+from secguard import cli
+from secguard.scanner import ensure_finding_severity, scan_directory
 
 
 def _write_project(tmp_path: Path, files: dict[str, str]) -> Path:
@@ -121,3 +126,114 @@ def test_cross_file_js_constant_or_non_tainted_no_false_positive(tmp_path: Path)
     findings = scan_directory(str(project))
     cf = _cross_file_findings(findings)
     assert cf == [], f"Expected no cross-file false positives, got: {cf}"
+
+
+def test_no_ai_cross_file_command_injection_survives_min_severity_and_has_stable_sarif_id(
+    tmp_path: Path,
+):
+    (tmp_path / ".secguard.yml").write_text(
+        "min_severity: MEDIUM\nno_ai: true\n",
+        encoding="utf-8",
+    )
+    _write_project(
+        tmp_path,
+        {
+            "reporter.js": (
+                "export function readUserCmd(req) {\n"
+                "  return req.body.command;\n"
+                "}\n"
+            ),
+            "server.js": (
+                "const { exec } = require('child_process');\n"
+                "const { readUserCmd } = require('./reporter');\n"
+                "\n"
+                "function handler(req) {\n"
+                "  const command = readUserCmd(req);\n"
+                "  exec(command);\n"
+                "}\n"
+            ),
+        },
+    )
+
+    sarif_result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            str(tmp_path),
+            "--format",
+            "sarif",
+            "--no-deps",
+            "--no-cache",
+        ],
+    )
+
+    assert sarif_result.exit_code == 0, sarif_result.output
+    sarif = json.loads(sarif_result.stdout)
+    run = sarif["runs"][0]
+    findings = [
+        finding for finding in run["results"]
+        if "Command Injection" in finding["message"]["text"]
+    ]
+    assert findings, sarif
+    finding = findings[0]
+    assert finding["properties"]["ai_verified"] is False
+    assert finding["codeFlows"][0]["threadFlows"][0]["locations"]
+    assert finding["ruleId"] == "command-injection-risk"
+    assert "server.js" not in finding["ruleId"]
+    assert "reporter.js" not in finding["ruleId"]
+
+    json_result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            str(tmp_path),
+            "--format",
+            "json",
+            "--no-deps",
+            "--no-cache",
+        ],
+    )
+    assert json_result.exit_code == 0, json_result.output
+    json_findings = json.loads(json_result.stdout)["findings"]
+    command_finding = next(
+        item for item in json_findings
+        if "Command Injection" in item["title"]
+    )
+    assert command_finding["severity"] == "CRITICAL"
+    assert command_finding["ai_verified"] is False
+    assert command_finding["code_flow"]
+
+
+@pytest.mark.parametrize(
+    ("issue", "severity"),
+    [
+        ("SQL Injection Risk", "CRITICAL"),
+        ("Command Injection Risk", "CRITICAL"),
+        ("Dangerous Code / Command Execution", "CRITICAL"),
+        ("Remote Code Execution (RCE)", "CRITICAL"),
+        ("Server-Side Template Injection (SSTI)", "CRITICAL"),
+        ("Unsafe Pickle Deserialization", "CRITICAL"),
+        ("Cross-Site Scripting (XSS)", "HIGH"),
+        ("Path Traversal", "HIGH"),
+        ("Format String Risk", "HIGH"),
+        ("Terraform Unrestricted Ingress", "HIGH"),
+        ("Hardcoded Secret", "HIGH"),
+        ("Buffer Overflow Risk", "MEDIUM"),
+        ("Other Static Rule", "MEDIUM"),
+    ],
+)
+def test_missing_static_severity_is_inferred_from_issue(issue: str, severity: str):
+    finding = {"issue": issue}
+
+    assert ensure_finding_severity(finding)["severity"] == severity
+
+
+def test_blank_severity_is_inferred_but_existing_severity_is_preserved():
+    assert ensure_finding_severity({
+        "issue": "Command Injection Risk",
+        "severity": "",
+    })["severity"] == "CRITICAL"
+    assert ensure_finding_severity({
+        "issue": "Command Injection Risk",
+        "severity": "LOW",
+    })["severity"] == "LOW"

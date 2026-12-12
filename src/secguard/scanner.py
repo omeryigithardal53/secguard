@@ -170,6 +170,46 @@ IGNORED_NON_CODE = {
 
 MAX_TEXT_BYTES = 20 * 1024 * 1024
 DEFAULT_MAX_FILE_SIZE = 1_048_576
+CRITICAL_ISSUE_MARKERS = (
+    "sql injection",
+    "command injection",
+    "command execution",
+    "code execution",
+    "remote code execution",
+    "server-side template injection",
+    "ssti",
+    "pickle",
+    "unsafe deserialization",
+)
+HIGH_ISSUE_MARKERS = (
+    "cross-site scripting",
+    "xss",
+    "path traversal",
+    "format string",
+    "hardcoded secret",
+    "hard-coded secret",
+    "unrestricted ingress",
+    "unrestricted inbound",
+)
+
+
+def ensure_finding_severity(finding: dict) -> dict:
+    """Assign a conservative default severity when static rules omit one."""
+    severity = finding.get("severity")
+    if isinstance(severity, str) and severity.strip():
+        return finding
+
+    issue = str(finding.get("issue") or "").lower()
+    if (
+        any(marker in issue for marker in CRITICAL_ISSUE_MARKERS)
+        or re.search(r"\brce\b", issue)
+    ):
+        finding["severity"] = "CRITICAL"
+    elif any(marker in issue for marker in HIGH_ISSUE_MARKERS):
+        finding["severity"] = "HIGH"
+    else:
+        finding["severity"] = "MEDIUM"
+    return finding
 MINIFIED_SAMPLE_BYTES = 8 * 1024
 MINIFIED_FILENAME_SUFFIXES = (
     ".min.js",
@@ -2031,6 +2071,7 @@ def scan_directory(
     baseline_fingerprints: set[str] | None = None,
     max_file_size: int = DEFAULT_MAX_FILE_SIZE,
     workers: int = min(8, os.cpu_count() or 4),
+    project_config: ProjectConfig | None = None,
 ) -> list[dict]:
     """Scan text, code, binary, and APK files in a directory and return suspicious findings.
 
@@ -2052,7 +2093,8 @@ def scan_directory(
 
     root = Path(target_path).resolve()
     project_root = root if root.is_dir() else root.parent
-    project_config = ProjectConfig.load(project_root)
+    if project_config is None:
+        project_config = ProjectConfig.load(project_root)
 
     with SCAN_STATS_LOCK:
         SCAN_STATS.clear()
@@ -2196,6 +2238,8 @@ def scan_directory(
                         "suppressed_findings",
                         sum(bool(item.get("suppressed")) for item in cached_findings),
                     )
+            for finding in cached_findings:
+                ensure_finding_severity(finding)
             return filter_baseline(cached_findings)
 
     scan_parameters = inspect.signature(_scan_single_file).parameters.values()
@@ -2351,6 +2395,8 @@ def scan_directory(
         ),
     )
     unfiltered_findings = _deduplicate_findings(unfiltered_findings)
+    for finding in unfiltered_findings:
+        ensure_finding_severity(finding)
     suppressed_count = _mark_suppressed_findings(
         unfiltered_findings,
         max_text_bytes=MAX_TEXT_BYTES,

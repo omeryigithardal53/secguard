@@ -1,7 +1,8 @@
+import pytest
 from typer.testing import CliRunner
 
 from secguard import cli
-from secguard.config import BaselineManager
+from secguard.config import BaselineManager, ProjectConfig
 from secguard.scanner import scan_directory
 
 
@@ -155,3 +156,139 @@ custom_rules:
     assert len(custom) == 1
     assert custom[0]["issue"] == "Project Policy Marker"
     assert custom[0]["severity"] == "HIGH"
+
+
+def test_yaml_project_config_supports_all_scan_options_and_yaml_extension(tmp_path):
+    (tmp_path / ".secguard.yaml").write_text(
+        "max_file_size: 2048\n"
+        "workers: 3\n"
+        "exclude_paths:\n"
+        "  - 'generated/**'\n"
+        "min_severity: medium\n"
+        "no_ai: true\n",
+        encoding="utf-8",
+    )
+
+    config = ProjectConfig.load(tmp_path)
+
+    assert config.max_file_size == 2048
+    assert config.workers == 3
+    assert config.exclude_paths == ["generated/**"]
+    assert config.min_severity == "MEDIUM"
+    assert config.no_ai is True
+
+
+def test_cli_options_override_project_config_values(tmp_path, monkeypatch):
+    (tmp_path / ".secguard.yml").write_text(
+        "max_file_size: 900\n"
+        "workers: 4\n"
+        "min_severity: CRITICAL\n"
+        "no_ai: true\n",
+        encoding="utf-8",
+    )
+    seen = {}
+
+    def fake_scan(_target, **options):
+        seen.update(options)
+        return [{
+            "file": "sample.py",
+            "line": 1,
+            "issue": "Command Injection Risk",
+            "severity": "HIGH",
+            "code": "os.system(user_input)",
+            "explanation": "Untrusted input reaches a command execution sink.",
+        }]
+
+    analyzed = []
+    monkeypatch.setattr(cli, "scan_directory", fake_scan)
+    monkeypatch.setattr(cli, "scan_dependencies", lambda _target: [])
+    monkeypatch.setattr(cli, "load_config", lambda: {
+        "provider": "test",
+        "model": "offline",
+    })
+    monkeypatch.setattr(
+        cli,
+        "analyze_findings",
+        lambda findings, **_kwargs: (
+            analyzed.extend(findings)
+            or [{"is_vulnerable": False, "severity": "LOW"} for _ in findings]
+        ),
+    )
+
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            str(tmp_path),
+            "--ai",
+            "--no-deps",
+            "--max-file-size",
+            "44",
+            "--workers",
+            "2",
+            "--min-severity",
+            "MEDIUM",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["max_file_size"] == 44
+    assert seen["workers"] == 2
+    assert seen["project_config"].no_ai is True
+    assert len(analyzed) == 1
+
+
+def test_cli_config_option_uses_the_supplied_file(tmp_path, monkeypatch):
+    (tmp_path / ".secguard.yml").write_text(
+        "max_file_size: 100\n",
+        encoding="utf-8",
+    )
+    external_config = tmp_path / "custom.yml"
+    external_config.write_text(
+        "max_file_size: 17\nworkers: 3\n",
+        encoding="utf-8",
+    )
+    seen = {}
+
+    def fake_scan(_target, **options):
+        seen.update(options)
+        return []
+
+    monkeypatch.setattr(cli, "scan_directory", fake_scan)
+    monkeypatch.setattr(cli, "scan_dependencies", lambda _target: [])
+
+    result = CliRunner().invoke(
+        cli.app,
+        [
+            "scan",
+            str(tmp_path),
+            "--config",
+            str(external_config),
+            "--no-ai",
+            "--no-deps",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert seen["max_file_size"] == 17
+    assert seen["workers"] == 3
+
+
+@pytest.mark.parametrize(
+    ("config_text", "error_text"),
+    [
+        ("workers: [\n", "Could not parse project configuration"),
+        ("workers: many\n", "'workers' must be an integer"),
+        ('no_ai: "yes"\n', "'no_ai' must be a boolean"),
+    ],
+)
+def test_cli_reports_invalid_project_yaml(tmp_path, config_text, error_text):
+    (tmp_path / ".secguard.yml").write_text(config_text, encoding="utf-8")
+
+    result = CliRunner().invoke(
+        cli.app,
+        ["scan", str(tmp_path), "--no-ai", "--no-deps"],
+    )
+
+    assert result.exit_code == 1
+    assert error_text in result.output

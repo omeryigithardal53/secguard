@@ -87,13 +87,18 @@ secguard fix path/to/file.py --apply --verify-tests
 
 `--diff` ve `.pre-commit-hooks.yaml` entegrasyonu, ön kontrolde yalnızca değişen Git satırlarını AI ve bağımlılık taramasını çalıştırmadan inceleyebilir.
 
-## Proje yapılandırması
+## Project configuration
 
-Proje kökündeki `.secguard.yml` dosyasıyla tarama davranışını özelleştirin:
+Customize scan behavior with `.secguard.yml` or `.secguard.yaml` in the target
+directory. A different file can be selected with `--config path/to/config.yml`:
 
 ```yaml
+max_file_size: 1048576
+workers: 4
 exclude_paths:
   - "vendor/**"
+min_severity: MEDIUM
+no_ai: false
 custom_sanitizers:
   - clean_input
 custom_rules:
@@ -103,9 +108,14 @@ custom_rules:
     severity: HIGH
 ```
 
-- `exclude_paths`: Taramadan çıkarılacak yollar veya glob desenleri.
-- `custom_sanitizers`: Projede güvenli kabul edilen sanitizer fonksiyon adları.
-- `custom_rules`: `id`, düzenli ifade `pattern`, bulgu adı `issue` ve `severity` alanlarını içeren kurallar.
+- CLI options override project settings, which override built-in defaults.
+- `max_file_size`: Maximum source file size in bytes; use `0` to disable the limit.
+- `workers`: Number of parallel file-scanning workers.
+- `exclude_paths`: Additional paths or glob patterns to skip.
+- `min_severity`: Minimum reported finding severity: `LOW`, `MEDIUM`, `HIGH`, or `CRITICAL`.
+- `no_ai`: Set to `true` to disable AI verification by default.
+- `custom_sanitizers`: Sanitizer function names considered safe in this project.
+- `custom_rules`: Rules with an `id`, regular-expression `pattern`, finding `issue`, and `severity`.
 
 ## AI triyajı ve otomatik düzeltme
 

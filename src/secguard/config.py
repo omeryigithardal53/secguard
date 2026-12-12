@@ -1,4 +1,3 @@
-import ast
 import fnmatch
 import hashlib
 import json
@@ -7,71 +6,11 @@ import re
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 import httpx
+import yaml
 
 CONFIG_DIR = Path.home() / ".secguard"
 CONFIG_FILE = CONFIG_DIR / "config.json"
-
-
-def _yaml_scalar(value: str) -> Any:
-    value = value.strip()
-    if not value:
-        return None
-    if value.lower() in {"true", "false"}:
-        return value.lower() == "true"
-    if value.lower() in {"null", "~"}:
-        return None
-    try:
-        return json.loads(value)
-    except (json.JSONDecodeError, TypeError):
-        try:
-            return ast.literal_eval(value)
-        except (ValueError, SyntaxError):
-            return value.strip("\"'")
-
-
-def _parse_simple_yaml(text: str) -> dict:
-    """Parse the scalar, list, and list-of-mapping YAML used by project config."""
-    result: dict[str, Any] = {}
-    section: str | None = None
-    current_item: dict | None = None
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip()
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        content = line.strip()
-        if indent == 0:
-            if ":" not in content:
-                raise ValueError(f"Invalid YAML configuration line: {raw_line}")
-            key, raw_value = content.split(":", 1)
-            section = key.strip()
-            value = raw_value.strip()
-            if value:
-                result[section] = _yaml_scalar(value)
-                section = None
-            else:
-                result[section] = []
-                current_item = None
-            continue
-        if section is None:
-            raise ValueError(f"Invalid YAML configuration line: {raw_line}")
-        if content.startswith("- "):
-            item_text = content[2:].strip()
-            if ":" in item_text:
-                key, raw_value = item_text.split(":", 1)
-                current_item = {key.strip(): _yaml_scalar(raw_value)}
-                result[section].append(current_item)
-            else:
-                current_item = None
-                result[section].append(_yaml_scalar(item_text))
-        elif ":" in content and current_item is not None:
-            key, raw_value = content.split(":", 1)
-            current_item[key.strip()] = _yaml_scalar(raw_value)
-        else:
-            raise ValueError(f"Invalid YAML configuration line: {raw_line}")
-    return result
 
 
 @dataclass
@@ -82,32 +21,50 @@ class ProjectConfig:
     custom_sanitizers: list[str] = field(default_factory=list)
     custom_rules: list[dict] = field(default_factory=list)
     fail_on: str | None = None
+    max_file_size: int | None = None
+    workers: int | None = None
+    min_severity: str | None = None
+    no_ai: bool | None = None
 
     @classmethod
-    def load(cls, root: str | Path) -> "ProjectConfig":
+    def load(
+        cls,
+        root: str | Path,
+        config_path: str | Path | None = None,
+    ) -> "ProjectConfig":
         root = Path(root)
-        yaml_path = root / ".secguard.yml"
-        json_path = root / ".secguard.json"
-        config_path = yaml_path if yaml_path.is_file() else json_path
-        if not config_path.is_file():
+        if config_path is not None:
+            path = Path(config_path)
+        else:
+            candidates = (
+                root / ".secguard.yml",
+                root / ".secguard.yaml",
+                root / ".secguard.json",
+            )
+            path = next((candidate for candidate in candidates if candidate.is_file()), None)
+        if path is None:
             return cls()
+        if not path.is_file():
+            raise ValueError(f"Project configuration file '{path}' does not exist.")
         try:
-            text = config_path.read_text(encoding="utf-8")
-            data = _parse_simple_yaml(text) if config_path == yaml_path else json.loads(text)
-        except (OSError, json.JSONDecodeError, ValueError) as error:
-            raise ValueError(f"Could not parse project configuration '{config_path}': {error}") from error
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
+        except (OSError, json.JSONDecodeError, yaml.YAMLError, ValueError) as error:
+            raise ValueError(f"Could not parse project configuration '{path}': {error}") from error
+        if data is None:
+            data = {}
         if not isinstance(data, dict):
-            raise ValueError(f"Project configuration '{config_path}' must contain an object.")
+            raise ValueError(f"Project configuration '{path}' must contain an object.")
         values = {}
         for key in ("exclude_paths", "custom_sanitizers", "custom_rules"):
             value = data.get(key, [])
             if not isinstance(value, list):
-                raise ValueError(f"Project configuration '{config_path}': '{key}' must be a list.")
+                raise ValueError(f"Project configuration '{path}': '{key}' must be a list.")
             values[key] = value
         if not all(isinstance(item, str) for item in values["exclude_paths"]):
-            raise ValueError("'exclude_paths' entries must be strings.")
+            raise ValueError(f"Project configuration '{path}': 'exclude_paths' entries must be strings.")
         if not all(isinstance(item, str) for item in values["custom_sanitizers"]):
-            raise ValueError("'custom_sanitizers' entries must be strings.")
+            raise ValueError(f"Project configuration '{path}': 'custom_sanitizers' entries must be strings.")
         for rule in values["custom_rules"]:
             if not isinstance(rule, dict) or not all(
                 isinstance(rule.get(key), str) and rule[key]
@@ -120,8 +77,45 @@ class ProjectConfig:
                 raise ValueError(f"Invalid custom rule pattern '{rule['id']}': {error}") from error
         fail_on = data.get("fail_on")
         if fail_on is not None and not isinstance(fail_on, str):
-            raise ValueError("'fail_on' must be a string or null.")
-        return cls(**values, fail_on=fail_on)
+            raise ValueError(f"Project configuration '{path}': 'fail_on' must be a string or null.")
+
+        max_file_size = data.get("max_file_size")
+        if max_file_size is not None and (
+            not isinstance(max_file_size, int) or isinstance(max_file_size, bool)
+            or max_file_size < 0
+        ):
+            raise ValueError(
+                f"Project configuration '{path}': 'max_file_size' must be an integer of zero or greater."
+            )
+        workers = data.get("workers")
+        if workers is not None and (
+            not isinstance(workers, int) or isinstance(workers, bool) or workers < 1
+        ):
+            raise ValueError(
+                f"Project configuration '{path}': 'workers' must be an integer of at least 1."
+            )
+        min_severity = data.get("min_severity")
+        if min_severity is not None:
+            if not isinstance(min_severity, str) or min_severity.upper() not in {
+                "LOW", "MEDIUM", "HIGH", "CRITICAL",
+            }:
+                raise ValueError(
+                    f"Project configuration '{path}': 'min_severity' must be LOW, MEDIUM, HIGH, or CRITICAL."
+                )
+            min_severity = min_severity.upper()
+        no_ai = data.get("no_ai")
+        if no_ai is not None and not isinstance(no_ai, bool):
+            raise ValueError(
+                f"Project configuration '{path}': 'no_ai' must be a boolean."
+            )
+        return cls(
+            **values,
+            fail_on=fail_on,
+            max_file_size=max_file_size,
+            workers=workers,
+            min_severity=min_severity,
+            no_ai=no_ai,
+        )
 
     def excludes(self, relative_path: str) -> bool:
         normalized = relative_path.replace("\\", "/")

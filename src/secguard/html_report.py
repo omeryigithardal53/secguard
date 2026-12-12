@@ -97,6 +97,17 @@ def render_html_report(
             if triage not in (None, "")
             else ""
         )
+        ai_verified_html = (
+            "<p><strong>AI verified:</strong> "
+            f"{'Yes' if finding['ai_verified'] else 'No'}</p>"
+            if "ai_verified" in finding
+            else ""
+        )
+        call_chain_html = (
+            f"<p><strong>Call chain:</strong> {_escape(finding['call_chain'])}</p>"
+            if finding.get("call_chain")
+            else ""
+        )
         explanation = finding.get("explanation", "")
         explanation_html = (
             f"<p><strong>Açıklama:</strong> {_escape(explanation)}</p>"
@@ -113,7 +124,8 @@ def render_html_report(
             f"{_escape(finding.get('line', '?'))}</p>"
             f"<p><strong>Ciddiyet:</strong> {severity_attr}</p>"
             f'<h3>Kod bağlamı</h3><pre><code>{_escape(code)}</code></pre>'
-            f"{flow_html}{triage_html}{explanation_html}{patch_html}</article>"
+            f"{flow_html}{call_chain_html}{ai_verified_html}"
+            f"{triage_html}{explanation_html}{patch_html}</article>"
         )
 
     empty_state = (

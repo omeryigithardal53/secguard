@@ -19,6 +19,7 @@ from secguard.scanner import (
     normalize_cwe_id,
     scan_directory,
     scan_git_history,
+    ensure_finding_severity,
 )
 from secguard.patcher import apply_patches, preview_patches
 from secguard.config import (
@@ -392,13 +393,13 @@ app.command("setup", hidden=True)(config)
 def scan(
     ctx: typer.Context,
     target: str = typer.Argument(".", help="File or directory to scan."),
-    ai: bool = typer.Option(True, "--ai/--no-ai", help="Enable or disable AI verification."),
+    ai: Optional[bool] = typer.Option(None, "--ai/--no-ai", help="Enable or disable AI verification."),
     fix: bool = typer.Option(False, "--fix", help="Automatically fix detected vulnerabilities in files."),
     local: bool = typer.Option(False, "--local", help="Use local Ollama for analysis."),
     report_format: str = typer.Option(
         "table",
         "--format",
-        help="Rapor biçimi: table, json, sarif, text, md veya html.",
+        help="Report format: table, json, sarif, text, md, or html.",
     ),
     output: Path | None = typer.Option(
         None,
@@ -417,16 +418,26 @@ def scan(
         help="Disable reading and writing the local .secguard-cache.json cache.",
     ),
     max_file_size: int = typer.Option(
-        DEFAULT_MAX_FILE_SIZE,
+        None,
         "--max-file-size",
         min=0,
         help="Skip files larger than this many bytes; use 0 to disable this limit.",
     ),
     workers: int = typer.Option(
-        min(8, os.cpu_count() or 4),
+        None,
         "--workers",
         min=1,
         help="Number of worker threads used for file scanning.",
+    ),
+    config: Optional[Path] = typer.Option(
+        None,
+        "--config",
+        help="Path to a project YAML configuration file.",
+    ),
+    min_severity: Optional[str] = typer.Option(
+        None,
+        "--min-severity",
+        help="Only report findings at or above LOW, MEDIUM, HIGH, or CRITICAL.",
     ),
     diff: Optional[str] = typer.Option(None, "--diff", help="Scan only changed Git files and lines; optionally provide a base ref (default: HEAD)."),
     history: bool = typer.Option(
@@ -483,16 +494,43 @@ def scan(
 
     if report_format not in {"table", "json", "sarif", "text", "md", "html"}:
         raise typer.BadParameter(
-            "Şunlardan biri olmalı: table, json, sarif, text, md, html.",
+            "Must be one of: table, json, sarif, text, md, html.",
             param_hint="'--format'",
         )
     target_path = Path(target).resolve()
     project_root = target_path if target_path.is_dir() else target_path.parent
     try:
-        project_config = ProjectConfig.load(project_root)
+        project_config = ProjectConfig.load(project_root, config_path=config)
     except ValueError as error:
         console.print(f"[bold red]Could not load project configuration:[/bold red] {error}")
         raise typer.Exit(code=1) from error
+    max_file_size = (
+        max_file_size
+        if max_file_size is not None
+        else project_config.max_file_size
+        if project_config.max_file_size is not None
+        else DEFAULT_MAX_FILE_SIZE
+    )
+    workers = (
+        workers
+        if workers is not None
+        else project_config.workers
+        if project_config.workers is not None
+        else min(8, os.cpu_count() or 4)
+    )
+    ai = ai if ai is not None else not bool(project_config.no_ai)
+    min_severity = (
+        min_severity
+        if min_severity is not None
+        else project_config.min_severity
+    )
+    if min_severity is not None:
+        min_severity = min_severity.upper()
+        if min_severity not in SEVERITY_ORDER:
+            raise typer.BadParameter(
+                "Must be LOW, MEDIUM, HIGH, or CRITICAL.",
+                param_hint="'--min-severity'",
+            )
     fail_on = _validate_fail_on(
         fail_on if fail_on is not None else project_config.fail_on
     )
@@ -502,7 +540,7 @@ def scan(
             param_hint="'--max-commits'",
         )
 
-    table_mode = report_format in {"table", "text"}
+    table_mode = report_format == "table"
     show_progress = table_mode or output is not None
     if show_progress:
         console.print(f"[bold cyan]Starting scan:[/bold cyan] {target}\n")
@@ -549,7 +587,7 @@ def scan(
             console.print(f"[bold green]Report saved as UTF-8:[/bold green] {output}")
         elif report_format == "html":
             typer.echo(report)
-        elif report_format in {"json", "sarif"}:
+        elif report_format in {"json", "sarif", "text"}:
             sys.stdout.write(report)
         elif report_format != "text":
             console.print(report, markup=False, highlight=False)
@@ -588,6 +626,14 @@ def scan(
             or parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in scanner_parameters
         )
+        supports_project_config = any(
+            (
+                parameter.name == "project_config"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
         scan_options = {}
         if supports_cache:
             scan_options["use_cache"] = not no_cache
@@ -597,6 +643,8 @@ def scan(
             scan_options["max_file_size"] = max_file_size
         if supports_workers:
             scan_options["workers"] = workers
+        if supports_project_config:
+            scan_options["project_config"] = project_config
         return scan_directory(path, **scan_options)
 
     baseline_manager = BaselineManager()
@@ -680,6 +728,19 @@ def scan(
     all_candidates.extend(scanned_dependencies)
     dependency_findings = filter_baseline(scanned_dependencies)
     candidates.extend(dependency_findings)
+    for item in all_candidates:
+        if not item.get("is_dependency") and not item.get("is_history"):
+            ensure_finding_severity(item)
+    if min_severity is not None:
+        minimum = SEVERITY_ORDER[min_severity]
+        all_candidates = [
+            item for item in all_candidates
+            if SEVERITY_ORDER.get(str(item.get("severity", "")).upper(), 0) >= minimum
+        ]
+        candidates = [
+            item for item in candidates
+            if SEVERITY_ORDER.get(str(item.get("severity", "")).upper(), 0) >= minimum
+        ]
     if update_baseline is not None:
         try:
             BaselineManager.save_baseline(update_baseline, all_candidates)
@@ -767,16 +828,23 @@ def scan(
                     f"[yellow][Preliminary finding][/yellow] {item['file']}:{item['line']}"
                     f"{history_commit} - {item['issue']}"
                 )
-        if output is not None or report_format in {"json", "sarif", "md", "html"}:
+        if output is not None or report_format in {
+            "json", "sarif", "text", "md", "html",
+        }:
             if code_candidates and output is not None:
                 console.print(
-                    "[yellow]AI verification is disabled; the report contains only verified dependency findings.[/yellow]"
+                    "[yellow]AI verification is disabled; code findings are included as unverified.[/yellow]"
                 )
-            emit_report([
+            report_findings = [
                 *dependency_findings,
                 *history_findings,
-                *(item for item in candidates if item.get("suppressed")),
-            ])
+                *(
+                    {**item, "ai_verified": False}
+                    for item in candidates
+                    if not item.get("is_dependency") and not item.get("is_history")
+                ),
+            ]
+            emit_report(report_findings)
         _fail_if_required(candidates, fail_on)
         print_timing_summary()
         return
