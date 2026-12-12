@@ -29,6 +29,7 @@ from secguard.config import (
     save_config,
     load_config,
 )
+from secguard.analyzers.custom_rules import CustomRule, load_custom_rules
 from secguard.ai_engine import analyze_finding, analyze_findings
 from secguard.cache import ScanCache
 from secguard.reporter import (
@@ -429,6 +430,11 @@ def scan(
         min=1,
         help="Number of worker threads used for file scanning.",
     ),
+    rules: list[Path] | None = typer.Option(
+        None,
+        "--rules",
+        help="YAML custom-rules file; repeat this option to load multiple files.",
+    ),
     config: Optional[Path] = typer.Option(
         None,
         "--config",
@@ -503,6 +509,13 @@ def scan(
         project_config = ProjectConfig.load(project_root, config_path=config)
     except ValueError as error:
         console.print(f"[bold red]Could not load project configuration:[/bold red] {error}")
+        raise typer.Exit(code=1) from error
+    try:
+        external_rules: list[CustomRule] = load_custom_rules(
+            [*project_config.rules_file, *(rules or [])]
+        )
+    except ValueError as error:
+        console.print(f"[bold red]Could not load custom rules:[/bold red] {error}")
         raise typer.Exit(code=1) from error
     max_file_size = (
         max_file_size
@@ -634,6 +647,14 @@ def scan(
             or parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in scanner_parameters
         )
+        supports_external_rules = any(
+            (
+                parameter.name == "external_rules"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
         scan_options = {}
         if supports_cache:
             scan_options["use_cache"] = not no_cache
@@ -645,6 +666,8 @@ def scan(
             scan_options["workers"] = workers
         if supports_project_config:
             scan_options["project_config"] = project_config
+        if supports_external_rules:
+            scan_options["external_rules"] = external_rules
         return scan_directory(path, **scan_options)
 
     baseline_manager = BaselineManager()
@@ -711,6 +734,9 @@ def scan(
     except FileNotFoundError as e:
         console.print(f"[bold red]Error:[/bold red] {e}")
         raise typer.Exit(code=1)
+    except ValueError as error:
+        console.print(f"[bold red]Could not scan target:[/bold red] {error}")
+        raise typer.Exit(code=1) from error
 
     history_findings = []
     if history:

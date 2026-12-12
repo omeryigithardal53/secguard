@@ -3110,6 +3110,58 @@ def _call_argument_for_parameter(
     return call.args[index] if 0 <= index < len(call.args) else None
 
 
+def _project_calls_reaching_expression(
+    path: Path,
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+    expression: ast.AST | None,
+    resolve_project_call,
+) -> list[ast.Call]:
+    needed_names = _expression_names(expression)
+    if not needed_names:
+        return []
+
+    assignments = [
+        node for node in ast.walk(function)
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+    ]
+    traced_calls = []
+    visited_assignments: set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        for statement in reversed(assignments):
+            if id(statement) in visited_assignments:
+                continue
+            targets = (
+                statement.targets
+                if isinstance(statement, ast.Assign)
+                else [statement.target]
+            )
+            target_names = set().union(*(
+                set(_ast_assigned_names(target)) for target in targets
+            ))
+            if not target_names.intersection(needed_names):
+                continue
+
+            visited_assignments.add(id(statement))
+            value = statement.value
+            if value is None:
+                continue
+            needed_names.update(_expression_names(value))
+            traced_calls.extend(
+                node
+                for node in ast.walk(value)
+                if isinstance(node, ast.Call)
+                and resolve_project_call(path, node) is not None
+            )
+            changed = True
+
+    return sorted(
+        set(traced_calls),
+        key=lambda call: (call.lineno, call.col_offset),
+    )
+
+
 def _cross_file_python_findings(
     root: Path,
     sources: dict[Path, tuple[str, str]],
@@ -3128,6 +3180,24 @@ def _cross_file_python_findings(
         return []
     if len(parsed) < 2:
         return _class_attribute_taint_findings(sources, parsed)
+
+    def resolve_imported_module(path: Path, module: str) -> Path | None:
+        if not module:
+            return None
+        if "." not in module:
+            directory = path.parent
+            while directory == root or root in directory.parents:
+                module_path = Path(*module.split("."))
+                for candidate in (
+                    directory / module_path.with_suffix(".py"),
+                    directory / module_path / "__init__.py",
+                ):
+                    if candidate in parsed:
+                        return candidate
+                if directory == root:
+                    break
+                directory = directory.parent
+        return module_paths.get(module)
 
     function_nodes = {
         (path, node.name): node
@@ -3176,14 +3246,14 @@ def _cross_file_python_findings(
             name = call.func.id
             if name in function_aliases:
                 module, function_name = function_aliases[name]
-                target_path = module_paths.get(module)
+                target_path = resolve_imported_module(path, module)
                 return (target_path, function_name) if target_path else None
             if (path, name) in function_nodes:
                 return path, name
         if isinstance(call.func, ast.Attribute):
             if isinstance(call.func.value, ast.Name):
                 module = module_aliases.get(call.func.value.id)
-                target_path = module_paths.get(module or "")
+                target_path = resolve_imported_module(path, module or "")
                 if target_path:
                     return target_path, call.func.attr
             try:
@@ -3192,7 +3262,7 @@ def _cross_file_python_findings(
                 return None
             if call_name.count(".") >= 1:
                 module, function_name = call_name.rsplit(".", 1)
-                target_path = module_paths.get(module)
+                target_path = resolve_imported_module(path, module)
                 if target_path:
                     return target_path, function_name
         return None
@@ -3473,6 +3543,39 @@ def _cross_file_python_findings(
                         if 0 < call.lineno <= len(caller_source_lines)
                         else call_code
                     )
+                    caller_helper_calls = _project_calls_reaching_expression(
+                        caller_path,
+                        function,
+                        call.args[0] if call.args else None,
+                        resolve_project_call,
+                    )
+                    caller_helper_steps = []
+                    caller_helper_targets = [
+                        (helper_call, target)
+                        for helper_call in caller_helper_calls
+                        if (
+                            target := resolve_project_call(
+                                caller_path, helper_call
+                            )
+                        ) is not None
+                    ]
+                    for helper_call, helper_target in caller_helper_targets:
+                        helper_path, helper_name = helper_target
+                        helper_lines = sources[caller_path][1].splitlines()
+                        helper_code = (
+                            helper_lines[helper_call.lineno - 1].strip()
+                            if 0 < helper_call.lineno <= len(helper_lines)
+                            else ast.unparse(helper_call)
+                        )
+                        caller_helper_steps.append({
+                            "file": caller_relative,
+                            "line": helper_call.lineno,
+                            "message": (
+                                f"Untrusted data is passed to helper "
+                                f"'{helper_name}' that builds the sink value."
+                            ),
+                            "code": helper_code,
+                        })
                     intermediate_flow_steps = []
                     for from_key, to_key in zip(sink_chain, sink_chain[1:]):
                         from_function = function_nodes.get(from_key)
@@ -3508,6 +3611,12 @@ def _cross_file_python_findings(
                         f"{parsed[path][1]}:{function_name}"
                         for path, function_name in function_chain
                     ]
+                    if caller_helper_calls:
+                        chain_steps[1:1] = [
+                            f"{parsed[helper_path][1]}:{helper_name}"
+                            for _helper_call, (helper_path, helper_name)
+                            in caller_helper_targets
+                        ]
                     chain_steps.append(f"{sink_relative}:{sink_line} ({sink_code})")
                     chain = " -> ".join(chain_steps)
                     try:
@@ -3517,15 +3626,15 @@ def _cross_file_python_findings(
                     except (AttributeError, ValueError):
                         function_context = ast.unparse(function)
                     results.append({
-                        "file": f"{caller_relative} -> {sink_relative}",
-                        "abs_path": str(caller_path),
-                        "line": call.lineno,
+                        "file": sink_relative,
+                        "abs_path": str(sink_path),
+                        "line": sink_line,
                         "is_binary": False,
                         "issue": (
                             f"{issue_names[sink]} (Cross-File Data Flow: "
                             f"{' -> '.join(chain_files)})"
                         ),
-                        "code": call_code[:500],
+                        "code": sink_flow_code[:500],
                         "context": (
                             "Cross-file data flow:\n"
                             f"Source {caller_relative}:{source_line}: {source_code}\n"
@@ -3540,6 +3649,7 @@ def _cross_file_python_findings(
                                 "message": "Untrusted data enters the program.",
                                 "code": source_flow_code,
                             },
+                            *caller_helper_steps,
                             {
                                 "file": caller_relative,
                                 "line": call.lineno,

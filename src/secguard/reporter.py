@@ -74,8 +74,14 @@ def render_markdown_report(findings: list[dict]) -> str:
             f"- **CWE:** {finding.get('cwe') or 'Not specified'}",
             f"- **Description:** {finding.get('explanation', '')}",
         ])
+        if finding.get("rule_id"):
+            lines.append(f"- **Rule ID:** `{finding['rule_id']}`")
+        if finding.get("custom_rule"):
+            lines.append("- **Rule source:** Custom")
         if "ai_verified" in finding:
             lines.append(f"- **AI verified:** {'Yes' if finding['ai_verified'] else 'No'}")
+        if finding.get("fix_hint"):
+            lines.append(f"- **Fix hint:** {finding['fix_hint']}")
         code_flow = finding.get("code_flow")
         if isinstance(code_flow, list) and code_flow:
             lines.extend(["", "### Code flow"])
@@ -136,7 +142,12 @@ def _sarif_rule(finding: dict, rule_id: str) -> dict:
         "id": rule_id,
         "name": issue,
         "shortDescription": {"text": issue},
-        "help": {"text": "Review the finding and apply a secure fix."},
+        "help": {
+            "text": str(
+                finding.get("fix_hint")
+                or "Review the finding and apply a secure fix."
+            )
+        },
         "defaultConfiguration": {"level": SARIF_LEVELS.get(severity, "warning")},
     }
     cwe = finding.get("cwe")
@@ -237,6 +248,8 @@ def _sarif_result(finding: dict, rule_id: str) -> dict:
         properties["isHistoryFinding"] = True
     if "ai_verified" in finding:
         properties["ai_verified"] = bool(finding["ai_verified"])
+    if finding.get("fix_hint"):
+        properties["fix_hint"] = str(finding["fix_hint"])
     cwe = finding.get("cwe")
     if cwe:
         properties["cwe"] = str(cwe)
@@ -312,10 +325,16 @@ def render_text_report(findings: list[dict]) -> str:
             f"Description: {finding.get('explanation', '')}",
             _patch_diff(finding),
         ])
+        if finding.get("rule_id"):
+            lines.append(f"Rule ID: {finding['rule_id']}")
+        if finding.get("custom_rule"):
+            lines.append("Rule source: Custom")
         if "ai_verified" in finding:
             lines.append(
                 f"AI verified: {'Yes' if finding['ai_verified'] else 'No'}"
             )
+        if finding.get("fix_hint"):
+            lines.append(f"Fix hint: {finding['fix_hint']}")
         code_flow = finding.get("code_flow")
         if isinstance(code_flow, list) and code_flow:
             lines.append("Code flow:")
@@ -364,7 +383,14 @@ def _json_finding(finding: dict) -> dict:
     if finding.get("commit"):
         result["commit"] = str(finding["commit"])
         result["is_history"] = True
-    for field in ("ai_verified", "code_flow", "call_chain"):
+    for field in (
+        "ai_verified",
+        "code_flow",
+        "call_chain",
+        "fix_hint",
+        "rule_id",
+        "custom_rule",
+    ):
         if field in finding:
             result[field] = finding[field]
     return result

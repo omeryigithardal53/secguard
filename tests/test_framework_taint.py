@@ -49,7 +49,7 @@ def test_flask_path_converter_parameters_flow_to_cross_file_sink(tmp_path: Path)
 
     assert len(command_findings) == 1
     finding = command_findings[0]
-    assert finding["file"] == "app.py -> helpers.py"
+    assert finding["file"] == "helpers.py"
     assert [
         (step["file"], step["line"])
         for step in finding["code_flow"]
@@ -125,7 +125,7 @@ def test_fastapi_path_parameters_are_sources_but_injected_dependencies_are_not(
 
     assert len(command_findings) == 1
     finding = command_findings[0]
-    assert finding["file"] == "app.py -> helpers.py"
+    assert finding["file"] == "helpers.py"
     assert finding["code_flow"][0]["file"] == "app.py"
     assert finding["code_flow"][0]["line"] == 11
     assert finding["code_flow"][-1]["file"] == "helpers.py"

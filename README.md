@@ -79,6 +79,9 @@ secguard scan . --cwe CWE-78,CWE-89 --exclude-cwe CWE-89
 # Tek dosyalık HTML rapor üret
 secguard scan . --format html -o secguard-report.html
 
+# Load one or more custom regex rule files
+secguard scan . --rules rules/security.yml --rules rules/compliance.yml
+
 # Önerilen yamaları göster; --apply ile uygula
 secguard fix path/to/file.py
 secguard fix path/to/project --export-patch fixes.patch
@@ -114,8 +117,25 @@ custom_rules:
 - `exclude_paths`: Additional paths or glob patterns to skip.
 - `min_severity`: Minimum reported finding severity: `LOW`, `MEDIUM`, `HIGH`, or `CRITICAL`.
 - `no_ai`: Set to `true` to disable AI verification by default.
+- `rules_file`: One rules-file path or a list of paths; relative paths are based on the project configuration file.
 - `custom_sanitizers`: Sanitizer function names considered safe in this project.
 - `custom_rules`: Rules with an `id`, regular-expression `pattern`, finding `issue`, and `severity`.
+
+Custom rule files use a top-level `rules` list. Each rule requires `id`,
+`message`, `severity`, and a regular-expression `pattern`; `cwe`, `languages`,
+and `fix_hint` are optional. An empty `languages` list applies the rule to all
+scanned text files.
+
+```yaml
+rules:
+  - id: custom-weak-cipher
+    message: Insecure DES cipher usage detected
+    severity: HIGH
+    cwe: CWE-327
+    languages: [python, javascript]
+    pattern: "\\bDES\\.new\\("
+    fix_hint: Use AES-GCM instead of DES.
+```
 
 ## AI triyajı ve otomatik düzeltme
 

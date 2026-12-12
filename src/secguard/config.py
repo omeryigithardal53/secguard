@@ -20,6 +20,7 @@ class ProjectConfig:
     exclude_paths: list[str] = field(default_factory=list)
     custom_sanitizers: list[str] = field(default_factory=list)
     custom_rules: list[dict] = field(default_factory=list)
+    rules_file: list[Path] = field(default_factory=list)
     fail_on: str | None = None
     max_file_size: int | None = None
     workers: int | None = None
@@ -61,6 +62,22 @@ class ProjectConfig:
             if not isinstance(value, list):
                 raise ValueError(f"Project configuration '{path}': '{key}' must be a list.")
             values[key] = value
+        raw_rules_files = data.get("rules_file", [])
+        if isinstance(raw_rules_files, str):
+            raw_rules_files = [raw_rules_files]
+        if not isinstance(raw_rules_files, list) or not all(
+            isinstance(item, str) and item.strip()
+            for item in raw_rules_files
+        ):
+            raise ValueError(
+                f"Project configuration '{path}': 'rules_file' must be a path or a list of paths."
+            )
+        values["rules_file"] = [
+            (path.parent / Path(rule_path.strip())).resolve()
+            if not Path(rule_path.strip()).is_absolute()
+            else Path(rule_path.strip())
+            for rule_path in raw_rules_files
+        ]
         if not all(isinstance(item, str) for item in values["exclude_paths"]):
             raise ValueError(f"Project configuration '{path}': 'exclude_paths' entries must be strings.")
         if not all(isinstance(item, str) for item in values["custom_sanitizers"]):

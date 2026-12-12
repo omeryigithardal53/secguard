@@ -15,6 +15,11 @@ import zipfile
 from pathlib import Path
 from secguard.config import BaselineManager, ProjectConfig
 from secguard.cache import ScanCache
+from secguard.analyzers.custom_rules import (
+    CustomRule,
+    find_custom_rule_findings,
+    load_custom_rules,
+)
 
 from secguard.analyzers.python_taint import (
     PLACEHOLDER_VALUE,
@@ -147,6 +152,7 @@ IGNORE_FILES = {".secguard-cache.json"}
 IGNORE_FILES.update({
     ".secguard-baseline.json",
     ".secguard.yml",
+    ".secguard.yaml",
     ".secguard.json",
 })
 DEFAULT_EXCLUDED_TEST_DIRS = {"tests", "__tests__"}
@@ -1914,6 +1920,7 @@ def _scan_single_file(
     rel_path: str,
     ext: str,
     project_config: ProjectConfig | None = None,
+    external_rules: list[CustomRule] | None = None,
 ) -> tuple[list[dict], tuple[str, str] | None, dict]:
     """Analyze one file without modifying shared scan state."""
     findings: list[dict] = []
@@ -2057,6 +2064,16 @@ def _scan_single_file(
                         "severity": rule["severity"].upper(),
                         "rule_id": rule["id"],
                     })
+        if external_rules:
+            findings.extend(
+                find_custom_rule_findings(
+                    external_rules,
+                    content,
+                    file_path,
+                    rel_path,
+                    ext,
+                )
+            )
         return findings, python_source, stats
 
     if ext not in IGNORED_NON_CODE:
@@ -2072,6 +2089,7 @@ def scan_directory(
     max_file_size: int = DEFAULT_MAX_FILE_SIZE,
     workers: int = min(8, os.cpu_count() or 4),
     project_config: ProjectConfig | None = None,
+    external_rules: list[CustomRule] | None = None,
 ) -> list[dict]:
     """Scan text, code, binary, and APK files in a directory and return suspicious findings.
 
@@ -2095,6 +2113,8 @@ def scan_directory(
     project_root = root if root.is_dir() else root.parent
     if project_config is None:
         project_config = ProjectConfig.load(project_root)
+    if external_rules is None:
+        external_rules = load_custom_rules(project_config.rules_file)
 
     with SCAN_STATS_LOCK:
         SCAN_STATS.clear()
@@ -2205,6 +2225,9 @@ def scan_directory(
                     "config": {
                         "custom_sanitizers": project_config.custom_sanitizers,
                         "custom_rules": project_config.custom_rules,
+                        "external_rules": [
+                            rule.cache_record() for rule in external_rules
+                        ],
                         "max_file_size": max_file_size,
                     },
                     "cross_file_js_taint": 1,
@@ -2249,14 +2272,20 @@ def scan_directory(
         or parameter.kind is inspect.Parameter.VAR_KEYWORD
         for parameter in scan_parameters
     )
+    supports_external_rules = any(
+        parameter.name == "external_rules"
+        and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in scan_parameters
+    )
 
     def scan_entry(entry):
+        options = {}
         if project_config is not None and supports_project_config:
-            result = _scan_single_file(
-                entry[0], entry[1], entry[2], project_config=project_config
-            )
-        else:
-            result = _scan_single_file(entry[0], entry[1], entry[2])
+            options["project_config"] = project_config
+        if supports_external_rules:
+            options["external_rules"] = external_rules
+        result = _scan_single_file(entry[0], entry[1], entry[2], **options)
         return entry[1], result
 
     if workers > 1 and len(scan_entries) > 1:
