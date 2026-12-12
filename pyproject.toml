@@ -35,6 +35,9 @@ dependencies = [
     "tree-sitter-c>=0.23.0",
 ]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [project.urls]
 Homepage = "https://github.com/omeryigithardal53/secguard"
 Repository = "https://github.com/omeryigithardal53/secguard"

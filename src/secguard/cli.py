@@ -13,7 +13,10 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
 from secguard.scanner import (
+    DEFAULT_MAX_FILE_SIZE,
+    finding_cwe_ids,
     filter_findings_by_changed_lines,
+    normalize_cwe_id,
     scan_directory,
     scan_git_history,
 )
@@ -205,6 +208,44 @@ def _validate_fail_on(fail_on: str | None) -> str | None:
     return normalized
 
 
+def _parse_cwe_options(values: list[str] | None, option: str) -> set[str]:
+    normalized = set()
+    invalid = []
+    for value in values or []:
+        for token in value.split(","):
+            token = token.strip()
+            if not token:
+                continue
+            cwe = normalize_cwe_id(token)
+            if cwe is None:
+                invalid.append(token)
+            else:
+                normalized.add(cwe)
+    if invalid:
+        raise typer.BadParameter(
+            "Expected CWE identifiers such as CWE-78, CWE-89; invalid: "
+            + ", ".join(invalid),
+            param_hint=f"'{option}'",
+        )
+    return normalized
+
+
+def _matches_cwe_filters(
+    finding: dict,
+    include_cwes: set[str],
+    exclude_cwes: set[str],
+    verdict: dict | None = None,
+) -> bool:
+    merged = {**finding, **(verdict or {})}
+    if verdict and not finding_cwe_ids(verdict):
+        merged["cwe"] = finding.get("cwe")
+    found_cwes = finding_cwe_ids(merged)
+    return (
+        (not include_cwes or bool(found_cwes & include_cwes))
+        and not bool(found_cwes & exclude_cwes)
+    )
+
+
 def _fail_if_required(findings: list[dict], fail_on: str | None) -> None:
     threshold = _validate_fail_on(fail_on)
     if threshold is None:
@@ -375,6 +416,18 @@ def scan(
         "--no-cache",
         help="Disable reading and writing the local .secguard-cache.json cache.",
     ),
+    max_file_size: int = typer.Option(
+        DEFAULT_MAX_FILE_SIZE,
+        "--max-file-size",
+        min=0,
+        help="Skip files larger than this many bytes; use 0 to disable this limit.",
+    ),
+    workers: int = typer.Option(
+        min(8, os.cpu_count() or 4),
+        "--workers",
+        min=1,
+        help="Number of worker threads used for file scanning.",
+    ),
     diff: Optional[str] = typer.Option(None, "--diff", help="Scan only changed Git files and lines; optionally provide a base ref (default: HEAD)."),
     history: bool = typer.Option(
         False,
@@ -392,6 +445,16 @@ def scan(
         "--fail-on",
         help="Exit with status 1 when a finding meets or exceeds this severity.",
     ),
+    cwe: list[str] | None = typer.Option(
+        None,
+        "--cwe",
+        help="Include findings with these CWE identifiers; repeat or comma-separate values.",
+    ),
+    exclude_cwe: list[str] | None = typer.Option(
+        None,
+        "--exclude-cwe",
+        help="Exclude findings with these CWE identifiers; repeat or comma-separate values.",
+    ),
     baseline: Optional[Path] = typer.Option(
         None,
         "--baseline",
@@ -404,6 +467,8 @@ def scan(
     ),
 ):
     """Scan source code and dependencies for security vulnerabilities."""
+    include_cwes = _parse_cwe_options(cwe, "--cwe")
+    exclude_cwes = _parse_cwe_options(exclude_cwe, "--exclude-cwe")
     diff_base = diff or "HEAD"
     if ctx.args and diff is not None:
         raise typer.BadParameter(
@@ -507,11 +572,31 @@ def scan(
             or parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in scanner_parameters
         )
+        supports_max_file_size = any(
+            (
+                parameter.name == "max_file_size"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
+        supports_workers = any(
+            (
+                parameter.name == "workers"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
         scan_options = {}
         if supports_cache:
             scan_options["use_cache"] = not no_cache
         if supports_baseline:
             scan_options["baseline_fingerprints"] = baseline_fingerprints
+        if supports_max_file_size:
+            scan_options["max_file_size"] = max_file_size
+        if supports_workers:
+            scan_options["workers"] = workers
         return scan_directory(path, **scan_options)
 
     baseline_manager = BaselineManager()
@@ -607,6 +692,17 @@ def scan(
     history_findings = [
         item for item in candidates if item.get("is_history")
     ]
+    if not ai and (include_cwes or exclude_cwes):
+        candidates = [
+            item for item in candidates
+            if _matches_cwe_filters(item, include_cwes, exclude_cwes)
+        ]
+        dependency_findings = [
+            item for item in candidates if item.get("is_dependency")
+        ]
+        history_findings = [
+            item for item in candidates if item.get("is_history")
+        ]
     target_path = Path(target).resolve()
     cache_root = target_path if target_path.is_dir() else target_path.parent
     scan_cache = None if no_cache else ScanCache(cache_root)
@@ -714,6 +810,7 @@ def scan(
         )
 
     verified_count = 0
+    unverified_count = 0
     verified_findings = []
     patches_by_file: dict[Path, list[dict]] = {}
     ai_verdicts = {}
@@ -755,6 +852,17 @@ def scan(
         except Exception as e:
             console.print(f"[bold red]AI connection error:[/bold red] {e}")
             raise typer.Exit(code=1)
+
+    if ai and (include_cwes or exclude_cwes):
+        candidates = [
+            item for item in candidates
+            if _matches_cwe_filters(
+                item,
+                include_cwes,
+                exclude_cwes,
+                ai_verdicts.get(id(item)),
+            )
+        ]
 
     for item in candidates:
         if is_baseline_finding(item):
@@ -845,6 +953,23 @@ def scan(
                         })
             if table_mode:
                 console.print()
+        elif verdict is None and not is_dependency:
+            unverified_count += 1
+            destination = console if show_progress else diagnostic_console
+            destination.print(
+                "[yellow][Unverified finding][/yellow] "
+                f"{item.get('file', '?')}:{item.get('line', '?')} - "
+                f"{item.get('issue', 'Security finding')}. "
+                "AI could not validate the response; the finding is retained."
+            )
+            verified_findings.append({
+                **item,
+                "ai_verification": "unverified",
+                "triage": "Unverified",
+                "explanation": (
+                    "AI could not validate the response; this remains a preliminary finding."
+                ),
+            })
 
     for target_file, patches in patches_by_file.items():
         applied_indexes, status_msg = apply_patches(
@@ -861,7 +986,7 @@ def scan(
                 f"[bold yellow]{target_file.name}: {status_msg}[/bold yellow]"
             )
 
-    if verified_count == 0 and table_mode:
+    if verified_count == 0 and unverified_count == 0 and table_mode:
         console.print(
             "[bold green]AI review complete: no real vulnerabilities found "
             "(false positives were removed).[/bold green]"
@@ -884,6 +1009,11 @@ def fix_command(
         "--apply",
         help="Apply the previewed patches to files.",
     ),
+    export_patch: Optional[Path] = typer.Option(
+        None,
+        "--export-patch",
+        help="Write applicable patches to a git apply-compatible unified diff.",
+    ),
     verify_tests: bool = typer.Option(
         False,
         "--verify-tests",
@@ -900,6 +1030,30 @@ def fix_command(
     fail_on = _validate_fail_on(fail_on)
     if verify_tests and not apply:
         raise typer.BadParameter("--verify-tests requires --apply.")
+    source_paths: set[Path] = set()
+    initial_target = Path(target).resolve()
+    if initial_target.is_file():
+        source_paths.add(initial_target)
+
+    def write_patch_export(diffs: list[str]) -> None:
+        if export_patch is None:
+            return
+        export_path = export_patch.resolve()
+        if export_path in {path.resolve() for path in source_paths}:
+            console.print(
+                "[bold red]Patch export path must not overwrite a target file.[/bold red]"
+            )
+            raise typer.Exit(code=1)
+        contents = "\n".join(diff.rstrip("\n") for diff in diffs)
+        if contents:
+            contents += "\n"
+        try:
+            export_path.write_text(contents, encoding="utf-8")
+        except OSError as error:
+            console.print(f"[bold red]Could not write patch export:[/bold red] {error}")
+            raise typer.Exit(code=1)
+        console.print(f"[green]Patch exported to {export_path}.[/green]")
+
     try:
         candidates = scan_directory(target)
     except FileNotFoundError as error:
@@ -911,8 +1065,14 @@ def fix_command(
         if not item.get("suppressed")
         and not item.get("is_binary")
     ]
+    source_paths.update(
+        Path(str(item["abs_path"]))
+        for item in candidates
+        if item.get("abs_path")
+    )
     if not candidates:
         console.print("[green]No findings to patch.[/green]")
+        write_patch_export([])
         return
 
     verdicts: list[dict | None] = [None] * len(candidates)
@@ -949,6 +1109,7 @@ def fix_command(
     verified = []
     patches_applied: dict[Path, str] = {}
     patches_by_file: dict[Path, list[dict]] = {}
+    exported_diffs: list[str] = []
     patch_failed = False
     for finding, verdict in zip(candidates, verdicts):
         if not verdict or verdict.get("is_vulnerable") is not True:
@@ -975,6 +1136,7 @@ def fix_command(
             )
             patch_failed = patch_failed or apply
             continue
+        source_paths.add(file_path)
         patches_by_file.setdefault(file_path, []).append({
             "line": finding.get("line", 0),
             "vulnerable_code": str(vulnerable_code),
@@ -993,6 +1155,35 @@ def fix_command(
             continue
         if diff:
             console.print(diff, markup=False, highlight=False)
+            if export_patch is not None:
+                try:
+                    repository = subprocess.run(
+                        ["git", "-C", str(file_path.parent), "rev-parse", "--show-toplevel"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout.strip()
+                    relative_path = file_path.resolve().relative_to(
+                        Path(repository).resolve()
+                    ).as_posix()
+                except (OSError, subprocess.CalledProcessError, ValueError):
+                    fallback_root = Path(target).resolve()
+                    if not fallback_root.is_dir():
+                        fallback_root = fallback_root.parent
+                    try:
+                        relative_path = file_path.resolve().relative_to(
+                            fallback_root
+                        ).as_posix()
+                    except ValueError:
+                        relative_path = os.path.relpath(
+                            file_path.resolve(),
+                            fallback_root,
+                        ).replace(os.sep, "/")
+                diff_lines = diff.splitlines()
+                if len(diff_lines) >= 2:
+                    diff_lines[0] = f"--- a/{relative_path}"
+                    diff_lines[1] = f"+++ b/{relative_path}"
+                    exported_diffs.append("\n".join(diff_lines))
         if not apply:
             continue
 
@@ -1011,6 +1202,8 @@ def fix_command(
         else:
             patch_failed = True
             console.print(f"[yellow]Patch was not applied:[/yellow] {status}")
+
+    write_patch_export(exported_diffs)
 
     if verify_tests and patches_applied:
         try:
