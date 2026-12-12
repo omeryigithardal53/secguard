@@ -38,7 +38,8 @@ _TS_EXTENSIONS = {".ts", ".tsx", ".mts", ".cts"}
 _C_EXTENSIONS = {".c", ".h", ".cpp", ".cc", ".hpp"}
 
 _TREE_SITTER_SOURCES = re.compile(
-    r"""(?:\b(?:req|request)\s*\.\s*(?:query|params|body|GET|POST)|"""
+    r"""(?:\b(?:req|request)\s*\.\s*(?:query|params|body|file|GET|POST)|"""
+    r"""\bfile\s*\.\s*(?:buffer|path)\b|"""
     r"""\bprocess\s*\.\s*argv\b|\bsys\s*\.\s*argv\b|\binput\s*\(|"""
     r"""\$_(?:GET|POST|REQUEST|COOKIE)\b|\bargv\s*\[|"""
     r"""\bgetenv\s*\()""",
@@ -53,11 +54,14 @@ _TREE_SITTER_SANITIZERS = re.compile(
 _JS_TAINT_FAST_REJECT = re.compile(
     r"\b(?:req|request)\s*\.|\b(?:params|query|body|headers|cookies)\b|"
     r"\b(?:location|document|window)\b|\bprocess\s*\.\s*(?:argv|env)\b|"
+    r"\b(?:pug\s*\.\s*compile|ejs\s*\.\s*render|"
+    r"handlebars\s*\.\s*compile|nunjucks\s*\.\s*renderString)\b|"
     r"\bimport\s+|\brequire\s*\(",
     re.IGNORECASE,
 )
 _CROSS_FILE_JS_CANDIDATE = re.compile(
     r"\b(?:req|request)\s*\.|\b(?:params|query|body|headers|cookies)\b|"
+    r"\b(?:parseXml(?:String)?|XML_PARSE_NOENT|noent)\b|"
     r"\b(?:location|document|window)\b|\bprocess\s*\.\s*(?:argv|env)\b|"
     r"\bimport\s+|\brequire\s*\(|"
     r"\b(?:eval|Function|exec|execSync|spawn|spawnSync|execFile|"
@@ -279,6 +283,7 @@ def _tree_sitter_taint_findings_uncached(
     tainted: set[str] = set()
     taint_paths: dict[str, list[dict]] = {}
     aliases: dict[str, str] = {}
+    dynamic_template_variables: set[str] = set()
     findings: dict[tuple[int, int, str], str] = {}
     source_pattern = _TREE_SITTER_SOURCES
     sanitizer_pattern = _TREE_SITTER_SANITIZERS
@@ -307,6 +312,12 @@ def _tree_sitter_taint_findings_uncached(
     def references_variable(expression: str, name: str) -> bool:
         return bool(
             re.search(rf"(?<![\w])\$?{re.escape(name)}(?![\w])", expression)
+        )
+
+    def is_dynamic_template_expression(expression: str) -> bool:
+        return bool(
+            re.search(r"`(?:\\.|[^`\\])*?\$\{", expression)
+            or re.search(r"""(?:["'`][^"'`]*["'`]\s*\+|\+\s*[^;]+)""", expression)
         )
 
     def taint_sink_issue(callee: str) -> str | None:
@@ -748,7 +759,12 @@ def _tree_sitter_taint_findings_uncached(
 
     for node in nodes(root):
         node_type = node.type
-        if node_type in {"variable_declarator", "init_declarator", "assignment_expression"}:
+        if node_type in {
+            "variable_declarator",
+            "init_declarator",
+            "assignment_expression",
+            "augmented_assignment_expression",
+        }:
             left = (
                 node.child_by_field_name("name")
                 or node.child_by_field_name("left")
@@ -765,6 +781,18 @@ def _tree_sitter_taint_findings_uncached(
                 if is_js:
                     returned_taint = returned_taint_flow(right)
                 if variable:
+                    if (
+                        source_pattern.search(expression)
+                        or any(
+                            references_variable(expression, name)
+                            for name in tainted
+                        )
+                        or is_dynamic_template_expression(expression)
+                        or re.search(r"\.\s*(?:replace|replaceAll)\s*\(", expression)
+                    ):
+                        dynamic_template_variables.add(variable)
+                    else:
+                        dynamic_template_variables.discard(variable)
                     if sanitizer_pattern.search(expression):
                         tainted.discard(variable)
                         taint_paths.pop(variable, None)
@@ -895,7 +923,20 @@ def _tree_sitter_taint_findings_uncached(
 
         issue = None
         if is_js:
-            issue = taint_sink_issue(effective_callee) if is_tainted else None
+            dynamic_template = (
+                "".join(effective_callee.split()) in _JS_TEMPLATE_SINKS
+                and (
+                    is_dynamic_template_expression(argument_text)
+                    or any(
+                        references_variable(argument_text, name)
+                        for name in dynamic_template_variables
+                    )
+                )
+            )
+            issue = (
+                taint_sink_issue(effective_callee)
+                if is_tainted or dynamic_template else None
+            )
             if issue is None and re.search(
                 r"(?:^|\.)(?:eval|Function|exec|execSync|spawnSync|"
                 r"runInNewContext|runInThisContext)$",
@@ -1192,7 +1233,8 @@ def _cross_file_js_taint_findings_uncached(
     """Report source-to-sink flows through imported JavaScript/TypeScript helpers."""
     parsed = {}
     source_pattern = re.compile(
-        r"\b(?:req|request)\s*\.\s*(?:body|query|params|cookies|headers)\b"
+        r"\b(?:req|request)\s*\.\s*(?:body|query|params|file|cookies|headers)\b"
+        r"|\bfile\s*\.\s*(?:buffer|path)\b"
         r"|\bprocess\s*\.\s*argv\b|\blocation\s*\.\s*(?:search|hash|href)\b"
         r"|\bwindow\s*\.\s*name\b|\bdocument\s*\.\s*cookie\b"
         r"|\blocalStorage\s*\.\s*(?:getItem|[\w$]+)\b"
@@ -1265,7 +1307,7 @@ def _cross_file_js_taint_findings_uncached(
     def get_assignment(node):
         if node.type == "variable_declarator":
             return node.child_by_field_name("name"), node.child_by_field_name("value")
-        if node.type == "assignment_expression":
+        if node.type in {"assignment_expression", "augmented_assignment_expression"}:
             return node.child_by_field_name("left"), node.child_by_field_name("right")
         return None, None
 
@@ -1313,6 +1355,20 @@ def _cross_file_js_taint_findings_uncached(
             return "xss"
         return None
 
+    def is_unsafe_xml_sink(callee: str, content: str) -> bool:
+        return bool(
+            re.search(
+                r"(?:^|\.)(?:parseXml(?:String)?|fromString|parseString)$",
+                callee.strip(),
+            )
+            and re.search(
+                r"\b(?:noent|dtdload|dtdattr|resolveExternals|externalEntities)"
+                r"\s*:\s*true\b|\bXML_PARSE_NOENT\b",
+                content,
+                re.IGNORECASE,
+            )
+        )
+
     def issue_name(kind: str) -> str:
         return {
             "command": "Command Injection Risk",
@@ -1321,6 +1377,7 @@ def _cross_file_js_taint_findings_uncached(
             "sql": "SQL Injection Risk",
             "xss": "Cross-Site Scripting (XSS) Risk",
             "ssrf": "Potential SSRF (User-Controlled URL)",
+            "xxe": "XXE Risk (External Entity Resolution Enabled)",
             "ssti": "Server-Side Template Injection (SSTI; Untrusted User Input)",
             "vm": "Code Execution Risk (Untrusted vm Input)",
             "redirect": "Open Redirect (Untrusted Redirect Target)",
@@ -1696,7 +1753,10 @@ def _cross_file_js_taint_findings_uncached(
                     argument_node = node.child_by_field_name("arguments")
                     if callee_node is None or argument_node is None:
                         continue
-                    kind = sink_kind(node_text(callee_node, content_bytes))
+                    callee = node_text(callee_node, content_bytes)
+                    kind = sink_kind(callee)
+                    if kind is None and is_unsafe_xml_sink(callee, content):
+                        kind = "xxe"
                     if kind is None:
                         continue
                     for argument in argument_node.named_children:

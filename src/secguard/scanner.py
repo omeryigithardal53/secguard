@@ -467,7 +467,7 @@ _UNSAFE_XML_OPTIONS = re.compile(
     re.IGNORECASE,
 )
 _ARCHIVE_EXTRACT_CALL = re.compile(
-    r"\b(?:unzipper\s*\.\s*Extract|"
+    r"\b(?:unzipper\s*\.\s*(?:Extract|Open\s*\.\s*(?:buffer|file))|"
     r"\w+\s*\.\s*(?:extractAllTo|extractEntryTo))\s*\(",
     re.IGNORECASE,
 )

@@ -77,6 +77,19 @@ def test_unzipper_stream_pipeline_is_reported_as_zip_slip(tmp_path):
     assert zip_slip[0]["severity"] == "HIGH"
 
 
+def test_unzipper_open_buffer_and_file_are_reported_as_zip_slip(tmp_path):
+    findings = _findings_for(
+        tmp_path,
+        "open-archive.js",
+        "const fromBuffer = await unzipper.Open.buffer(file.buffer);\n"
+        "const fromFile = await unzipper.Open.file(file.path);\n",
+    )
+
+    zip_slip = [finding for finding in findings if "Zip Slip" in finding["issue"]]
+    assert len(zip_slip) == 2
+    assert all(finding["severity"] == "HIGH" for finding in zip_slip)
+
+
 def test_adm_zip_extract_entry_to_is_reported_as_zip_slip(tmp_path):
     findings = _findings_for(
         tmp_path,
@@ -139,6 +152,38 @@ def test_js_ssti_detects_tainted_concatenation_and_template_literals(tmp_path):
     assert all(finding["severity"] == "HIGH" for finding in ssti)
 
 
+def test_js_ssti_tracks_tainted_template_variable_to_pug_compile(tmp_path):
+    findings = _findings_for(
+        tmp_path,
+        "profile.js",
+        "function render(req) {\n"
+        "  let template = '<h1>';\n"
+        "  template += req.query.template;\n"
+        "  return pug.compile(template);\n"
+        "}\n",
+    )
+
+    ssti = [finding for finding in findings if "SSTI" in finding["issue"]]
+    assert len(ssti) == 1
+    assert ssti[0]["severity"] == "HIGH"
+
+
+def test_js_ssti_tracks_dynamically_replaced_profile_template(tmp_path):
+    findings = _findings_for(
+        tmp_path,
+        "user-profile.js",
+        "function renderProfile(user) {\n"
+        "  let template = readFileSync('views/profile.pug', 'utf8');\n"
+        "  template = template.replace('_username_', user.username);\n"
+        "  return pug.compile(template);\n"
+        "}\n",
+    )
+
+    ssti = [finding for finding in findings if "SSTI" in finding["issue"]]
+    assert len(ssti) == 1
+    assert ssti[0]["severity"] == "HIGH"
+
+
 def test_js_user_controlled_redirect_is_high_severity(tmp_path):
     findings = _findings_for(
         tmp_path,
@@ -151,6 +196,21 @@ def test_js_user_controlled_redirect_is_high_severity(tmp_path):
     redirect = [finding for finding in findings if "Open Redirect" in finding["issue"]]
     assert len(redirect) >= 2
     assert all(finding["severity"] == "HIGH" for finding in redirect)
+
+
+def test_js_redirect_tracks_tainted_intermediate_variable_at_high_severity(tmp_path):
+    findings = _findings_for(
+        tmp_path,
+        "redirect-alias.js",
+        "function redirect(req, res) {\n"
+        "  const toUrl = req.query.to;\n"
+        "  return res.redirect(toUrl);\n"
+        "}\n",
+    )
+
+    redirect = [finding for finding in findings if "Open Redirect" in finding["issue"]]
+    assert len(redirect) == 1
+    assert redirect[0]["severity"] == "HIGH"
 
 
 def test_vendored_three_js_is_skipped_by_default(tmp_path):
