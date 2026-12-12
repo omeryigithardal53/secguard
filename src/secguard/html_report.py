@@ -108,6 +108,21 @@ def render_html_report(
             if finding.get("call_chain")
             else ""
         )
+        fix_hint_html = (
+            f"<p><strong>Fix hint:</strong> {_escape(finding['fix_hint'])}</p>"
+            if finding.get("fix_hint")
+            else ""
+        )
+        rule_html = (
+            f"<p><strong>Rule ID:</strong> {_escape(finding['rule_id'])}</p>"
+            if finding.get("rule_id")
+            else ""
+        )
+        cwe_html = (
+            f"<p><strong>CWE:</strong> {_escape(finding['cwe'])}</p>"
+            if finding.get("cwe")
+            else ""
+        )
         explanation = finding.get("explanation", "")
         explanation_html = (
             f"<p><strong>Açıklama:</strong> {_escape(explanation)}</p>"
@@ -124,7 +139,8 @@ def render_html_report(
             f"{_escape(finding.get('line', '?'))}</p>"
             f"<p><strong>Ciddiyet:</strong> {severity_attr}</p>"
             f'<h3>Kod bağlamı</h3><pre><code>{_escape(code)}</code></pre>'
-            f"{flow_html}{call_chain_html}{ai_verified_html}"
+            f"{flow_html}{call_chain_html}{rule_html}{cwe_html}"
+            f"{fix_hint_html}{ai_verified_html}"
             f"{triage_html}{explanation_html}{patch_html}</article>"
         )
 

@@ -655,6 +655,13 @@ def _tree_sitter_taint_findings(
                     effective_callee,
                 )
                 and re.search(r"\.\s*send\s*$", effective_callee)
+                and not re.search(
+                    r"""(?:\.\s*type\s*\(\s*['"](?:text/plain|application/json)"""
+                    r"""(?:;[^'"]*)?['"]|\.\s*set\s*\(\s*['"]content-type['"]\s*,"""
+                    r"""\s*['"](?:text/plain|application/json)(?:;[^'"]*)?['"])""",
+                    effective_callee,
+                    re.IGNORECASE,
+                )
                 and is_tainted
             ):
                 issue = "XSS (Tree-sitter Taint Flow: Express response send)"
@@ -942,6 +949,8 @@ def _cross_file_js_taint_findings(
             return "command"
         if name in {"eval", "Function", "runInNewContext", "runInThisContext"}:
             return "code"
+        if name in {"readFile", "readFileSync", "createReadStream", "sendFile"}:
+            return "path"
         if name in {"query", "execute", "executemany", "raw", "rawQuery"}:
             return "sql"
         if name == "insertAdjacentHTML" or re.search(
@@ -955,6 +964,7 @@ def _cross_file_js_taint_findings(
         return {
             "command": "Command Injection Risk",
             "code": "Dangerous Code Execution Risk",
+            "path": "Path Traversal (CWE-22) Risk",
             "sql": "SQL Injection Risk",
             "xss": "Cross-Site Scripting (XSS) Risk",
         }[kind]

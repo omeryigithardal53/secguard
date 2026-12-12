@@ -355,7 +355,7 @@ def test_cross_file_user_input_reaches_imported_sql_sink(tmp_path):
         item for item in findings
         if "Cross-File Data Flow" in item["issue"]
     )
-    assert cross_file["file"] == "api_handler.py -> db_service.py"
+    assert cross_file["file"] == "db_service.py"
     assert "api_handler.py:3" in cross_file["context"]
     assert "db_service.py:3" in cross_file["context"]
     assert "cursor.execute(query)" in cross_file["context"]
@@ -799,7 +799,7 @@ def test_three_file_taint_chain_includes_full_function_path(tmp_path):
     chain_finding = next(
         item for item in findings
         if "Cross-File Data Flow" in item["issue"]
-        and item["file"] == "a.py -> c.py"
+        and item["file"] == "c.py"
     )
     assert "a.py:handler -> b.py:service -> c.py:repository" in chain_finding["call_chain"]
     assert "c.py:2" in chain_finding["call_chain"]

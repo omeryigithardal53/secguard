@@ -102,6 +102,125 @@ def test_cross_file_ts_require_param_to_sink_code_flow(tmp_path: Path):
     assert flow[-1]["file"] == "src/sinkUtil.ts"
 
 
+def test_cross_file_ts_file_read_reports_path_traversal_not_xss(
+    tmp_path: Path,
+):
+    project = _write_project(
+        tmp_path,
+        {
+            "src/server.ts": (
+                'import express, { Request, Response } from "express";\n'
+                'import { readUserFile } from "./services/files";\n\n'
+                "const app = express();\n\n"
+                'app.get("/files", (req: Request, res: Response) => {\n'
+                "  const name = String(req.query.name);\n"
+                "  const content = readUserFile(name);\n"
+                '  res.type("text/plain").send(content);\n'
+                "});\n"
+            ),
+            "src/services/files.ts": (
+                'import * as fs from "fs";\n'
+                'import * as path from "path";\n\n'
+                'const BASE = path.join(__dirname, "..", "..", "storage");\n\n'
+                "export function readUserFile(name: string): string {\n"
+                "  const full = path.join(BASE, name);\n"
+                '  return fs.readFileSync(full, "utf8");\n'
+                "}\n"
+            ),
+        },
+    )
+
+    findings = scan_directory(str(project))
+    path_findings = [
+        finding
+        for finding in findings
+        if "Path Traversal" in str(finding.get("issue", ""))
+        and "Cross-File Data Flow" in str(finding.get("issue", ""))
+    ]
+
+    assert path_findings, f"Expected cross-file path traversal, got: {findings}"
+    finding = path_findings[0]
+    assert "CWE-22" in finding["issue"]
+    flow = _assert_valid_code_flow(
+        finding,
+        ["src/server.ts", "src/services/files.ts"],
+    )
+    assert flow[0]["file"] == "src/server.ts"
+    assert flow[-1]["file"] == "src/services/files.ts"
+    assert "readFileSync(full" in finding.get("call_chain", "")
+    assert not any("XSS" in str(item.get("issue", "")) for item in findings)
+
+
+@pytest.mark.parametrize(
+    ("path_expression", "file_operation"),
+    [
+        ('path.join(BASE, name)', 'fs.readFile(full, "utf8")'),
+        ('path.join(BASE, name)', 'fs.readFileSync(full, "utf8")'),
+        ('path.join(BASE, name)', "fs.createReadStream(full)"),
+        ('path.join(BASE, name)', 'fs.promises.readFile(full, "utf8")'),
+        ("path.resolve(BASE, name)", "res.sendFile(full)"),
+    ],
+)
+def test_cross_file_ts_path_traversal_covers_file_read_sinks(
+    tmp_path: Path,
+    path_expression: str,
+    file_operation: str,
+):
+    project = _write_project(
+        tmp_path,
+        {
+            "src/server.ts": (
+                'import { readUserFile } from "./services/files";\n'
+                "export function handler(req: any) {\n"
+                "  return readUserFile(String(req.query.name));\n"
+                "}\n"
+            ),
+            "src/services/files.ts": (
+                'import * as fs from "fs";\n'
+                'import * as path from "path";\n'
+                "export function readUserFile(name: string) {\n"
+                f"  const full = {path_expression};\n"
+                f"  return {file_operation};\n"
+                "}\n"
+            ),
+        },
+    )
+
+    findings = scan_directory(str(project))
+    path_findings = [
+        finding
+        for finding in findings
+        if "Path Traversal" in str(finding.get("issue", ""))
+        and "Cross-File Data Flow" in str(finding.get("issue", ""))
+    ]
+
+    assert path_findings, f"Expected path sink {file_operation}, got: {findings}"
+    assert "CWE-22" in path_findings[0]["issue"]
+    _assert_valid_code_flow(
+        path_findings[0],
+        ["src/server.ts", "src/services/files.ts"],
+    )
+
+
+def test_cross_file_js_json_response_is_not_reported_as_xss(tmp_path: Path):
+    project = _write_project(
+        tmp_path,
+        {
+            "src/server.ts": (
+                'import express from "express";\n'
+                "const app = express();\n"
+                'app.get("/data", (req, res) => {\n'
+                "  res.json({ value: req.query.value });\n"
+                "});\n"
+            ),
+        },
+    )
+
+    findings = scan_directory(str(project))
+
+    assert not any("XSS" in str(item.get("issue", "")) for item in findings)
+
+
 def test_cross_file_js_constant_or_non_tainted_no_false_positive(tmp_path: Path):
     project = _write_project(
         tmp_path,
