@@ -15,7 +15,10 @@ def _framework_findings(findings: list[dict], issue: str) -> list[dict]:
     return [
         finding for finding in findings
         if issue in finding.get("issue", "")
-        and "Cross-File Data Flow" in finding.get("issue", "")
+        and (
+            "Cross-File Data Flow" in finding.get("issue", "")
+            or "(Data Flow)" in finding.get("issue", "")
+        )
     ]
 
 

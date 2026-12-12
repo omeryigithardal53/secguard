@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
 from secguard.scanner import (
+    DEFAULT_MAX_FILE_SIZE,
     finding_cwe_ids,
     filter_findings_by_changed_lines,
     normalize_cwe_id,
@@ -415,6 +416,18 @@ def scan(
         "--no-cache",
         help="Disable reading and writing the local .secguard-cache.json cache.",
     ),
+    max_file_size: int = typer.Option(
+        DEFAULT_MAX_FILE_SIZE,
+        "--max-file-size",
+        min=0,
+        help="Skip files larger than this many bytes; use 0 to disable this limit.",
+    ),
+    workers: int = typer.Option(
+        min(8, os.cpu_count() or 4),
+        "--workers",
+        min=1,
+        help="Number of worker threads used for file scanning.",
+    ),
     diff: Optional[str] = typer.Option(None, "--diff", help="Scan only changed Git files and lines; optionally provide a base ref (default: HEAD)."),
     history: bool = typer.Option(
         False,
@@ -559,11 +572,31 @@ def scan(
             or parameter.kind is inspect.Parameter.VAR_KEYWORD
             for parameter in scanner_parameters
         )
+        supports_max_file_size = any(
+            (
+                parameter.name == "max_file_size"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
+        supports_workers = any(
+            (
+                parameter.name == "workers"
+                and parameter.kind is not inspect.Parameter.POSITIONAL_ONLY
+            )
+            or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in scanner_parameters
+        )
         scan_options = {}
         if supports_cache:
             scan_options["use_cache"] = not no_cache
         if supports_baseline:
             scan_options["baseline_fingerprints"] = baseline_fingerprints
+        if supports_max_file_size:
+            scan_options["max_file_size"] = max_file_size
+        if supports_workers:
+            scan_options["workers"] = workers
         return scan_directory(path, **scan_options)
 
     baseline_manager = BaselineManager()

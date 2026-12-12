@@ -5,6 +5,7 @@ import inspect
 import io
 import json
 import math
+import os
 import re
 import struct
 import subprocess
@@ -76,6 +77,7 @@ from secguard.analyzers.iac import (
     _scan_github_actions_workflow,
     _scan_kubernetes_manifest,
     _scan_terraform_configuration,
+    _terraform_module_findings,
     _terraform_block_end,
     _terraform_brace_delta,
     _terraform_open_ingress_line,
@@ -84,6 +86,8 @@ from secguard.analyzers.iac import (
 from secguard.analyzers.php_c_taint import (
     C_EXTENSIONS,
     _cross_file_php_c_taint_findings,
+    _php_sanitized_command_lines,
+    _php_sanitized_command_sink_lines,
 )
 from secguard.analyzers.suppressions import (
     _ISSUE_CWE_PATTERNS,
@@ -127,7 +131,7 @@ except ImportError:
 # Supported extensions.
 # ---------------------------------------------------------------------------
 TEXT_EXTENSIONS = {
-    ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+    ".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".css",
     ".php", ".html",
     ".txt", ".log", ".md", ".env", ".json",
     ".yml", ".yaml", ".ini", ".conf", ".cfg",
@@ -161,10 +165,21 @@ IGNORED_NON_CODE = {
     ".woff", ".woff2", ".ttf", ".eot", ".otf", ".pyc", ".pyo", ".lock", ".map",
     ".zip", ".gz", ".tar", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".mp3", ".mp4",
     ".o", ".a", ".class", ".jar", ".whl", ".egg", ".db", ".sqlite", ".sqlite3",
-    ".css", ".scss", ".less", ".csv", ".tsv", ".dat", ".pem.pub", ".pub",
+    ".scss", ".less", ".csv", ".tsv", ".dat", ".pem.pub", ".pub",
 }
 
 MAX_TEXT_BYTES = 20 * 1024 * 1024
+DEFAULT_MAX_FILE_SIZE = 1_048_576
+MINIFIED_SAMPLE_BYTES = 8 * 1024
+MINIFIED_FILENAME_SUFFIXES = (
+    ".min.js",
+    ".min.mjs",
+    ".min.cjs",
+    ".min.css",
+    ".bundle.js",
+    ".chunk.js",
+    ".map",
+)
 MAX_BINARY_BYTES = 100 * 1024 * 1024
 MAX_APK_ENTRY_BYTES = 32 * 1024 * 1024
 MAX_APK_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
@@ -180,6 +195,27 @@ SCAN_STATS_LOCK = threading.Lock()
 
 def get_scan_stats() -> dict:
     return SCAN_STATS
+
+
+def _is_known_minified_filename(filename: str) -> bool:
+    return filename.lower().endswith(MINIFIED_FILENAME_SUFFIXES)
+
+
+def _is_minified_content(file_path: Path) -> bool:
+    try:
+        with file_path.open("rb") as source_file:
+            sample = source_file.read(MINIFIED_SAMPLE_BYTES)
+    except OSError:
+        return False
+
+    content, _encoding = decode_source_bytes(sample)
+    nonempty_lines = [line.strip() for line in content.splitlines() if line.strip()]
+    if not nonempty_lines:
+        return False
+    return (
+        max(map(len, nonempty_lines)) > MAX_LINE_LEN
+        or sum(map(len, nonempty_lines)) / len(nonempty_lines) > 500
+    )
 
 
 
@@ -1335,8 +1371,6 @@ def _scan_c_memory(lines: list[str], line_issues: dict[int, str]) -> None:
                 break
 
 
-
-
 # ---------------------------------------------------------------------------
 # Combined scanner for text files
 # ---------------------------------------------------------------------------
@@ -1438,6 +1472,20 @@ def _scan_text_content(
             code_flows=code_flows,
             relative_path=relative_path or filename or "",
         ))
+        if ext == ".php":
+            safe_command_lines = _php_sanitized_command_lines(content)
+            line_issues = {
+                key: issue
+                for key, issue in line_issues.items()
+                if not (
+                    (key[0] if isinstance(key, tuple) else key)
+                    in safe_command_lines
+                    and (
+                        "Dangerous Code / Command Execution" in issue
+                        or "Command Injection Risk" in issue
+                    )
+                )
+            }
 
     if ext in JS_EXTENSIONS:
         decoded_to_sink = re.compile(
@@ -1981,6 +2029,8 @@ def scan_directory(
     target_path: str,
     use_cache: bool = False,
     baseline_fingerprints: set[str] | None = None,
+    max_file_size: int = DEFAULT_MAX_FILE_SIZE,
+    workers: int = min(8, os.cpu_count() or 4),
 ) -> list[dict]:
     """Scan text, code, binary, and APK files in a directory and return suspicious findings.
 
@@ -2012,6 +2062,8 @@ def scan_directory(
             "unsupported": {},
             "parse_errors": [],
             "skipped_large": [],
+            "skipped_large_files": 0,
+            "skipped_minified_files": 0,
             "capped": [],
             "suppressed_findings": 0,
         })
@@ -2052,9 +2104,37 @@ def scan_directory(
         )
 
     file_entries.sort(key=lambda item: item[1])
+    if max_file_size < 0:
+        raise ValueError("max_file_size must be zero or greater")
+    if workers < 1:
+        raise ValueError("workers must be at least 1")
+
+    scan_entries = []
+    skipped_large_paths = []
+    skipped_minified_files = 0
+    for entry in file_entries:
+        file_path, rel_path, ext, size, _mtime_ns = entry
+        if _is_known_minified_filename(file_path.name):
+            skipped_minified_files += 1
+            continue
+        if max_file_size and size > max_file_size:
+            skipped_large_paths.append(rel_path)
+            continue
+        if ext in JS_EXTENSIONS | {".css"} and _is_minified_content(file_path):
+            skipped_minified_files += 1
+            continue
+        scan_entries.append(entry)
+
+    with SCAN_STATS_LOCK:
+        SCAN_STATS["skipped_large"].extend(skipped_large_paths)
+        SCAN_STATS["skipped_large_files"] = len(skipped_large_paths)
+        SCAN_STATS["skipped_minified_files"] = skipped_minified_files
+
     cache = ScanCache(root if root.is_dir() else root.parent) if use_cache else None
     if cache is not None:
         fingerprint_entries = []
+        skipped_paths = set(skipped_large_paths)
+        scanned_paths = {entry[1] for entry in scan_entries}
         for file_path, rel_path, ext, size, mtime_ns in file_entries:
             digest = None
             max_size = (
@@ -2062,7 +2142,13 @@ def scan_directory(
                 else MAX_BINARY_BYTES if ext in BINARY_EXTENSIONS | APK_EXTENSIONS
                 else None
             )
-            if max_size is not None and size <= max_size:
+            if (
+                max_size is not None
+                and size <= max_size
+                and rel_path not in skipped_paths
+                and not _is_known_minified_filename(file_path.name)
+                and rel_path in scanned_paths
+            ):
                 try:
                     digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
                 except OSError:
@@ -2077,10 +2163,12 @@ def scan_directory(
                     "config": {
                         "custom_sanitizers": project_config.custom_sanitizers,
                         "custom_rules": project_config.custom_rules,
+                        "max_file_size": max_file_size,
                     },
                     "cross_file_js_taint": 1,
                     "cross_file_php_c_taint": 1,
                     "inline_suppressions": 1,
+                    "minified_file_filter": 1,
                 },
                 ensure_ascii=False,
                 separators=(",", ":"),
@@ -2094,6 +2182,8 @@ def scan_directory(
                 and isinstance(cached_stats.get("scanned"), int)
                 and isinstance(cached_stats.get("scanned_by_ext"), dict)
                 and isinstance(cached_stats.get("unsupported"), dict)
+                and isinstance(cached_stats.get("skipped_large_files"), int)
+                and isinstance(cached_stats.get("skipped_minified_files"), int)
                 and isinstance(cached_stats.get("suppressed_findings", 0), int)
                 and all(
                     isinstance(cached_stats.get(key), list)
@@ -2125,17 +2215,18 @@ def scan_directory(
             result = _scan_single_file(entry[0], entry[1], entry[2])
         return entry[1], result
 
-    if len(file_entries) > 1:
-        with ThreadPoolExecutor() as executor:
-            scanned_entries = list(executor.map(scan_entry, file_entries))
+    if workers > 1 and len(scan_entries) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            scanned_entries = list(executor.map(scan_entry, scan_entries))
     else:
-        scanned_entries = [scan_entry(entry) for entry in file_entries]
+        scanned_entries = [scan_entry(entry) for entry in scan_entries]
     scanned_entries.sort(key=lambda item: item[0])
 
     unfiltered_findings: list[dict] = []
     python_sources: dict[Path, tuple[str, str]] = {}
     js_ts_sources: dict[Path, tuple[str, str]] = {}
     php_c_sources: dict[Path, tuple[str, str]] = {}
+    terraform_sources: dict[Path, tuple[str, str]] = {}
     for _, (file_findings, python_source, stats) in scanned_entries:
         unfiltered_findings.extend(file_findings)
         if python_source is not None:
@@ -2159,15 +2250,21 @@ def scan_directory(
                 )
             for key in ("parse_errors", "skipped_large", "capped"):
                 SCAN_STATS[key].extend(stats[key])
+            SCAN_STATS["skipped_large_files"] += len(stats["skipped_large"])
 
-    for file_path, rel_path, ext, size, _mtime_ns in file_entries:
-        if (ext != ".php" and ext not in C_EXTENSIONS) or size > MAX_TEXT_BYTES:
+    for file_path, rel_path, ext, size, _mtime_ns in scan_entries:
+        if (
+            (ext != ".php" and ext not in C_EXTENSIONS and ext != ".tf")
+            or size > MAX_TEXT_BYTES
+        ):
             continue
         try:
             content, _encoding = decode_source_bytes(file_path.read_bytes())
         except OSError:
             continue
         php_c_sources[file_path.resolve()] = (rel_path, content)
+        if ext == ".tf":
+            terraform_sources[file_path.resolve()] = (rel_path, content)
 
     unfiltered_findings.extend(
         _cross_file_python_findings(
@@ -2220,13 +2317,37 @@ def scan_directory(
             ) not in php_c_cross_file_keys
         ]
     unfiltered_findings.extend(php_c_cross_file_findings)
+    safe_php_command_sinks = _php_sanitized_command_sink_lines(php_c_sources)
+    if safe_php_command_sinks:
+        unfiltered_findings = [
+            finding for finding in unfiltered_findings
+            if not (
+                (finding.get("file"), finding.get("line"))
+                in safe_php_command_sinks
+                and "Dangerous Code / Command Execution" in finding.get("issue", "")
+            )
+        ]
+    unfiltered_findings.extend(_terraform_module_findings(terraform_sources))
+    strcpy_findings = {
+        (finding.get("file"), finding.get("line"))
+        for finding in unfiltered_findings
+        if finding.get("issue")
+        == "Buffer Overflow Risk (strcpy/strcat/wcscpy)"
+    }
+    if strcpy_findings:
+        unfiltered_findings = [
+            finding for finding in unfiltered_findings
+            if not (
+                finding.get("issue") == "C Buffer Overflow Risk (strcpy)"
+                and (finding.get("file"), finding.get("line")) in strcpy_findings
+            )
+        ]
     unfiltered_findings = sorted(
         unfiltered_findings,
         key=lambda finding: (
             finding.get("file", ""),
-            finding.get("line", 0),
+            finding.get("line") or 0,
             finding.get("issue", ""),
-            finding.get("code", ""),
         ),
     )
     unfiltered_findings = _deduplicate_findings(unfiltered_findings)
@@ -2236,6 +2357,9 @@ def scan_directory(
     )
     with SCAN_STATS_LOCK:
         SCAN_STATS["suppressed_findings"] = suppressed_count
+        SCAN_STATS["parse_errors"].sort()
+        SCAN_STATS["skipped_large"].sort()
+        SCAN_STATS["capped"].sort()
     if cache is not None:
         with SCAN_STATS_LOCK:
             cached_stats = {
@@ -2244,6 +2368,8 @@ def scan_directory(
                 "unsupported": dict(SCAN_STATS["unsupported"]),
                 "parse_errors": list(SCAN_STATS["parse_errors"]),
                 "skipped_large": list(SCAN_STATS["skipped_large"]),
+                "skipped_large_files": SCAN_STATS["skipped_large_files"],
+                "skipped_minified_files": SCAN_STATS["skipped_minified_files"],
                 "capped": list(SCAN_STATS["capped"]),
                 "suppressed_findings": SCAN_STATS["suppressed_findings"],
             }

@@ -655,6 +655,80 @@ def test_recognized_sanitizers_suppress_relevant_sink_findings(
     assert not any(expected_issue in item["issue"] for item in findings)
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "'echo ' + shlex.quote(input())",
+        "f'echo {shlex.quote(input())}'",
+    ],
+)
+def test_quoted_command_components_do_not_trigger_shell_findings(
+    tmp_path,
+    command,
+):
+    target = tmp_path / "quoted_command.py"
+    target.write_text(
+        "import os, shlex\n"
+        "def run():\n"
+        f"    os.system({command})\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert not any(
+        "Command Injection" in item["issue"]
+        or "Dangerous Function Call (os.system)" in item["issue"]
+        for item in findings
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        '"ping -c 1 " + shlex.quote(host)',
+        'f"ping -c 1 {shlex.quote(host)}"',
+        '"ping -c 1 %s" % shlex.quote(host)',
+        '"ping -c 1 {}".format(shlex.quote(host))',
+    ],
+)
+def test_composed_shlex_quoted_command_is_safe_for_shell_true(
+    tmp_path,
+    expression,
+):
+    target = tmp_path / "quoted_subprocess.py"
+    target.write_text(
+        "import shlex, subprocess\n"
+        "host = input()\n"
+        f"command = {expression}\n"
+        "subprocess.run(command, shell=True)\n"
+    )
+
+    findings = scan_directory(str(target))
+
+    assert not any(
+        "Command Injection Risk (subprocess.run shell=True" in item["issue"]
+        for item in findings
+    )
+
+
+def test_subprocess_shell_command_issue_uses_correct_english_spelling(tmp_path):
+    target = tmp_path / "shell_command.py"
+    target.write_text(
+        "import subprocess\n"
+        "def run(command):\n"
+        "    subprocess.run('echo ' + command, shell=True)\n"
+    )
+
+    findings = scan_directory(str(target))
+    command_findings = [
+        item for item in findings if "Command Injection" in item["issue"]
+    ]
+
+    assert command_findings
+    assert all("Command Injection Risk" in item["issue"] for item in command_findings)
+    assert all("Riski" not in item["issue"] for item in command_findings)
+
+
 def test_defusedxml_parser_does_not_trigger_standard_xml_finding(tmp_path):
     target = tmp_path / "safe_xml.py"
     target.write_text(

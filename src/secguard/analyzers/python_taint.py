@@ -3,6 +3,7 @@
 import ast
 import math
 import re
+import string
 from pathlib import Path
 
 SQL_KEYWORDS = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|DROP|UNION)\b", re.IGNORECASE)
@@ -12,6 +13,117 @@ SENSITIVE_LOG_NAME = re.compile(r"(?i)(?:pass(?:word|wd)?|pwd|secret|token|crede
 
 
 _STATIC_UNKNOWN = object()
+
+
+def _is_static_quoted_command_expression(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str)
+    if isinstance(node, ast.Call):
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "format"
+            and isinstance(node.func.value, ast.Constant)
+            and isinstance(node.func.value.value, str)
+            and all(_is_static_quoted_command_expression(arg) for arg in node.args)
+            and all(
+                keyword.arg is not None
+                and _is_static_quoted_command_expression(keyword.value)
+                for keyword in node.keywords
+            )
+        ):
+            try:
+                auto_index = 0
+                for _, field_name, format_spec, conversion in string.Formatter().parse(
+                    node.func.value.value
+                ):
+                    if field_name is None:
+                        continue
+                    if (
+                        format_spec
+                        or conversion is not None
+                        or not (
+                            field_name == ""
+                            or re.fullmatch(r"\d+|[A-Za-z_]\w*", field_name)
+                        )
+                    ):
+                        return False
+                    if field_name.isdigit():
+                        index = int(field_name)
+                        if index >= len(node.args):
+                            return False
+                        value = node.args[index]
+                    elif field_name:
+                        value = next(
+                            (
+                                keyword.value
+                                for keyword in node.keywords
+                                if keyword.arg == field_name
+                            ),
+                            None,
+                        )
+                        if value is None:
+                            return False
+                    else:
+                        if auto_index >= len(node.args):
+                            return False
+                        value = node.args[auto_index]
+                        auto_index += 1
+                    if not _is_static_quoted_command_expression(value):
+                        return False
+            except ValueError:
+                return False
+            return True
+        if (
+            _resolve_ast_name(node.func) == "shlex.quote"
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            return True
+        return False
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        return (
+            _is_static_quoted_command_expression(node.left)
+            and _is_static_quoted_command_expression(node.right)
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+        if not (
+            isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+        ):
+            return False
+        values = node.right.elts if isinstance(node.right, ast.Tuple) else [node.right]
+        if not all(_is_static_quoted_command_expression(value) for value in values):
+            return False
+        placeholders = 0
+        index = 0
+        template = node.left.value
+        while index < len(template):
+            if template[index] != "%":
+                index += 1
+                continue
+            if index + 1 >= len(template) or template[index + 1] not in {"%", "s"}:
+                return False
+            if template[index + 1] == "s":
+                placeholders += 1
+            index += 2
+        return placeholders == len(values)
+    if isinstance(node, ast.JoinedStr):
+        return all(
+            isinstance(part, ast.Constant) and isinstance(part.value, str)
+            or isinstance(part, ast.FormattedValue)
+            and part.conversion == -1
+            and part.format_spec is None
+            and _is_static_quoted_command_expression(part.value)
+            for part in node.values
+        )
+    return False
+
+
+def _resolve_ast_name(node: ast.AST) -> str:
+    try:
+        return ast.unparse(node)
+    except (AttributeError, ValueError):
+        return ""
 
 
 SECRET_NAME = (
@@ -494,10 +606,17 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
     def _is_sanitized_expression(self, node: ast.AST, sink: str) -> bool:
         if self._is_sanitizer(node, sink):
             return True
+        if sink == "command" and self._is_safe_quoted_command(node):
+            return True
         return (
             isinstance(node, ast.Name)
             and sink in self.sanitized_sinks.get(node.id, set())
         )
+
+    def _is_safe_quoted_command(self, node: ast.AST) -> bool:
+        if isinstance(node, ast.Name):
+            return "command" in self.sanitized_sinks.get(node.id, set())
+        return _is_static_quoted_command_expression(node)
 
     def _is_jinja_template_factory(self, node: ast.AST) -> bool:
         return self._resolve_name(node) in {
@@ -826,8 +945,11 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             isinstance(value, ast.Constant)
             or self._is_sanitizer(value)
             or isinstance(value, ast.Name) and value.id in self.sanitized_vars
+            or self._is_safe_quoted_command(value)
         )
         value_sanitizers = self._sanitizer_sinks(value)
+        if self._is_safe_quoted_command(value):
+            value_sanitizers.add("command")
         if isinstance(value, ast.Name):
             value_sanitizers.update(self.sanitized_sinks.get(value.id, set()))
         for name in self._target_names(target):
@@ -2356,7 +2478,7 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
                             continue
                         source_suffix = f"; source line {command_taint[0]}" if command_taint else ""
                         issue = (
-                            f"Command Injection Riski ({func_name} "
+                            f"Command Injection Risk ({func_name} "
                             f"shell=True{source_suffix})"
                         )
                         if command_taint:
@@ -2670,6 +2792,8 @@ def _expression_attributes(node: ast.AST | None) -> set[str]:
 
 
 def _project_sanitizer_sinks(node: ast.AST | None) -> set[str]:
+    if isinstance(node, ast.AST) and _is_static_quoted_command_expression(node):
+        return {"command"}
     if not isinstance(node, ast.Call):
         return set()
     try:

@@ -8,6 +8,159 @@ from secguard.analyzers.js_taint import _tree_sitter_parser
 C_EXTENSIONS = {".c", ".h", ".cpp", ".cc", ".hpp"}
 
 
+def _is_safe_php_shell_expression(expression: str) -> bool:
+    """Return whether an expression contains only string literals and shell escaping."""
+    sanitizers = re.compile(
+        r"(?<![\w$])\\?(?:escapeshellarg|escapeshellcmd)\s*\(",
+        re.IGNORECASE,
+    )
+    index = 0
+    has_sanitizer = False
+
+    def quoted_end(start: int) -> int | None:
+        quote = expression[start]
+        cursor = start + 1
+        while cursor < len(expression):
+            char = expression[cursor]
+            if char == "\\":
+                cursor += 2
+                continue
+            if char == quote:
+                return cursor + 1
+            if quote == '"' and char == "$":
+                return None
+            cursor += 1
+        return None
+
+    def call_end(open_paren: int) -> int | None:
+        depth = 1
+        cursor = open_paren + 1
+        quote = None
+        while cursor < len(expression):
+            char = expression[cursor]
+            if quote:
+                if char == "\\":
+                    cursor += 2
+                    continue
+                if char == quote:
+                    quote = None
+            elif char in {"'", '"'}:
+                quote = char
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    return cursor + 1
+            cursor += 1
+        return None
+
+    while True:
+        while index < len(expression) and expression[index].isspace():
+            index += 1
+        if index >= len(expression):
+            return has_sanitizer
+        if expression[index] in {"'", '"'}:
+            end = quoted_end(index)
+            if end is None:
+                return False
+            index = end
+        else:
+            match = sanitizers.match(expression, index)
+            if not match:
+                return False
+            open_paren = expression.find("(", match.start(), match.end())
+            end = call_end(open_paren)
+            if end is None or not expression[open_paren + 1:end - 1].strip():
+                return False
+            has_sanitizer = True
+            index = end
+        while index < len(expression) and expression[index].isspace():
+            index += 1
+        if index == len(expression):
+            return has_sanitizer
+        if expression[index] != ".":
+            return False
+        index += 1
+
+
+def _php_sanitized_command_lines(content: str) -> set[int]:
+    parser = _tree_sitter_parser(".php")
+    if parser is None:
+        return set()
+    data = content.encode("utf-8", errors="ignore")
+    root = parser.parse(data).root_node
+
+    def nodes(node):
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            yield current
+            pending.extend(reversed(current.children))
+
+    def text(node):
+        return data[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
+
+    scopes: dict[tuple[int, int], list] = {}
+    for operation in nodes(root):
+        if operation.type not in {
+            "assignment_expression",
+            "function_call_expression",
+            "member_call_expression",
+            "call_expression",
+        }:
+            continue
+        scope_node = root
+        ancestor = operation.parent
+        while ancestor is not None:
+            if ancestor.type in {"function_definition", "method_declaration"}:
+                scope_node = ancestor.child_by_field_name("body") or ancestor
+                break
+            ancestor = ancestor.parent
+        scopes.setdefault(
+            (scope_node.start_byte, scope_node.end_byte), []
+        ).append(operation)
+
+    safe_lines = set()
+    for operations in scopes.values():
+        escaped = set()
+        for operation in sorted(operations, key=lambda node: node.start_byte):
+            if operation.type == "assignment_expression":
+                left = operation.child_by_field_name("left")
+                right = operation.child_by_field_name("right")
+                if left is None or right is None:
+                    continue
+                target = re.fullmatch(r"\s*\$([A-Za-z_]\w*)\s*", text(left))
+                if target is None:
+                    continue
+                name = target.group(1)
+                if _is_safe_php_shell_expression(text(right)):
+                    escaped.add(name)
+                else:
+                    escaped.discard(name)
+                continue
+
+            callee = (
+                operation.child_by_field_name("function")
+                or operation.child_by_field_name("name")
+            )
+            if callee is None:
+                continue
+            name = text(callee).strip().rsplit("->", 1)[-1].rsplit("::", 1)[-1]
+            if name.lower() not in {"shell_exec", "exec", "system", "passthru"}:
+                continue
+            arguments = operation.child_by_field_name("arguments")
+            args = list(arguments.named_children) if arguments else []
+            if not args:
+                continue
+            command = re.fullmatch(
+                r"\s*\$([A-Za-z_]\w*)\s*", text(args[0])
+            )
+            if command and command.group(1) in escaped:
+                safe_lines.add(operation.start_point[0] + 1)
+    return safe_lines
+
+
 def _cross_file_php_c_taint_findings(
     root: Path,
     sources: dict[Path, tuple[str, str]],
@@ -30,7 +183,10 @@ def _cross_file_php_c_taint_findings(
             "root": parser.parse(content_bytes).root_node,
             "ext": ext,
         }
-    if len(parsed) < 2:
+    if not parsed or (
+        len(parsed) == 1
+        and next(iter(parsed.values()))["ext"] != ".php"
+    ):
         return []
 
     def nodes(node):
@@ -145,7 +301,10 @@ def _cross_file_php_c_taint_findings(
             )
             if not include_name:
                 continue
-            if info["ext"] == ".php" and "__DIR__" in match.group(0):
+            if info["ext"] == ".php" and re.search(
+                r"\b(?:__DIR__|dirname\s*\(\s*__FILE__\s*\))",
+                match.group(0),
+            ):
                 include_name = include_name.lstrip("/")
             candidate = (path.parent / include_name).resolve()
             if candidate in parsed and candidate != path:
@@ -217,6 +376,10 @@ def _cross_file_php_c_taint_findings(
         if ext == ".php":
             if name in {"system", "exec", "shell_exec", "passthru", "popen", "proc_open", "pcntl_exec"}:
                 return "command"
+            if name in {
+                "readfile", "file_get_contents", "fopen", "unlink",
+            } and arg_index == 0:
+                return "path"
             if name in {"query", "mysqli_query", "mysql_query"}:
                 return "sql"
             if name in {"include", "include_once", "require", "require_once"}:
@@ -240,6 +403,12 @@ def _cross_file_php_c_taint_findings(
                 return bool(re.search(r"\b(?:intval|int|floatval)\s*\(", expression))
             if kind == "file":
                 return bool(re.search(r"\b(?:basename|realpath)\s*\(", expression))
+            if kind == "xss":
+                return bool(re.search(
+                    r"\b(?:htmlspecialchars|htmlentities|strip_tags|"
+                    r"esc_html|esc_attr|json_encode)\s*\(",
+                    expression,
+                ))
         if kind == "command":
             return bool(re.search(r"\b(?:strtol|strtoul|strtoull)\s*\(", expression))
         return False
@@ -297,7 +466,11 @@ def _cross_file_php_c_taint_findings(
                     tainted[target] = ("source", key[0], right.start_point[0] + 1)
                 else:
                     origin = next((value for name, value in tainted.items() if refs(expression, name)), None)
-                    if origin is not None and not re.search(r"\b(?:escapeshellarg|intval|strtol|strtoul)\s*\(", expression):
+                    if origin is not None and not re.search(
+                        r"\b(?:escapeshellarg|escapeshellcmd|intval|floatval|"
+                        r"strtol|strtoul)\s*\(",
+                        expression,
+                    ):
                         tainted[target] = origin
                     else:
                         tainted.pop(target, None)
@@ -340,6 +513,19 @@ def _cross_file_php_c_taint_findings(
                             "line": include.start_point[0] + 1,
                             "code": expression,
                         })
+                for output in body_nodes:
+                    if output.type not in {"echo_statement", "print_intrinsic"}:
+                        continue
+                    expression = text(output, info)
+                    if (
+                        refs(expression, parameter)
+                        and not sanitizer_applies(expression, "xss", ".php")
+                    ):
+                        summary["param_sinks"].setdefault(param_index, {
+                            "kind": "xss",
+                            "line": output.start_point[0] + 1,
+                            "code": expression,
+                        })
             for returned in returns:
                 expression = text(returned, info)
                 if source_match(expression, info["ext"]):
@@ -359,18 +545,33 @@ def _cross_file_php_c_taint_findings(
 
     def add_finding(source_path, source_line, call_path, call_line, call_code, sink_path, sink):
         info = parsed[sink_path]
+        if (
+            info["ext"] == ".php"
+            and sink["kind"] == "command"
+            and source_path == sink_path
+        ):
+            return
         source_rel = parsed[source_path]["relative"]
         sink_rel = info["relative"]
         issue_label = {
             "command": "Command Injection Risk",
             "sql": "SQL Injection Risk",
             "file": "Local File Inclusion Risk",
+            "path": "PHP Path Traversal Risk",
+            "xss": "Cross-Site Scripting (XSS) Risk",
             "format": "Format String Vulnerability",
             "buffer": "C Buffer Overflow Risk",
         }[sink["kind"]]
-        issue = (
-            f"{issue_label} (Cross-File Data Flow: "
-            f"{source_rel} -> {sink_rel})"
+        flow_label = (
+            f"Cross-File Data Flow: {source_rel} -> {sink_rel}"
+            if source_rel != sink_rel
+            else "Data Flow"
+        )
+        issue = f"{issue_label} ({flow_label})"
+        context_label = (
+            "Cross-file data flow"
+            if source_rel != sink_rel
+            else "Data flow"
         )
         key = (sink_rel, sink["line"], issue)
         if key in emitted:
@@ -420,7 +621,7 @@ def _cross_file_php_c_taint_findings(
             "issue": issue,
             "code": sink["code"][:500],
             "context": (
-                f"Cross-file data flow:\nSource {source_rel}:{source_line}\n"
+                f"{context_label}:\nSource {source_rel}:{source_line}\n"
                 f"Call {parsed[call_path]['relative']}:{call_line}: {call_code}\n"
                 f"Sink {sink_rel}:{sink['line']}: {sink['code']}"
             ),
@@ -447,7 +648,7 @@ def _cross_file_php_c_taint_findings(
                 if node.type in {
                     "assignment_expression", "init_declarator",
                     "function_call_expression", "member_call_expression",
-                    "call_expression",
+                    "call_expression", "echo_statement", "print_intrinsic",
                 }
             ]
             for operation in sorted(operations, key=lambda node: node.start_byte):
@@ -511,7 +712,8 @@ def _cross_file_php_c_taint_findings(
                             None,
                         )
                     if origin is not None and not re.search(
-                        r"\b(?:escapeshellarg|escapeshellcmd|intval|strtol|strtoul)\s*\(",
+                            r"\b(?:escapeshellarg|escapeshellcmd|intval|floatval|"
+                            r"strtol|strtoul)\s*\(",
                         expression,
                     ):
                         tainted[target] = {"origin": origin}
@@ -535,20 +737,66 @@ def _cross_file_php_c_taint_findings(
                         tainted[target] = {
                             "origin": (caller_path, operation.start_point[0] + 1)
                         }
+                if caller_info["ext"] == ".php" and operation.type in {
+                    "echo_statement", "print_intrinsic",
+                }:
+                    expression = text(operation, caller_info)
+                    if not sanitizer_applies(expression, "xss", ".php"):
+                        origin = (
+                            (caller_path, operation.start_point[0] + 1)
+                            if source_match(expression, ".php")
+                            else next(
+                                (
+                                    item["origin"]
+                                    for name, item in tainted.items()
+                                    if refs(expression, name)
+                                ),
+                                None,
+                            )
+                        )
+                        if origin is not None:
+                            add_finding(
+                                origin[0], origin[1], caller_path,
+                                operation.start_point[0] + 1, expression,
+                                caller_path,
+                                {
+                                    "kind": "xss",
+                                    "line": operation.start_point[0] + 1,
+                                    "code": expression,
+                                },
+                            )
+                    continue
                 for index, argument in enumerate(arguments):
                     expression = text(argument, caller_info)
                     kind = sink_kind(callee, caller_info["ext"], index)
+                    source = None
+                    if kind and not sanitizer_applies(
+                        expression, kind, caller_info["ext"]
+                    ):
+                        if source_match(expression, caller_info["ext"]):
+                            source = (
+                                caller_path,
+                                argument.start_point[0] + 1,
+                            )
+                        else:
+                            source = next(
+                                (
+                                    item["origin"]
+                                    for name, item in tainted.items()
+                                    if refs(expression, name)
+                                    and not item.get("return")
+                                ),
+                                None,
+                            )
                     if (
-                        kind
-                        and source_match(expression, caller_info["ext"])
-                        and not sanitizer_applies(expression, kind, caller_info["ext"])
+                        source is not None
                         and not guarded_by_allowlist(
                             scope, operation, expression, caller_info
                         )
                     ):
                         add_finding(
-                            caller_path,
-                            argument.start_point[0] + 1,
+                            source[0],
+                            source[1],
                             caller_path,
                             operation.start_point[0] + 1,
                             text(operation, caller_info),
@@ -563,8 +811,6 @@ def _cross_file_php_c_taint_findings(
                     target_path, target_function = resolved
                     target_summary = summaries.get((target_path, callee))
                     if not target_summary:
-                        continue
-                    if target_path == caller_path:
                         continue
                     # Interprocedural parameter-to-sink and source-return summaries.
                     for parameter_index, sink in target_summary["param_sinks"].items():
@@ -657,4 +903,134 @@ def _cross_file_php_c_taint_findings(
                             caller_path, sink,
                         )
     return results
+
+
+def _php_sanitized_command_sink_lines(
+    sources: dict[Path, tuple[str, str]],
+) -> set[tuple[str, int]]:
+    """Find command sinks whose function parameters receive escaped arguments."""
+    parser = _tree_sitter_parser(".php")
+    if parser is None:
+        return set()
+    parsed = {}
+    for path, (relative, content) in sources.items():
+        if path.suffix.lower() != ".php":
+            continue
+        data = content.encode("utf-8", errors="ignore")
+        parsed[path.resolve()] = {
+            "relative": relative,
+            "content": content,
+            "bytes": data,
+            "root": parser.parse(data).root_node,
+        }
+
+    def nodes(node):
+        pending = [node]
+        while pending:
+            current = pending.pop()
+            yield current
+            pending.extend(reversed(current.children))
+
+    def text(node, info):
+        return info["bytes"][node.start_byte:node.end_byte].decode(
+            "utf-8", errors="ignore"
+        )
+
+    def call_name(call, info):
+        callee = call.child_by_field_name("function") or call.child_by_field_name("name")
+        return text(callee, info).strip().rsplit("->", 1)[-1].rsplit("::", 1)[-1] if callee else ""
+
+    def arguments(call):
+        argument_node = call.child_by_field_name("arguments")
+        return list(argument_node.named_children) if argument_node else []
+
+    functions: dict[str, list[dict]] = {}
+    scopes = []
+    for info in parsed.values():
+        scopes.append((info["root"], info))
+        for node in nodes(info["root"]):
+            if node.type != "function_definition":
+                continue
+            name_node = node.child_by_field_name("name")
+            params_node = node.child_by_field_name("parameters")
+            body = node.child_by_field_name("body")
+            if name_node is None or params_node is None or body is None:
+                continue
+            params = [
+                text(parameter.child_by_field_name("name"), info).lstrip("$")
+                for parameter in params_node.named_children
+                if parameter.child_by_field_name("name") is not None
+            ]
+            function = {
+                "params": params,
+                "sinks": {},
+                "info": info,
+            }
+            for call in nodes(body):
+                if call.type not in {
+                    "function_call_expression", "member_call_expression",
+                    "call_expression",
+                }:
+                    continue
+                if call_name(call, info) not in {
+                    "shell_exec", "exec", "system", "passthru",
+                }:
+                    continue
+                for index, argument in enumerate(arguments(call)):
+                    expression = text(argument, info)
+                    for parameter_index, parameter in enumerate(params):
+                        if re.search(
+                            rf"(?<![\w$])\$?{re.escape(parameter)}(?![\w$])",
+                            expression,
+                        ):
+                            function["sinks"].setdefault(parameter_index, []).append(
+                                call.start_point[0] + 1
+                            )
+            functions.setdefault(text(name_node, info), []).append(function)
+            scopes.append((body, info))
+
+    safe_lines = set()
+    sanitizers = re.compile(r"\b(?:escapeshellarg|escapeshellcmd)\s*\(", re.I)
+    for scope, info in scopes:
+        escaped = set()
+        scope_nodes = list(nodes(scope))
+        for operation in sorted(scope_nodes, key=lambda node: node.start_byte):
+            if operation.type in {"assignment_expression", "init_declarator"}:
+                left = operation.child_by_field_name("left") or operation.child_by_field_name("declarator")
+                right = operation.child_by_field_name("right") or operation.child_by_field_name("value")
+                if left is None or right is None:
+                    continue
+                target_match = re.search(r"\$?([A-Za-z_]\w*)", text(left, info))
+                if not target_match:
+                    continue
+                target = target_match.group(1)
+                if _is_safe_php_shell_expression(text(right, info)):
+                    escaped.add(target)
+                else:
+                    escaped.discard(target)
+                continue
+
+            if operation.type not in {
+                "function_call_expression", "member_call_expression",
+                "call_expression",
+            }:
+                continue
+            callee = call_name(operation, info)
+            args = arguments(operation)
+            for function in functions.get(callee, ()):
+                for parameter_index, sink_lines in function["sinks"].items():
+                    if parameter_index >= len(args):
+                        continue
+                    expression = text(args[parameter_index], info)
+                    refs = re.findall(r"\$([A-Za-z_]\w*)", expression)
+                    safely_escaped = bool(sanitizers.search(expression)) or (
+                        refs and all(name in escaped for name in refs)
+                    )
+                    if safely_escaped:
+                        target_info = function["info"]
+                        relative = target_info["relative"]
+                        safe_lines.update(
+                            (relative, lineno) for lineno in sink_lines
+                        )
+    return safe_lines
 

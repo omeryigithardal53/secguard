@@ -115,6 +115,25 @@ def test_c_bounded_string_alternatives_do_not_report_taint_flow(tmp_path):
     assert not any("Buffer Overflow" in item["issue"] for item in findings)
 
 
+def test_c_strcpy_findings_are_deduplicated_by_file_and_line(tmp_path):
+    target = tmp_path / "copy.c"
+    target.write_text(
+        "void copy(char *destination, const char *source) {\n"
+        "  strcpy(destination, source);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+
+    findings = [
+        item for item in _findings(target)
+        if "strcpy" in item["issue"]
+    ]
+
+    assert [item["issue"] for item in findings] == [
+        "Buffer Overflow Risk (strcpy/strcat/wcscpy)"
+    ]
+
+
 def test_diff_keeps_findings_with_changed_code_flow_and_filters_other_lines(
     tmp_path,
     monkeypatch,

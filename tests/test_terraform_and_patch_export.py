@@ -101,6 +101,46 @@ def test_terraform_ignores_secure_settings(tmp_path):
     assert scan_directory(str(target)) == []
 
 
+def test_terraform_open_ingress_cidr_flows_through_module_variable(tmp_path):
+    root = tmp_path / "main.tf"
+    root.write_text(
+        'variable "public_cidr" { default = "0.0.0.0/0" }\n'
+        'module "network" {\n'
+        '  source = "./modules/network"\n'
+        '  ingress_cidr = var.public_cidr\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    module = tmp_path / "modules" / "network" / "main.tf"
+    module.parent.mkdir(parents=True)
+    module.write_text(
+        'variable "ingress_cidr" {}\n'
+        'resource "aws_security_group" "open" {\n'
+        '  ingress {\n'
+        '    from_port = 22\n'
+        '    to_port = 22\n'
+        '    protocol = "tcp"\n'
+        '    cidr_blocks = [var.ingress_cidr]\n'
+        '  }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    findings = scan_directory(str(tmp_path))
+
+    assert [
+        (item["file"], item["line"], item["issue"])
+        for item in findings
+        if "unrestricted inbound security group traffic" in item["issue"]
+    ] == [
+        (
+            "modules/network/main.tf",
+            7,
+            "Terraform: unrestricted inbound security group traffic",
+        )
+    ]
+
+
 def test_fix_exports_git_apply_patch_without_modifying_target(
     tmp_path,
     monkeypatch,

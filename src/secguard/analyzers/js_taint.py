@@ -649,6 +649,15 @@ def _tree_sitter_taint_findings(
                     issue = "Code Execution Risk (Tree-sitter Taint Flow)"
             elif re.search(r"(?:^|\.)query$", effective_callee) and is_tainted:
                 issue = "SQL Injection (Tree-sitter Taint Flow)"
+            elif (
+                re.match(
+                    r"^(?:res|response)\s*\.\s*(?:type|status|set)\s*\(",
+                    effective_callee,
+                )
+                and re.search(r"\.\s*send\s*$", effective_callee)
+                and is_tainted
+            ):
+                issue = "XSS (Tree-sitter Taint Flow: Express response send)"
         elif is_php:
             if re.search(r"(?:^|::|->)(?:system|exec|shell_exec|passthru|unserialize)$", effective_callee):
                 if is_tainted or effective_callee.endswith("unserialize"):
@@ -1421,19 +1430,27 @@ def _cross_file_js_taint_findings(
             *chain,
             f"{sink_relative}:{sink_line} ({sink_code[:160]})",
         ])
+        source_relative = parsed[source_path]["relative"]
+        flow_label = (
+            f"Cross-File Data Flow: {source_relative} -> {sink_relative}"
+            if source_relative != sink_relative
+            else "Data Flow"
+        )
+        context_label = (
+            "Cross-file data flow"
+            if source_relative != sink_relative
+            else "Data flow"
+        )
         results.append({
             "file": sink_relative,
             "abs_path": str(sink_path),
             "line": sink_line,
             "is_binary": False,
-            "issue": (
-                f"{issue_name(kind)} (Cross-File Data Flow: "
-                f"{parsed[source_path]['relative']} -> {sink_relative})"
-            ),
+            "issue": f"{issue_name(kind)} ({flow_label})",
             "code": sink_code[:500],
             "context": (
-                "Cross-file data flow:\n"
-                f"Source {parsed[source_path]['relative']}:{source_line}\n"
+                f"{context_label}:\n"
+                f"Source {source_relative}:{source_line}\n"
                 f"Call {parsed[call_path]['relative']}:{call_line}: {call_code}\n"
                 f"Sink {sink_relative}:{sink_line}: {sink_code}"
             ),
