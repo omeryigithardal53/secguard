@@ -20,3 +20,4 @@ results.json
 .secguard-cache.json
 .secguard-baseline.json
 GEMINI.md
+stresspack.py
