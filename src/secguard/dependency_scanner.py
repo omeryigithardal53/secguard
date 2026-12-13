@@ -1,12 +1,18 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import re
 import sys
 from pathlib import Path
+from threading import Lock
+from urllib.parse import quote
 
 import httpx
 
 OSV_QUERY_BATCH_URL = "https://api.osv.dev/v1/querybatch"
+OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{vuln_id}"
 OSV_TIMEOUT_SECONDS = 10.0
+OSV_HYDRATE_WORKERS = 8
 IGNORED_DIRECTORIES = {".git", ".venv", "venv", "node_modules", "__pycache__"}
 REQUIREMENT_PATTERN = re.compile(
     r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]+\])?\s*"
@@ -305,8 +311,86 @@ def _fixed_version(vulnerability: dict, package: dict) -> str | None:
     return None
 
 
+def _cvss_roundup(value: float) -> float:
+    int_input = round(value * 100000)
+    if (int_input % 10000) == 0:
+        return int_input / 100000.0
+    return (math.floor(int_input / 10000) + 1) / 10.0
+
+
+def _cvss_vector_to_score(vector: str) -> float | None:
+    """Parse a CVSS v3.0, v3.1, or (if `cvss` is installed) v4.0 vector string."""
+    if not isinstance(vector, str):
+        return None
+    cleaned = vector.strip()
+    match = re.match(r"^CVSS:(3\.0|3\.1|4\.0)/(.+)$", cleaned)
+    if not match:
+        return None
+    version, body = match.groups()
+
+    if version == "4.0":
+        try:
+            from cvss import CVSS4  # type: ignore[import-not-found]
+        except ImportError:
+            return None
+        try:
+            return float(CVSS4(cleaned).base_score)
+        except Exception:
+            return None
+
+    metrics: dict[str, str] = {}
+    for part in body.split("/"):
+        if ":" not in part:
+            continue
+        key, val = part.split(":", 1)
+        metrics[key.strip().upper()] = val.strip().upper()
+
+    av_weights = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
+    ac_weights = {"L": 0.77, "H": 0.44}
+    cia_weights = {"H": 0.56, "L": 0.22, "N": 0.0}
+
+    required = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+    if any(k not in metrics for k in required):
+        return None
+    scope = metrics["S"]
+    if scope not in {"U", "C"}:
+        return None
+    pr_weights = (
+        {"N": 0.85, "L": 0.62, "H": 0.27}
+        if scope == "U"
+        else {"N": 0.85, "L": 0.68, "H": 0.50}
+    )
+    ui_weights = {"N": 0.85, "R": 0.62}
+    try:
+        av = av_weights[metrics["AV"]]
+        ac = ac_weights[metrics["AC"]]
+        pr = pr_weights[metrics["PR"]]
+        ui = ui_weights[metrics["UI"]]
+        c = cia_weights[metrics["C"]]
+        i = cia_weights[metrics["I"]]
+        a = cia_weights[metrics["A"]]
+    except KeyError:
+        return None
+
+    iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
+    if scope == "U":
+        impact = 6.42 * iss
+    else:
+        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
+    if impact <= 0:
+        return 0.0
+    exploitability = 8.22 * av * ac * pr * ui
+    raw = (
+        min(impact + exploitability, 10.0)
+        if scope == "U"
+        else min(1.08 * (impact + exploitability), 10.0)
+    )
+    return _cvss_roundup(raw)
+
+
 def _severity(vulnerability: dict) -> str:
     database_specific = vulnerability.get("database_specific") or {}
+    ecosystem_specific = vulnerability.get("ecosystem_specific") or {}
     candidates = []
 
     def add_name(value):
@@ -319,6 +403,10 @@ def _severity(vulnerability: dict) -> str:
             candidates.append(normalized)
 
     def add_score(value):
+        if isinstance(value, str):
+            parsed_score = _cvss_vector_to_score(value)
+            if parsed_score is not None:
+                value = parsed_score
         try:
             score = float(value)
         except (TypeError, ValueError, OverflowError):
@@ -334,16 +422,28 @@ def _severity(vulnerability: dict) -> str:
 
     if isinstance(database_specific, dict):
         add_name(database_specific.get("severity"))
+    if isinstance(ecosystem_specific, dict):
+        add_name(ecosystem_specific.get("severity"))
+    affected_packages = vulnerability.get("affected")
+    if isinstance(affected_packages, list):
+        for affected in affected_packages:
+            if not isinstance(affected, dict):
+                continue
+            affected_eco = affected.get("ecosystem_specific")
+            if isinstance(affected_eco, dict):
+                add_name(affected_eco.get("severity"))
     for key in ("severity", "severities"):
         entries = vulnerability.get(key)
         if isinstance(entries, str):
             add_name(entries)
+            add_score(entries)
         elif isinstance(entries, dict):
             entries = list(entries.values())
         if isinstance(entries, list):
             for entry in entries:
                 if isinstance(entry, str):
                     add_name(entry)
+                    add_score(entry)
                 elif isinstance(entry, dict):
                     add_name(entry.get("severity") or entry.get("level"))
                     add_score(entry.get("score"))
@@ -439,6 +539,106 @@ def _findings_for_vulnerability(vulnerability: dict, package: dict) -> list[dict
     return findings
 
 
+def _needs_hydration(vulnerability: dict) -> bool:
+    """Return True when an OSV querybatch entry is a minimal stub lacking metadata."""
+    vuln_id = vulnerability.get("id")
+    if not isinstance(vuln_id, str) or not vuln_id.strip():
+        return False
+    metadata_keys = (
+        "severity",
+        "severities",
+        "database_specific",
+        "ecosystem_specific",
+        "affected",
+        "summary",
+        "details",
+    )
+    return not any(key in vulnerability for key in metadata_keys)
+
+
+def _fetch_osv_vuln(
+    vuln_id: str,
+    cache: dict[str, dict | None],
+    lock: Lock | None = None,
+) -> dict | None:
+    if lock is not None:
+        with lock:
+            if vuln_id in cache:
+                return cache[vuln_id]
+    elif vuln_id in cache:
+        return cache[vuln_id]
+
+    url = OSV_VULN_URL.format(vuln_id=quote(vuln_id, safe=""))
+    data: dict | None = None
+    try:
+        response = httpx.get(url, timeout=OSV_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        payload = response.json()
+        if isinstance(payload, dict):
+            data = payload
+    except (httpx.HTTPError, AttributeError, TypeError, ValueError):
+        data = None
+
+    if lock is not None:
+        with lock:
+            cache[vuln_id] = data
+    else:
+        cache[vuln_id] = data
+    return data
+
+
+def _hydrate_vulnerability(
+    vulnerability: dict,
+    cache: dict[str, dict | None],
+    lock: Lock | None = None,
+) -> dict:
+    """Hydrate minimal OSV querybatch stubs and resolve missing severity via aliases."""
+    hydrated = vulnerability
+    vuln_id = hydrated.get("id")
+    if _needs_hydration(hydrated) and isinstance(vuln_id, str):
+        full = _fetch_osv_vuln(vuln_id, cache, lock)
+        if isinstance(full, dict):
+            hydrated = {**hydrated, **full}
+
+    if _severity(hydrated) == "UNKNOWN":
+        aliases = hydrated.get("aliases")
+        if isinstance(aliases, list):
+            ordered_aliases = [
+                a for a in aliases
+                if isinstance(a, str) and a.upper().startswith("GHSA-")
+            ] + [
+                a for a in aliases
+                if isinstance(a, str) and a.upper().startswith("CVE-")
+            ]
+            for alias_id in ordered_aliases:
+                if alias_id == hydrated.get("id"):
+                    continue
+                alias_data = _fetch_osv_vuln(alias_id, cache, lock)
+                if not isinstance(alias_data, dict):
+                    continue
+                if _severity(alias_data) != "UNKNOWN":
+                    merged = dict(hydrated)
+                    for field in ("severity", "severities"):
+                        if alias_data.get(field) and not merged.get(field):
+                            merged[field] = alias_data[field]
+                    alias_db = alias_data.get("database_specific")
+                    if isinstance(alias_db, dict):
+                        merged_db = dict(merged.get("database_specific") or {})
+                        if alias_db.get("severity") and not merged_db.get("severity"):
+                            merged_db["severity"] = alias_db["severity"]
+                        if alias_db.get("cwe_ids") and not merged_db.get("cwe_ids"):
+                            merged_db["cwe_ids"] = alias_db["cwe_ids"]
+                        merged["database_specific"] = merged_db
+                    alias_eco = alias_data.get("ecosystem_specific")
+                    if isinstance(alias_eco, dict) and alias_eco.get("severity"):
+                        merged_eco = dict(merged.get("ecosystem_specific") or {})
+                        merged_eco.setdefault("severity", alias_eco["severity"])
+                        merged["ecosystem_specific"] = merged_eco
+                    hydrated = merged
+                    break
+    return hydrated
+
+
 def scan_dependencies(target_path: str | Path) -> list[dict]:
     """Scan supported manifests and query OSV.dev for resolved or ranged packages."""
     root = Path(target_path).resolve()
@@ -490,6 +690,36 @@ def scan_dependencies(target_path: str | Path) -> list[dict]:
         )
         return []
 
+    # Pre-fetch full OSV vulnerability records in parallel for querybatch stubs.
+    vuln_cache: dict[str, dict | None] = {}
+    cache_lock = Lock()
+    ids_to_hydrate: list[str] = []
+    seen_ids: set[str] = set()
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        vulns = result.get("vulns")
+        if not isinstance(vulns, list):
+            continue
+        for vulnerability in vulns:
+            if not isinstance(vulnerability, dict):
+                continue
+            if _needs_hydration(vulnerability):
+                vid = vulnerability["id"]
+                if vid not in seen_ids:
+                    seen_ids.add(vid)
+                    ids_to_hydrate.append(vid)
+
+    if ids_to_hydrate:
+        workers = min(OSV_HYDRATE_WORKERS, len(ids_to_hydrate))
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            list(
+                executor.map(
+                    lambda vid: _fetch_osv_vuln(vid, vuln_cache, cache_lock),
+                    ids_to_hydrate,
+                )
+            )
+
     findings = []
     for record, result in zip(records, results):
         if not isinstance(result, dict):
@@ -504,6 +734,9 @@ def scan_dependencies(target_path: str | Path) -> list[dict]:
         for vulnerability in vulnerabilities:
             if not isinstance(vulnerability, dict):
                 continue
+            vulnerability = _hydrate_vulnerability(
+                vulnerability, vuln_cache, cache_lock
+            )
             if (
                 record["version"] is None
                 and _severity(vulnerability) not in {"CRITICAL", "HIGH"}
