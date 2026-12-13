@@ -38,7 +38,8 @@ _TS_EXTENSIONS = {".ts", ".tsx", ".mts", ".cts"}
 _C_EXTENSIONS = {".c", ".h", ".cpp", ".cc", ".hpp"}
 
 _TREE_SITTER_SOURCES = re.compile(
-    r"""(?:\b(?:req|request)\s*\.\s*(?:query|params|body|file|GET|POST)|"""
+    r"""(?:\b(?:req|request)\s*\.\s*(?:query|params|body|file|GET|POST|json|text|formData|nextUrl|headers|cookies)|"""
+    r"""\b(?:searchParams|formData)\s*\.\s*get\s*\(|"""
     r"""\bfile\s*\.\s*(?:buffer|path)\b|"""
     r"""\bprocess\s*\.\s*argv\b|\bsys\s*\.\s*argv\b|\binput\s*\(|"""
     r"""\$_(?:GET|POST|REQUEST|COOKIE)\b|\bargv\s*\[|"""
@@ -52,7 +53,9 @@ _TREE_SITTER_SANITIZERS = re.compile(
     re.IGNORECASE,
 )
 _JS_TAINT_FAST_REJECT = re.compile(
-    r"\b(?:req|request)\s*\.|\b(?:params|query|body|headers|cookies)\b|"
+    r"\b(?:req|request)\s*\.|\b(?:params|query|body|headers|cookies|searchParams|formData)\b|"
+    r"@(?:Body|Query|Param|Headers|Req|UploadedFile)\s*\(|"
+    r"""['"]use\s+server['"]|\bNextRequest\b|"""
     r"\b(?:location|document|window)\b|\bprocess\s*\.\s*(?:argv|env)\b|"
     r"\b(?:pug\s*\.\s*compile|ejs\s*\.\s*render|"
     r"handlebars\s*\.\s*compile|nunjucks\s*\.\s*renderString)\b|"
@@ -60,7 +63,9 @@ _JS_TAINT_FAST_REJECT = re.compile(
     re.IGNORECASE,
 )
 _CROSS_FILE_JS_CANDIDATE = re.compile(
-    r"\b(?:req|request)\s*\.|\b(?:params|query|body|headers|cookies)\b|"
+    r"\b(?:req|request)\s*\.|\b(?:params|query|body|headers|cookies|searchParams|formData)\b|"
+    r"@(?:Body|Query|Param|Headers|Req|UploadedFile)\s*\(|"
+    r"""['"]use\s+server['"]|\bNextRequest\b|"""
     r"\b(?:parseXml(?:String)?|XML_PARSE_NOENT|noent)\b|"
     r"\b(?:location|document|window)\b|\bprocess\s*\.\s*(?:argv|env)\b|"
     r"\bimport\s+|\brequire\s*\(|"
@@ -107,7 +112,7 @@ _JS_VM_SINKS = frozenset({
     "runInThisContext",
 })
 _JS_REDIRECT_SINKS = frozenset({"res.redirect", "response.redirect"})
-_MAX_TAINT_DEPTH = 3
+_MAX_TAINT_DEPTH = 5
 _MAX_CROSS_FILE_AST_NODES = 4000
 _JS_TAINT_CACHE_LOCK = Lock()
 _JS_PARSE_CACHE: dict[tuple[str, int, int], Future] = {}
@@ -780,6 +785,86 @@ def _tree_sitter_taint_findings_uncached(
                 return flow, call.start_point[0] + 1
         return None
 
+    if is_js:
+        nest_decorator_re = re.compile(
+            r"@(?:Body|Query|Param|Headers|Req|UploadedFile)\s*\(",
+            re.IGNORECASE,
+        )
+        is_server_action_file = bool(
+            re.search(r"""['"]use\s+server['"]""", content)
+        )
+        for candidate in nodes(root):
+            if candidate.type not in {
+                "function_declaration",
+                "function_expression",
+                "arrow_function",
+                "method_definition",
+            }:
+                continue
+            parameter_node = (
+                candidate.child_by_field_name("parameters")
+                or candidate.child_by_field_name("parameter")
+            )
+            if parameter_node is None:
+                continue
+            is_exported_action = False
+            if is_server_action_file:
+                parent = candidate.parent
+                while parent is not None and parent.type in {
+                    "variable_declarator",
+                    "lexical_declaration",
+                    "variable_declaration",
+                }:
+                    parent = parent.parent
+                if parent is not None and parent.type == "export_statement":
+                    is_exported_action = True
+            for parameter in parameter_node.named_children:
+                param_text = node_text(parameter)
+                is_nest_param = bool(nest_decorator_re.search(param_text))
+                if not is_nest_param and not is_exported_action:
+                    continue
+                name_node = (
+                    parameter.child_by_field_name("pattern")
+                    or parameter.child_by_field_name("name")
+                )
+                if name_node is None:
+                    # Skip decorator identifiers by selecting the identifier not inside a decorator.
+                    param_ident = None
+                    for item in nodes(parameter):
+                        if item.type == "identifier":
+                            anc = item.parent
+                            in_decorator = False
+                            while anc is not None and anc != parameter:
+                                if anc.type == "decorator":
+                                    in_decorator = True
+                                    break
+                                anc = anc.parent
+                            if not in_decorator:
+                                param_ident = item
+                                break
+                else:
+                    param_ident = next(
+                        (item for item in nodes(name_node) if item.type == "identifier"),
+                        None,
+                    )
+                if param_ident is None:
+                    continue
+                param_name = node_text(param_ident).strip()
+                if not param_name:
+                    continue
+                param_line = parameter.start_point[0] + 1
+                tainted.add(param_name)
+                taint_paths[param_name] = [
+                    flow_step(
+                        param_line,
+                        (
+                            "Untrusted data enters through a NestJS request decorator."
+                            if is_nest_param
+                            else "Untrusted data enters through a Next.js Server Action parameter."
+                        ),
+                    )
+                ]
+
     for node in nodes(root):
         node_type = node.type
         if node_type in {
@@ -887,6 +972,88 @@ def _tree_sitter_taint_findings_uncached(
         effective_callee = aliases.get(callee_text, callee_text)
         argument_text = node_text(arguments) if arguments is not None else node_text(node)
         actual_arguments = argument_nodes(arguments)
+
+        if (
+            is_js
+            and callee.type == "member_expression"
+            and actual_arguments
+        ):
+            prop_node = callee.child_by_field_name("property")
+            obj_node = callee.child_by_field_name("object")
+            if (
+                prop_node is not None
+                and obj_node is not None
+                and node_text(prop_node).strip() == "then"
+            ):
+                receiver_text = node_text(obj_node)
+                receiver_return = returned_taint_flow(obj_node)
+                receiver_tainted = (
+                    not sanitizer_pattern.search(receiver_text)
+                    and (
+                        receiver_return is not None
+                        or bool(source_pattern.search(receiver_text))
+                        or any(
+                            references_variable(receiver_text, name)
+                            for name in tainted
+                        )
+                    )
+                )
+                if receiver_tainted:
+                    callback = actual_arguments[0]
+                    receiver_flow = (
+                        list(receiver_return[0])
+                        if receiver_return is not None
+                        else taint_path_for_expression(
+                            receiver_text,
+                            source_line_in_node(obj_node, receiver_text),
+                        )
+                    )
+                    if callback.type in {"arrow_function", "function_expression"}:
+                        cb_params_node = (
+                            callback.child_by_field_name("parameters")
+                            or callback.child_by_field_name("parameter")
+                        )
+                        cb_param_names = []
+                        if cb_params_node is not None:
+                            if cb_params_node.type == "identifier":
+                                cb_param_names.append(node_text(cb_params_node).strip())
+                            else:
+                                for cp in cb_params_node.named_children[:1]:
+                                    ident = next(
+                                        (item for item in nodes(cp) if item.type == "identifier"),
+                                        None,
+                                    )
+                                    if ident is not None:
+                                        cb_param_names.append(node_text(ident).strip())
+                        for cb_param in cb_param_names:
+                            if cb_param:
+                                tainted.add(cb_param)
+                                taint_paths[cb_param] = [
+                                    *receiver_flow,
+                                    flow_step(
+                                        callback.start_point[0] + 1,
+                                        "Untrusted data flows into Promise .then() callback.",
+                                    ),
+                                ]
+                    elif callback.type == "identifier":
+                        cb_name = node_text(callback).strip()
+                        cb_issue = taint_sink_issue(cb_name)
+                        if cb_issue is None and re.search(
+                            r"^(?:eval|Function|exec|execSync|spawnSync)$",
+                            cb_name,
+                        ):
+                            cb_issue = "Code Execution Risk (Tree-sitter Taint Flow)"
+                        if cb_issue:
+                            row, col = node.start_point
+                            findings[(row + 1, col, cb_issue)] = cb_issue
+                            if code_flows is not None:
+                                code_flows[(row + 1, cb_issue)] = [
+                                    *receiver_flow,
+                                    flow_step(
+                                        row + 1,
+                                        "Untrusted data reaches a security-sensitive sink via Promise .then().",
+                                    ),
+                                ]
         helper_return = (
             returned_taint_flow(arguments)
             if is_js and arguments is not None
@@ -1260,7 +1427,8 @@ def _cross_file_js_taint_findings_uncached(
     """Report source-to-sink flows through imported JavaScript/TypeScript helpers."""
     parsed = {}
     source_pattern = re.compile(
-        r"\b(?:req|request)\s*\.\s*(?:body|query|params|file|cookies|headers)\b"
+        r"\b(?:req|request)\s*\.\s*(?:body|query|params|file|cookies|headers|json|text|formData|nextUrl)\b"
+        r"|\b(?:searchParams|formData)\s*\.\s*get\s*\("
         r"|\bfile\s*\.\s*(?:buffer|path)\b"
         r"|\bprocess\s*\.\s*argv\b|\blocation\s*\.\s*(?:search|hash|href)\b"
         r"|\bwindow\s*\.\s*name\b|\bdocument\s*\.\s*cookie\b"
@@ -1345,13 +1513,30 @@ def _cross_file_js_taint_findings_uncached(
         )
         if parameter_node is None:
             return []
+        if parameter_node.type == "identifier":
+            return [node_text(parameter_node, content_bytes).strip()]
         result = []
         for parameter in parameter_node.named_children:
             name_node = (
                 parameter.child_by_field_name("pattern")
                 or parameter.child_by_field_name("name")
             )
-            candidates = identifiers(name_node or parameter, content_bytes)
+            if name_node is not None:
+                candidates = identifiers(name_node, content_bytes)
+            else:
+                candidates = []
+                for item in nodes(parameter):
+                    if item.type == "identifier":
+                        anc = item.parent
+                        in_dec = False
+                        while anc is not None and anc != parameter:
+                            if anc.type == "decorator":
+                                in_dec = True
+                                break
+                            anc = anc.parent
+                        if not in_dec:
+                            candidates.append(node_text(item, content_bytes))
+                            break
             if candidates:
                 result.append(candidates[0])
         return result
@@ -1454,10 +1639,12 @@ def _cross_file_js_taint_findings_uncached(
             return None
         base = source_path.parent / module
         candidates = [base]
-        if base.suffix:
+        if base.suffix.lower() in candidate_extensions:
             candidates.append(base.with_suffix(""))
         else:
-            candidates.extend(base.with_suffix(ext) for ext in candidate_extensions)
+            candidates.extend(
+                base.parent / f"{base.name}{ext}" for ext in candidate_extensions
+            )
             candidates.extend(
                 base / f"index{ext}" for ext in candidate_extensions
             )
@@ -1472,13 +1659,37 @@ def _cross_file_js_taint_findings_uncached(
         return None
 
     functions = {}
+    classes = {}
+    class_methods = {}
     exports = {}
     imports = {}
+
+    def enclosing_class_name(node, content_bytes: bytes) -> str | None:
+        anc = node.parent
+        while anc is not None:
+            if anc.type in {"class_declaration", "class"}:
+                cls_name_node = anc.child_by_field_name("name")
+                if cls_name_node is not None:
+                    return node_text(cls_name_node, content_bytes).strip()
+            anc = anc.parent
+        return None
+
     for path, info in parsed.items():
         content = info["content"]
         content_bytes = info["bytes"]
         function_map = {}
+        class_map = {}
         for candidate in nodes(info["root"]):
+            if candidate.type in {"class_declaration", "class"}:
+                cls_name_node = candidate.child_by_field_name("name")
+                cls_name = (
+                    node_text(cls_name_node, content_bytes).strip()
+                    if cls_name_node is not None else ""
+                )
+                if cls_name:
+                    class_map[cls_name] = candidate
+                    class_methods.setdefault((path, cls_name), {})
+                continue
             if candidate.type not in {
                 "function_declaration", "function_expression",
                 "arrow_function", "method_definition",
@@ -1505,7 +1716,13 @@ def _cross_file_js_taint_findings_uncached(
                 name = "default"
             body = candidate.child_by_field_name("body")
             if name and body is not None:
-                function_map[name] = {
+                cls_owner = (
+                    enclosing_class_name(candidate, content_bytes)
+                    if candidate.type == "method_definition"
+                    else None
+                )
+                qualname = f"{cls_owner}.{name}" if cls_owner else name
+                entry = {
                     "node": candidate,
                     "body": body,
                     "params": parameters_for(candidate, content_bytes),
@@ -1513,8 +1730,16 @@ def _cross_file_js_taint_findings_uncached(
                     "bytes": content_bytes,
                     "relative": info["relative"],
                     "path": path,
+                    "class_name": cls_owner,
+                    "method_name": name,
                 }
+                function_map[qualname] = entry
+                if cls_owner:
+                    class_methods.setdefault((path, cls_owner), {})[name] = (path, qualname)
+                    if name not in function_map:
+                        function_map[name] = entry
         functions[path] = function_map
+        classes[path] = class_map
 
         exported = {}
         for match in re.finditer(
@@ -1656,6 +1881,174 @@ def _cross_file_js_taint_findings_uncached(
                 visited | {marker},
             )
         return target, local_name, function
+
+    def resolve_class_symbol(
+        path: Path,
+        symbol: str,
+        depth: int = 0,
+        visited: frozenset[tuple[Path, str]] = frozenset(),
+    ):
+        marker = (path, symbol)
+        if depth >= _MAX_TAINT_DEPTH or marker in visited or not symbol:
+            return None
+        if symbol in classes.get(path, {}):
+            return path, symbol
+        bindings, namespaces = imports[path]
+        if symbol in bindings:
+            target, exported_name = bindings[symbol]
+        elif "." in symbol:
+            ns, exported_name = symbol.split(".", 1)
+            target = namespaces.get(ns)
+            if target is None:
+                return None
+        else:
+            return None
+        local_name = exports.get(target, {}).get(exported_name, exported_name)
+        if local_name in classes.get(target, {}):
+            return target, local_name
+        return resolve_class_symbol(target, local_name, depth + 1, visited | {marker})
+
+    class_prop_types: dict[tuple[Path, str], dict[str, tuple[Path, str]]] = {}
+    var_class_types: dict[Path, dict[str, tuple[Path, str]]] = {}
+    for path, info in parsed.items():
+        content_bytes = info["bytes"]
+        file_vars: dict[str, tuple[Path, str]] = {}
+        for node in nodes(info["root"]):
+            if node.type in {"variable_declarator", "assignment_expression"}:
+                left, right = get_assignment(node)
+                if left is None or right is None:
+                    continue
+                right_text = node_text(right, content_bytes).strip()
+                new_match = re.match(
+                    r"new\s+([A-Za-z_$][\w$.]*)\s*\(",
+                    right_text,
+                )
+                if not new_match:
+                    continue
+                cls_ref = resolve_class_symbol(path, new_match.group(1))
+                if cls_ref is None:
+                    continue
+                left_text = node_text(left, content_bytes).strip()
+                if left_text.startswith("this."):
+                    prop_name = left_text[5:].strip()
+                    owner_cls = enclosing_class_name(node, content_bytes)
+                    if owner_cls and prop_name:
+                        class_prop_types.setdefault((path, owner_cls), {})[prop_name] = cls_ref
+                elif re.fullmatch(r"[A-Za-z_$][\w$]*", left_text):
+                    file_vars[left_text] = cls_ref
+        var_class_types[path] = file_vars
+
+        for cls_name, cls_node in classes.get(path, {}).items():
+            props = class_prop_types.setdefault((path, cls_name), {})
+            cls_text = node_text(cls_node, content_bytes)
+            # Constructor DI: constructor(private readonly service: UserService, repo: UserRepo)
+            ctor_match = re.search(
+                r"\bconstructor\s*\(([^)]*)\)",
+                cls_text,
+                re.DOTALL,
+            )
+            ctor_param_types: dict[str, tuple[Path, str]] = {}
+            if ctor_match:
+                for param in ctor_match.group(1).split(","):
+                    typed = re.search(
+                        r"(?:(?:public|private|protected|readonly)\s+)*"
+                        r"([A-Za-z_$][\w$]*)\s*(?:\?\s*)?:\s*([A-Za-z_$][\w$.]*)",
+                        param,
+                    )
+                    if typed:
+                        p_name, type_name = typed.group(1), typed.group(2)
+                        cls_ref = resolve_class_symbol(path, type_name)
+                        if cls_ref is not None:
+                            ctor_param_types[p_name] = cls_ref
+                            if re.search(r"\b(?:public|private|protected|readonly)\b", param):
+                                props[p_name] = cls_ref
+            # Field initializers: private service = new UserService(); or service = new UserService();
+            for init_match in re.finditer(
+                r"(?:^|[;\n{])\s*(?:(?:public|private|protected|readonly)\s+)*"
+                r"([A-Za-z_$][\w$]*)\s*(?:\?\s*)?(?::[^=;]+)?=\s*new\s+([A-Za-z_$][\w$.]*)\s*\(",
+                cls_text,
+            ):
+                cls_ref = resolve_class_symbol(path, init_match.group(2))
+                if cls_ref is not None:
+                    props[init_match.group(1)] = cls_ref
+            # this.repo = repo; or field declarations: private repo: UserRepo;
+            for field_match in re.finditer(
+                r"\b(?:public|private|protected|readonly)\s+([A-Za-z_$][\w$]*)\s*(?:\?\s*)?:\s*([A-Za-z_$][\w$.]*)",
+                cls_text,
+            ):
+                cls_ref = resolve_class_symbol(path, field_match.group(2))
+                if cls_ref is not None:
+                    props.setdefault(field_match.group(1), cls_ref)
+            for assign_match in re.finditer(
+                r"\bthis\s*\.\s*([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\b",
+                cls_text,
+            ):
+                rhs = assign_match.group(2)
+                if rhs in ctor_param_types:
+                    props[assign_match.group(1)] = ctor_param_types[rhs]
+                elif rhs in file_vars:
+                    props[assign_match.group(1)] = file_vars[rhs]
+
+    def resolve_call(
+        path: Path,
+        callee: str,
+        enclosing_cls: str | None = None,
+    ):
+        cleaned = re.sub(r"\s+", "", callee)
+        if not cleaned:
+            return None
+        # Handle this.<prop>.<method> or this.<method>
+        if cleaned.startswith("this.") and enclosing_cls:
+            parts = cleaned.split(".")[1:]
+            if len(parts) == 1:
+                m_key = class_methods.get((path, enclosing_cls), {}).get(parts[0])
+                if m_key is not None:
+                    fn = functions.get(m_key[0], {}).get(m_key[1])
+                    if fn is not None:
+                        return m_key[0], m_key[1], fn
+            elif len(parts) >= 2:
+                cur_cls = (path, enclosing_cls)
+                for prop in parts[:-1]:
+                    cur_cls = class_prop_types.get(cur_cls, {}).get(prop)
+                    if cur_cls is None:
+                        break
+                if cur_cls is not None:
+                    m_key = class_methods.get(cur_cls, {}).get(parts[-1])
+                    if m_key is not None:
+                        fn = functions.get(m_key[0], {}).get(m_key[1])
+                        if fn is not None:
+                            return m_key[0], m_key[1], fn
+        # Handle instance variable: svc.method or new Service().method
+        if "." in cleaned:
+            prefix, method_name = cleaned.rsplit(".", 1)
+            new_recv = re.fullmatch(r"new([A-Za-z_$][\w$.]*)\(\)", prefix)
+            owner_cls = None
+            if new_recv:
+                owner_cls = resolve_class_symbol(path, new_recv.group(1))
+            elif prefix in var_class_types.get(path, {}):
+                owner_cls = var_class_types[path][prefix]
+            elif "." in prefix:
+                head, *rest = prefix.split(".")
+                cur_cls = var_class_types.get(path, {}).get(head)
+                for prop in rest:
+                    if cur_cls is None:
+                        break
+                    cur_cls = class_prop_types.get(cur_cls, {}).get(prop)
+                owner_cls = cur_cls
+            else:
+                owner_cls = resolve_class_symbol(path, prefix)
+            if owner_cls is not None:
+                m_key = class_methods.get(owner_cls, {}).get(method_name)
+                if m_key is not None:
+                    fn = functions.get(m_key[0], {}).get(m_key[1])
+                    if fn is not None:
+                        return m_key[0], m_key[1], fn
+        imported = resolve_import(path, callee)
+        if imported is not None:
+            return imported
+        if cleaned in functions.get(path, {}):
+            return path, cleaned, functions[path][cleaned]
+        return None
 
     def has_path_boundary_check(body, content_bytes: bytes) -> bool:
         has_resolve = False
@@ -1890,11 +2283,262 @@ def _cross_file_js_taint_findings_uncached(
                             "dangerouslySetInnerHTML",
                         ),
                     })
+            return_params = set()
+            for returned in (
+                node for node in body_nodes if node.type == "return_statement"
+            ):
+                expression_node = returned.child_by_field_name("argument")
+                if expression_node is None and returned.named_children:
+                    expression_node = returned.named_children[-1]
+                if expression_node is None:
+                    continue
+                expression = node_text(expression_node, content_bytes)
+                if sanitizer_pattern.search(expression):
+                    continue
+                _sa, param_aliases = function_state_before(returned.start_byte)
+                for p_idx, known_names in param_aliases.items():
+                    if any(
+                        re.search(rf"(?<![\w$]){re.escape(alias)}(?![\w$])", expression)
+                        for alias in known_names
+                    ):
+                        return_params.add(p_idx)
+            if (
+                function["body"].type != "statement_block"
+                and not sanitizer_pattern.search(node_text(function["body"], content_bytes))
+            ):
+                expr_body = node_text(function["body"], content_bytes)
+                for p_idx, param_name in enumerate(function["params"]):
+                    if re.search(rf"(?<![\w$]){re.escape(param_name)}(?![\w$])", expr_body):
+                        return_params.add(p_idx)
+
+            for sink_entry in sink_summaries:
+                sink_entry.setdefault("sink_path", path)
+                sink_entry.setdefault("chain", ((path, name),))
+                sink_entry.setdefault("hops", ())
+
             summaries[(path, name)] = {
                 "return_source": return_source,
                 "return_line": return_line,
+                "return_params": return_params,
                 "sinks": sink_summaries,
             }
+
+    # Multi-hop fixed-point summary propagation (max_depth=_MAX_TAINT_DEPTH=5, cycle-safe).
+    for _ in range(_MAX_TAINT_DEPTH):
+        changed_summary = False
+        for path, function_map in functions.items():
+            content = parsed[path]["content"]
+            content_bytes = parsed[path]["bytes"]
+            for name, function in function_map.items():
+                caller_key = (path, name)
+                summary = summaries.get(caller_key)
+                if summary is None:
+                    continue
+                owner_cls = function.get("class_name")
+                body_nodes = list(nodes(function["body"]))
+                assignments = sorted(
+                    (
+                        n for n in body_nodes
+                        if n.type in {"variable_declarator", "assignment_expression"}
+                    ),
+                    key=lambda n: n.start_byte,
+                )
+                # Build parameter alias table enriched with return-transparent calls and .then() callbacks.
+                param_aliases: dict[int, set[str]] = {
+                    idx: {param} for idx, param in enumerate(function["params"])
+                }
+                for _pass in range(len(assignments) + 2):
+                    alias_changed = False
+                    for assignment in assignments:
+                        left, right = get_assignment(assignment)
+                        if left is None or right is None:
+                            continue
+                        var = node_text(left, content_bytes).strip()
+                        if not re.fullmatch(r"[A-Za-z_$][\w$]*", var):
+                            continue
+                        expr = node_text(right, content_bytes)
+                        if sanitizer_pattern.search(expr):
+                            for known in param_aliases.values():
+                                known.discard(var)
+                            continue
+                        for idx, known in param_aliases.items():
+                            if var not in known and any(
+                                re.search(rf"(?<![\w$]){re.escape(a)}(?![\w$])", expr)
+                                for a in known
+                            ):
+                                known.add(var)
+                                alias_changed = True
+                        # Check return-transparent calls inside right expression.
+                        for inner_call in (
+                            c for c in nodes(right)
+                            if c.type in {"call_expression", "new_expression"}
+                        ):
+                            c_callee_node = (
+                                inner_call.child_by_field_name("function")
+                                or inner_call.child_by_field_name("constructor")
+                            )
+                            c_args_node = inner_call.child_by_field_name("arguments")
+                            if c_callee_node is None or c_args_node is None:
+                                continue
+                            resolved_c = resolve_call(
+                                path,
+                                node_text(c_callee_node, content_bytes).strip(),
+                                owner_cls,
+                            )
+                            if resolved_c is None:
+                                continue
+                            c_target_path, c_fn_name, _ = resolved_c
+                            c_sum = summaries.get((c_target_path, c_fn_name), {})
+                            c_args = list(c_args_node.named_children)
+                            for rp_idx in c_sum.get("return_params", set()):
+                                if rp_idx >= len(c_args):
+                                    continue
+                                arg_text = node_text(c_args[rp_idx], content_bytes)
+                                if sanitizer_pattern.search(arg_text):
+                                    continue
+                                for idx, known in param_aliases.items():
+                                    if var not in known and any(
+                                        re.search(rf"(?<![\w$]){re.escape(a)}(?![\w$])", arg_text)
+                                        for a in known
+                                    ):
+                                        known.add(var)
+                                        alias_changed = True
+                    # Propagate through .then((cbParam) => ...) inside function body.
+                    for call_node in (
+                        n for n in body_nodes if n.type == "call_expression"
+                    ):
+                        c_fn = call_node.child_by_field_name("function")
+                        c_args_n = call_node.child_by_field_name("arguments")
+                        if (
+                            c_fn is None
+                            or c_args_n is None
+                            or c_fn.type != "member_expression"
+                        ):
+                            continue
+                        prop_n = c_fn.child_by_field_name("property")
+                        obj_n = c_fn.child_by_field_name("object")
+                        if (
+                            prop_n is None
+                            or obj_n is None
+                            or node_text(prop_n, content_bytes).strip() != "then"
+                        ):
+                            continue
+                        cb_args = list(c_args_n.named_children)
+                        if not cb_args or cb_args[0].type not in {
+                            "arrow_function", "function_expression",
+                        }:
+                            continue
+                        obj_text = node_text(obj_n, content_bytes)
+                        cb_params = parameters_for(cb_args[0], content_bytes)
+                        if not cb_params:
+                            continue
+                        cb_var = cb_params[0]
+                        for idx, known in param_aliases.items():
+                            if cb_var not in known and any(
+                                re.search(rf"(?<![\w$]){re.escape(a)}(?![\w$])", obj_text)
+                                for a in known
+                            ):
+                                known.add(cb_var)
+                                alias_changed = True
+                    if not alias_changed:
+                        break
+
+                # Propagate return_params through return statements and expression arrow bodies.
+                return_expr_nodes = []
+                for ret_node in (n for n in body_nodes if n.type == "return_statement"):
+                    expr_n = ret_node.child_by_field_name("argument")
+                    if expr_n is None and ret_node.named_children:
+                        expr_n = ret_node.named_children[-1]
+                    if expr_n is not None:
+                        return_expr_nodes.append(expr_n)
+                if function["body"].type != "statement_block":
+                    return_expr_nodes.append(function["body"])
+                for expr_n in return_expr_nodes:
+                    expr_text = node_text(expr_n, content_bytes)
+                    if sanitizer_pattern.search(expr_text):
+                        continue
+                    for idx, known in param_aliases.items():
+                        if idx not in summary["return_params"] and any(
+                            re.search(rf"(?<![\w$]){re.escape(a)}(?![\w$])", expr_text)
+                            for a in known
+                        ):
+                            summary["return_params"].add(idx)
+                            changed_summary = True
+
+                # Propagate sink summaries across calls.
+                existing_keys = {
+                    (s["kind"], s["parameter"], s["sink_path"], s["line"], s["chain"])
+                    for s in summary["sinks"]
+                }
+                for call_node in (
+                    n for n in body_nodes
+                    if n.type in {"call_expression", "new_expression"}
+                ):
+                    c_fn = (
+                        call_node.child_by_field_name("function")
+                        or call_node.child_by_field_name("constructor")
+                    )
+                    c_args_n = call_node.child_by_field_name("arguments")
+                    if c_fn is None or c_args_n is None:
+                        continue
+                    c_name = node_text(c_fn, content_bytes).strip()
+                    resolved_c = resolve_call(path, c_name, owner_cls)
+                    if resolved_c is None:
+                        continue
+                    c_target_path, c_fn_name, _ = resolved_c
+                    callee_key = (c_target_path, c_fn_name)
+                    if callee_key == caller_key:
+                        continue
+                    callee_sinks = summaries.get(callee_key, {}).get("sinks", [])
+                    if not callee_sinks:
+                        continue
+                    c_args = list(c_args_n.named_children)
+                    call_line = call_node.start_point[0] + 1
+                    call_code = node_text(call_node, content_bytes)
+                    for callee_sink in callee_sinks:
+                        chain = callee_sink["chain"]
+                        if caller_key in chain or len(chain) >= _MAX_TAINT_DEPTH:
+                            continue
+                        if callee_sink["kind"] == "path" and has_path_boundary_check(
+                            function["body"], content_bytes
+                        ):
+                            continue
+                        if callee_sink["parameter"] >= len(c_args):
+                            continue
+                        arg_node = c_args[callee_sink["parameter"]]
+                        arg_text = node_text(arg_node, content_bytes)
+                        if sanitizer_pattern.search(arg_text):
+                            continue
+                        for idx, known in param_aliases.items():
+                            if any(
+                                re.search(rf"(?<![\w$]){re.escape(a)}(?![\w$])", arg_text)
+                                for a in known
+                            ):
+                                new_chain = (caller_key, *chain)
+                                dedup_key = (
+                                    callee_sink["kind"],
+                                    idx,
+                                    callee_sink["sink_path"],
+                                    callee_sink["line"],
+                                    new_chain,
+                                )
+                                if dedup_key not in existing_keys:
+                                    existing_keys.add(dedup_key)
+                                    summary["sinks"].append({
+                                        "kind": callee_sink["kind"],
+                                        "parameter": idx,
+                                        "line": callee_sink["line"],
+                                        "code": callee_sink["code"],
+                                        "sink_path": callee_sink["sink_path"],
+                                        "chain": new_chain,
+                                        "hops": (
+                                            (path, call_line, call_code, c_fn_name),
+                                            *callee_sink["hops"],
+                                        ),
+                                    })
+                                    changed_summary = True
+        if not changed_summary:
+            break
 
     results = []
 
@@ -2217,7 +2861,8 @@ def _cross_file_js_taint_findings_uncached(
                         if origin is None:
                             continue
                         sink_path = (
-                            resolved[0] if imported_sink is not None
+                            imported_sink.get("sink_path", resolved[0])
+                            if imported_sink is not None
                             else router_path
                         )
                         sink_line = (
@@ -2252,6 +2897,12 @@ def _cross_file_js_taint_findings_uncached(
                                 f"Untrusted data is passed to imported helper '{resolved[1]}'.",
                                 node_text(call, content_bytes),
                             ))
+                            for hop_path, hop_line, hop_code, hop_callee in imported_sink.get("hops", ()):
+                                flow.append(flow_step(
+                                    hop_path, hop_line,
+                                    f"Untrusted data is passed to '{hop_callee}'.",
+                                    hop_code,
+                                ))
                         flow.append(flow_step(
                             sink_path, sink_line,
                             "Untrusted data reaches a security-sensitive sink.",
@@ -2267,9 +2918,10 @@ def _cross_file_js_taint_findings_uncached(
                             f"{router_relative}:{route_line} ({route_code[:120]})",
                         ]
                         if imported_sink is not None:
-                            chain.append(
-                                f"{parsed[sink_path]['relative']}:{function_name}"
-                            )
+                            for ch_path, ch_name in imported_sink.get("chain", ((sink_path, function_name),)):
+                                chain.append(
+                                    f"{parsed[ch_path]['relative']}:{ch_name}"
+                                )
                         add_finding(
                             origin[0], origin[1],
                             mount["mount_path"], mount["mount_line"],
@@ -2316,6 +2968,67 @@ def _cross_file_js_taint_findings_uncached(
         ]
         tainted = {}
 
+        # Seed NestJS decorated parameters (@Body, @Query, @Param, @Headers, @Req)
+        # and Next.js 'use server' Server Action exported function parameters.
+        nest_dec_re = re.compile(
+            r"@(?:Body|Query|Param|Headers|Req|UploadedFile)\s*\(",
+            re.IGNORECASE,
+        )
+        is_server_action_file = bool(
+            re.search(r"""['"]use\s+server['"]""", content)
+        )
+        for fn_node in nodes(info["root"]):
+            if fn_node.type not in {
+                "function_declaration", "function_expression",
+                "arrow_function", "method_definition",
+            }:
+                continue
+            param_list = (
+                fn_node.child_by_field_name("parameters")
+                or fn_node.child_by_field_name("parameter")
+            )
+            if param_list is None:
+                continue
+            is_exported_action = False
+            if is_server_action_file:
+                anc = fn_node.parent
+                while anc is not None and anc.type in {
+                    "variable_declarator", "lexical_declaration", "variable_declaration",
+                }:
+                    anc = anc.parent
+                if anc is not None and anc.type == "export_statement":
+                    is_exported_action = True
+            for param in param_list.named_children:
+                p_text = node_text(param, content_bytes)
+                is_nest = bool(nest_dec_re.search(p_text))
+                if not is_nest and not is_exported_action:
+                    continue
+                name_n = (
+                    param.child_by_field_name("pattern")
+                    or param.child_by_field_name("name")
+                )
+                if name_n is not None:
+                    cands = identifiers(name_n, content_bytes)
+                else:
+                    cands = []
+                    for item in nodes(param):
+                        if item.type == "identifier":
+                            a = item.parent
+                            in_d = False
+                            while a is not None and a != param:
+                                if a.type == "decorator":
+                                    in_d = True
+                                    break
+                                a = a.parent
+                            if not in_d:
+                                cands.append(node_text(item, content_bytes))
+                                break
+                if cands:
+                    tainted[cands[0]] = {
+                        "path": caller_path,
+                        "source_line": param.start_point[0] + 1,
+                    }
+
         def origin_for(return_info):
             (
                 target_path, function_name, source_line, return_line,
@@ -2335,12 +3048,29 @@ def _cross_file_js_taint_findings_uncached(
             left, right = get_assignment(assignment)
             if left is None or right is None:
                 continue
-            name = node_text(left, content_bytes).strip()
-            if not re.fullmatch(r"[A-Za-z_$][\w$]*", name):
+            target_vars: list[str] = []
+            raw_left = node_text(left, content_bytes).strip()
+            if re.fullmatch(r"[A-Za-z_$][\w$]*", raw_left):
+                target_vars = [raw_left]
+            elif left.type in {"object_pattern", "array_pattern"}:
+                for item in nodes(left):
+                    if item.type == "pair_pattern":
+                        val_n = item.child_by_field_name("value")
+                        if val_n is not None and val_n.type == "identifier":
+                            target_vars.append(node_text(val_n, content_bytes).strip())
+                    elif item.type in {"shorthand_property_identifier_pattern", "identifier"}:
+                        p = item.parent
+                        if p is not None and p.type == "pair_pattern" and p.child_by_field_name("key") == item:
+                            continue
+                        n_text = node_text(item, content_bytes).strip()
+                        if re.fullmatch(r"[A-Za-z_$][\w$]*", n_text):
+                            target_vars.append(n_text)
+            if not target_vars:
                 continue
             expression = node_text(right, content_bytes)
             if sanitizer_pattern.search(expression):
-                tainted.pop(name, None)
+                for name in target_vars:
+                    tainted.pop(name, None)
                 continue
             returned_origin = next(
                 (
@@ -2352,16 +3082,17 @@ def _cross_file_js_taint_findings_uncached(
                 None,
             )
             if returned_origin is not None:
-                tainted[name] = returned_origin
+                for name in target_vars:
+                    tainted[name] = returned_origin
                 continue
             source_match = external_source_match(expression)
             if source_match:
-                tainted[name] = {
-                    "path": caller_path,
-                    "source_line": source_location(
-                        right, expression, content_bytes
-                    ),
-                }
+                loc = source_location(right, expression, content_bytes)
+                for name in target_vars:
+                    tainted[name] = {
+                        "path": caller_path,
+                        "source_line": loc,
+                    }
                 continue
             origin = next(
                 (
@@ -2374,9 +3105,53 @@ def _cross_file_js_taint_findings_uncached(
                 None,
             )
             if origin is None:
-                tainted.pop(name, None)
+                for name in target_vars:
+                    tainted.pop(name, None)
             else:
-                tainted[name] = origin
+                for name in target_vars:
+                    tainted[name] = origin
+
+        # Propagate taint into .then((cbParam) => ...) callbacks in caller file.
+        for call in call_nodes:
+            c_fn = call.child_by_field_name("function")
+            c_args_n = call.child_by_field_name("arguments")
+            if c_fn is None or c_args_n is None or c_fn.type != "member_expression":
+                continue
+            prop_n = c_fn.child_by_field_name("property")
+            obj_n = c_fn.child_by_field_name("object")
+            if (
+                prop_n is None
+                or obj_n is None
+                or node_text(prop_n, content_bytes).strip() != "then"
+            ):
+                continue
+            cb_args = list(c_args_n.named_children)
+            if not cb_args or cb_args[0].type not in {"arrow_function", "function_expression"}:
+                continue
+            cb_params = parameters_for(cb_args[0], content_bytes)
+            if not cb_params:
+                continue
+            obj_text = node_text(obj_n, content_bytes)
+            if sanitizer_pattern.search(obj_text):
+                continue
+            if external_source_match(obj_text):
+                tainted[cb_params[0]] = {
+                    "path": caller_path,
+                    "source_line": source_location(obj_n, obj_text, content_bytes),
+                }
+            else:
+                origin = next(
+                    (
+                        item for variable, item in tainted.items()
+                        if re.search(
+                            rf"(?<![\w$]){re.escape(variable)}(?![\w$])",
+                            obj_text,
+                        )
+                    ),
+                    None,
+                )
+                if origin is not None:
+                    tainted[cb_params[0]] = origin
 
         for call in call_nodes:
             callee_node = (
@@ -2453,11 +3228,15 @@ def _cross_file_js_taint_findings_uncached(
                         flow,
                     )
 
-            resolved = resolve_import(caller_path, callee)
+            owner_cls = enclosing_class_name(call, content_bytes)
+            resolved = resolve_call(caller_path, callee, owner_cls)
             if resolved is None:
                 continue
             target_path, function_name, _target_function = resolved
             for sink in summaries.get((target_path, function_name), {}).get("sinks", []):
+                sink_path = sink.get("sink_path", target_path)
+                if sink_path == caller_path:
+                    continue
                 if sink["parameter"] >= len(arguments):
                     continue
                 argument = arguments[sink["parameter"]]
@@ -2501,19 +3280,25 @@ def _cross_file_js_taint_findings_uncached(
                         f"Untrusted data is passed to imported helper '{function_name}'.",
                         call_code,
                     ),
-                    flow_step(
-                        target_path, sink["line"],
-                        "Untrusted data reaches a security-sensitive sink.",
-                        sink["code"],
-                    ),
                 ]
+                for hop_path, hop_line, hop_code, hop_callee in sink.get("hops", ()):
+                    flow.append(flow_step(
+                        hop_path, hop_line,
+                        f"Untrusted data is passed to '{hop_callee}'.",
+                        hop_code,
+                    ))
+                flow.append(flow_step(
+                    sink_path, sink["line"],
+                    "Untrusted data reaches a security-sensitive sink.",
+                    sink["code"],
+                ))
+                chain_parts = [f"{parsed[source_path]['relative']}:{source_line}"]
+                for ch_path, ch_name in sink.get("chain", ((target_path, function_name),)):
+                    chain_parts.append(f"{parsed[ch_path]['relative']}:{ch_name}")
                 add_finding(
                     source_path, source_line, caller_path, call_line, call_code,
-                    target_path, sink["line"], sink["code"], sink["kind"],
-                    [
-                        f"{parsed[source_path]['relative']}:{source_line}",
-                        f"{info['relative']}:{function_name}",
-                    ],
+                    sink_path, sink["line"], sink["code"], sink["kind"],
+                    chain_parts,
                     flow,
                 )
 

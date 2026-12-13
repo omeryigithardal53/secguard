@@ -807,7 +807,11 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             resolved = self._resolve_name(node)
             if resolved == "sys.argv":
                 return True
-            request_fields = {"args", "form", "json", "values", "headers", "cookies"}
+            request_fields = {
+                "args", "form", "json", "values", "headers", "cookies",
+                "GET", "POST", "body", "COOKIES", "META", "FILES",
+                "data", "query_params",
+            }
             if node.attr in request_fields and self._is_request_object(node.value):
                 return True
         if isinstance(node, ast.Subscript):
@@ -850,16 +854,22 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         return _is_framework_injected_parameter(argument, default)
 
     def _is_framework_request_parameter(self, argument: ast.arg) -> bool:
+        if argument.arg in {"request", "req"} and argument.annotation is None:
+            return True
         return argument.annotation is not None and any(
-            isinstance(child, ast.Name) and child.id == "Request"
-            or isinstance(child, ast.Attribute) and child.attr == "Request"
+            isinstance(child, ast.Name) and child.id in {"Request", "HttpRequest"}
+            or isinstance(child, ast.Attribute) and child.attr in {"Request", "HttpRequest"}
             for child in ast.walk(argument.annotation)
         )
 
     def _is_request_source(self, node: ast.AST) -> bool:
         return (
             isinstance(node, ast.Attribute)
-            and node.attr in {"args", "form", "json", "values", "headers", "cookies"}
+            and node.attr in {
+                "args", "form", "json", "values", "headers", "cookies",
+                "GET", "POST", "body", "COOKIES", "META", "FILES",
+                "data", "query_params",
+            }
             and self._is_request_object(node.value)
         )
 
@@ -912,19 +922,30 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             return [name for elt in target.elts for name in self._target_names(elt)]
         return []
 
-    def _track_session_client(self, name: str, value: ast.AST):
+    def _http_client_package(self, value: ast.AST) -> str | None:
         resolved = self._resolve_name(value.func) if isinstance(value, ast.Call) else ""
         if resolved in {
             "requests.Session", "httpx.Client", "httpx.AsyncClient",
-            "aiohttp.ClientSession",
+            "aiohttp.ClientSession", "Client", "AsyncClient", "ClientSession",
         }:
-            self.session_clients[name] = (
-                "requests" if resolved == "requests.Session"
-                else "aiohttp" if resolved == "aiohttp.ClientSession"
-                else "httpx"
-            )
+            if resolved == "requests.Session":
+                return "requests"
+            if resolved in {"aiohttp.ClientSession", "ClientSession"}:
+                return "aiohttp"
+            return "httpx"
+        return None
+
+    def _track_session_client(self, name: str, value: ast.AST):
+        package = self._http_client_package(value)
+        if package is not None:
+            self.session_clients[name] = package
         elif isinstance(value, ast.Name) and value.id in self.session_clients:
             self.session_clients[name] = self.session_clients[value.id]
+        elif (
+            isinstance(value, ast.Attribute)
+            and self._resolve_name(value) in self.session_clients
+        ):
+            self.session_clients[name] = self.session_clients[self._resolve_name(value)]
         else:
             self.session_clients.pop(name, None)
 
@@ -1678,6 +1699,15 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
         contains_sql = self._contains_sql(node.value)
         is_dynamic_url = self._is_dynamic_url(node.value)
         for target_node in node.targets:
+            if (
+                isinstance(target_node, ast.Attribute)
+                and isinstance(target_node.value, ast.Name)
+                and target_node.value.id == "self"
+            ):
+                attr_key = f"self.{target_node.attr}"
+                if self._http_client_package(node.value) is not None:
+                    self.session_clients[attr_key] = self._http_client_package(node.value) or "httpx"
+                    self.module_session_clients[attr_key] = self.session_clients[attr_key]
             for name in self._target_names(target_node):
                 if contains_sql:
                     self.sql_vars.add(name)
@@ -2398,21 +2428,26 @@ class PythonSecurityASTVisitor(ast.NodeVisitor):
             elif isinstance(arg0, ast.Name) and arg0.id in self.tainted_paths and arg0.id not in self.validated_paths:
                 self._add_path_finding(self.tainted_paths[arg0.id])
 
-        http_methods = {"get", "post", "put", "delete", "patch", "head", "request"}
-        session_package = (
-            self.session_clients.get(node.func.value.id)
-            if isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            else None
-        )
+        http_methods = {"get", "post", "put", "delete", "patch", "head", "request", "options"}
+        session_package = None
+        if isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name):
+                session_package = self.session_clients.get(node.func.value.id)
+            elif isinstance(node.func.value, ast.Attribute):
+                session_package = self.session_clients.get(self._resolve_name(node.func.value))
+            elif isinstance(node.func.value, ast.Call):
+                session_package = self._http_client_package(node.func.value)
         is_http_call = (
             func_name in {"urllib.request.urlopen"}
-            or (func_name.startswith(("requests.", "httpx.")) and func_name.split(".")[-1] in http_methods)
+            or (
+                func_name.startswith(("requests.", "httpx.", "aiohttp."))
+                and func_name.split(".")[-1] in http_methods
+            )
             or session_package is not None and node.func.attr in http_methods
         )
         if is_http_call:
             verify_disabled = any(
-                kw.arg == "verify" and isinstance(kw.value, ast.Constant) and kw.value.value is False
+                kw.arg in {"verify", "ssl"} and isinstance(kw.value, ast.Constant) and kw.value.value is False
                 for kw in node.keywords
             )
             url_arg = next((kw.value for kw in node.keywords if kw.arg == "url"), None)
@@ -3017,14 +3052,14 @@ def _is_external_input(node: ast.AST | None) -> bool:
         if isinstance(item, ast.Attribute):
             resolved = ast.unparse(item)
             if resolved == "sys.argv" or re.match(
-                r"(?:flask\.)?request\.[A-Za-z_]\w*",
+                r"(?:flask\.)?(?:request|req)\.[A-Za-z_]\w*",
                 resolved,
             ):
                 return True
         if isinstance(item, ast.Subscript):
             value = ast.unparse(item.value)
             if value == "sys.argv" or re.match(
-                r"(?:flask\.)?request\.[A-Za-z_]\w*",
+                r"(?:flask\.)?(?:request|req)\.[A-Za-z_]\w*",
                 value,
             ):
                 return True
@@ -3297,7 +3332,9 @@ def _project_calls_reaching_expression(
 def _cross_file_python_findings(
     root: Path,
     sources: dict[Path, tuple[str, str]],
+    max_depth: int = 5,
 ) -> list[dict]:
+    max_depth = max(1, max_depth)
     parsed: dict[Path, tuple[ast.Module, str]] = {}
     module_paths: dict[str, Path] = {}
     for path, (relative_path, content) in sources.items():
@@ -3330,12 +3367,28 @@ def _cross_file_python_findings(
             directory = directory.parent
         return module_paths.get(module)
 
-    function_nodes = {
-        (path, node.name): node
-        for path, (tree, _) in parsed.items()
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+    function_nodes: dict[tuple[Path, str], ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    function_enclosing_class: dict[tuple[Path, str], str | None] = {}
+    class_nodes: dict[tuple[Path, str], ast.ClassDef] = {}
+    class_methods: dict[tuple[Path, str], dict[str, tuple[Path, str]]] = {}
+
+    for path, (tree, _) in parsed.items():
+        def _index_body(body: list[ast.stmt], class_name: str | None = None) -> None:
+            for node in body:
+                if isinstance(node, ast.ClassDef):
+                    class_nodes[(path, node.name)] = node
+                    class_methods.setdefault((path, node.name), {})
+                    _index_body(node.body, node.name)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    qualname = f"{class_name}.{node.name}" if class_name else node.name
+                    key = (path, qualname)
+                    function_nodes[key] = node
+                    function_enclosing_class[key] = class_name
+                    if class_name:
+                        class_methods.setdefault((path, class_name), {})[node.name] = key
+
+        _index_body(tree.body)
+
     import_maps: dict[Path, tuple[dict[str, str], dict[str, tuple[str, str]]]] = {}
     for path, (tree, _) in parsed.items():
         current_module = _python_module_name(root, path)
@@ -3370,18 +3423,198 @@ def _cross_file_python_findings(
                     )
         import_maps[path] = module_aliases, function_aliases
 
-    def resolve_project_call(path: Path, call: ast.Call) -> tuple[Path, str] | None:
-        tree, _ = parsed[path]
+    def resolve_class_ref(path: Path, node: ast.AST | None) -> tuple[Path, str] | None:
+        if node is None:
+            return None
+        module_aliases, symbol_aliases = import_maps[path]
+        if isinstance(node, ast.Name):
+            name = node.id
+            if (path, name) in class_nodes:
+                return path, name
+            if name in symbol_aliases:
+                module, symbol = symbol_aliases[name]
+                target_path = resolve_imported_module(path, module)
+                if target_path and (target_path, symbol) in class_nodes:
+                    return target_path, symbol
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            module = module_aliases.get(node.value.id)
+            target_path = resolve_imported_module(path, module or "")
+            if target_path and (target_path, node.attr) in class_nodes:
+                return target_path, node.attr
+        elif isinstance(node, ast.Subscript):
+            return resolve_class_ref(path, node.value)
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return resolve_class_ref(path, node.left) or resolve_class_ref(path, node.right)
+        return None
+
+    def infer_expr_class(
+        path: Path,
+        expr: ast.AST | None,
+        var_types: dict[str, tuple[Path, str]],
+        enclosing_class: str | None = None,
+    ) -> tuple[Path, str] | None:
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Call):
+            return resolve_class_ref(path, expr.func)
+        if isinstance(expr, ast.Name):
+            return var_types.get(expr.id)
+        if isinstance(expr, ast.BoolOp):
+            for val in expr.values:
+                inferred = infer_expr_class(path, val, var_types, enclosing_class)
+                if inferred is not None:
+                    return inferred
+        if (
+            isinstance(expr, ast.Attribute)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id == "self"
+            and enclosing_class
+        ):
+            return class_attr_types.get((path, enclosing_class), {}).get(expr.attr)
+        return None
+
+    # Infer module-level variable types and class attribute types (self.repo = ..., constructor DI).
+    module_var_types: dict[Path, dict[str, tuple[Path, str]]] = {}
+    class_attr_types: dict[tuple[Path, str], dict[str, tuple[Path, str]]] = {}
+    for path, (tree, _) in parsed.items():
+        mod_types: dict[str, tuple[Path, str]] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                cls_ref = infer_expr_class(path, stmt.value, mod_types)
+                if cls_ref:
+                    for target in stmt.targets:
+                        for name in _ast_assigned_names(target):
+                            mod_types[name] = cls_ref
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                cls_ref = (
+                    infer_expr_class(path, stmt.value, mod_types)
+                    or resolve_class_ref(path, stmt.annotation)
+                )
+                if cls_ref:
+                    mod_types[stmt.target.id] = cls_ref
+        module_var_types[path] = mod_types
+
+    for (path, cls_name), cls_node in class_nodes.items():
+        attrs = class_attr_types.setdefault((path, cls_name), {})
+        for stmt in cls_node.body:
+            if isinstance(stmt, ast.Assign):
+                cls_ref = infer_expr_class(path, stmt.value, module_var_types.get(path, {}), cls_name)
+                if cls_ref:
+                    for target in stmt.targets:
+                        if isinstance(target, ast.Name):
+                            attrs[target.id] = cls_ref
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                cls_ref = (
+                    infer_expr_class(path, stmt.value, module_var_types.get(path, {}), cls_name)
+                    or resolve_class_ref(path, stmt.annotation)
+                )
+                if cls_ref:
+                    attrs[stmt.target.id] = cls_ref
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                param_types: dict[str, tuple[Path, str]] = dict(module_var_types.get(path, {}))
+                for arg in [*stmt.args.posonlyargs, *stmt.args.args, *stmt.args.kwonlyargs]:
+                    cls_ref = resolve_class_ref(path, arg.annotation)
+                    if cls_ref:
+                        param_types[arg.arg] = cls_ref
+                for sub in ast.walk(stmt):
+                    if isinstance(sub, ast.Assign):
+                        cls_ref = infer_expr_class(path, sub.value, param_types, cls_name)
+                        if cls_ref:
+                            for target in sub.targets:
+                                if (
+                                    isinstance(target, ast.Attribute)
+                                    and isinstance(target.value, ast.Name)
+                                    and target.value.id == "self"
+                                ):
+                                    attrs[target.attr] = cls_ref
+                                elif isinstance(target, ast.Name):
+                                    param_types[target.id] = cls_ref
+                    elif isinstance(sub, ast.AnnAssign):
+                        cls_ref = (
+                            infer_expr_class(path, sub.value, param_types, cls_name)
+                            or resolve_class_ref(path, sub.annotation)
+                        )
+                        if cls_ref:
+                            if (
+                                isinstance(sub.target, ast.Attribute)
+                                and isinstance(sub.target.value, ast.Name)
+                                and sub.target.value.id == "self"
+                            ):
+                                attrs[sub.target.attr] = cls_ref
+                            elif isinstance(sub.target, ast.Name):
+                                param_types[sub.target.id] = cls_ref
+
+    function_var_types: dict[tuple[Path, str], dict[str, tuple[Path, str]]] = {}
+    for key, function in function_nodes.items():
+        path, _ = key
+        enclosing_class = function_enclosing_class.get(key)
+        local_types: dict[str, tuple[Path, str]] = dict(module_var_types.get(path, {}))
+        for arg in [*function.args.posonlyargs, *function.args.args, *function.args.kwonlyargs]:
+            cls_ref = resolve_class_ref(path, arg.annotation)
+            if cls_ref:
+                local_types[arg.arg] = cls_ref
+        for stmt in ast.walk(function):
+            if isinstance(stmt, ast.Assign):
+                cls_ref = infer_expr_class(path, stmt.value, local_types, enclosing_class)
+                if cls_ref:
+                    for target in stmt.targets:
+                        for name in _ast_assigned_names(target):
+                            local_types[name] = cls_ref
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                cls_ref = (
+                    infer_expr_class(path, stmt.value, local_types, enclosing_class)
+                    or resolve_class_ref(path, stmt.annotation)
+                )
+                if cls_ref:
+                    local_types[stmt.target.id] = cls_ref
+        function_var_types[key] = local_types
+
+    def resolve_receiver_class(
+        path: Path,
+        expr: ast.AST,
+        enclosing_class: str | None = None,
+        local_types: dict[str, tuple[Path, str]] | None = None,
+    ) -> tuple[Path, str] | None:
+        vtypes = local_types if local_types is not None else module_var_types.get(path, {})
+        if isinstance(expr, ast.Name):
+            if expr.id == "self" and enclosing_class:
+                return path, enclosing_class
+            if expr.id in vtypes:
+                return vtypes[expr.id]
+            return resolve_class_ref(path, expr)
+        if isinstance(expr, ast.Call):
+            return resolve_class_ref(path, expr.func)
+        if isinstance(expr, ast.Attribute):
+            owner_cls = resolve_receiver_class(path, expr.value, enclosing_class, vtypes)
+            if owner_cls is not None:
+                return class_attr_types.get(owner_cls, {}).get(expr.attr)
+        return None
+
+    def resolve_project_call(
+        path: Path,
+        call: ast.Call,
+        enclosing_class: str | None = None,
+        local_types: dict[str, tuple[Path, str]] | None = None,
+    ) -> tuple[Path, str] | None:
         module_aliases, function_aliases = import_maps[path]
         if isinstance(call.func, ast.Name):
             name = call.func.id
             if name in function_aliases:
                 module, function_name = function_aliases[name]
                 target_path = resolve_imported_module(path, module)
+                if target_path and (target_path, function_name) in function_nodes:
+                    return target_path, function_name
                 return (target_path, function_name) if target_path else None
             if (path, name) in function_nodes:
                 return path, name
         if isinstance(call.func, ast.Attribute):
+            owner_cls = resolve_receiver_class(
+                path, call.func.value, enclosing_class, local_types
+            )
+            if owner_cls is not None:
+                method_key = class_methods.get(owner_cls, {}).get(call.func.attr)
+                if method_key is not None:
+                    return method_key
             if isinstance(call.func.value, ast.Name):
                 module = module_aliases.get(call.func.value.id)
                 target_path = resolve_imported_module(path, module or "")
@@ -3398,96 +3631,314 @@ def _cross_file_python_findings(
                     return target_path, function_name
         return None
 
+    def _local_http_clients(
+        path: Path,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> set[str]:
+        clients: set[str] = set()
+        http_ctors = {
+            "requests.Session", "httpx.Client", "httpx.AsyncClient",
+            "aiohttp.ClientSession", "Client", "AsyncClient", "ClientSession",
+        }
+
+        def is_http_ctor(expr: ast.AST | None) -> bool:
+            if not isinstance(expr, ast.Call):
+                return False
+            try:
+                return ast.unparse(expr.func) in http_ctors
+            except (AttributeError, ValueError):
+                return False
+
+        for node in ast.walk(function):
+            if isinstance(node, (ast.With, ast.AsyncWith)):
+                for item in node.items:
+                    if isinstance(item.optional_vars, ast.Name) and is_http_ctor(item.context_expr):
+                        clients.add(item.optional_vars.id)
+            elif isinstance(node, ast.Assign) and is_http_ctor(node.value):
+                for target in node.targets:
+                    for name in _ast_assigned_names(target):
+                        clients.add(name)
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id == "self"
+                    ):
+                        clients.add(f"self.{target.attr}")
+            elif isinstance(node, ast.AnnAssign) and is_http_ctor(node.value):
+                for name in _ast_assigned_names(node.target):
+                    clients.add(name)
+        return clients
+
+    def _sink_for_call(
+        call: ast.Call,
+        resolved_name: str,
+        http_clients: set[str],
+    ) -> tuple[str, list[ast.AST]]:
+        sink, args = _sink_arguments(call, resolved_name)
+        if sink:
+            return sink, args
+        if isinstance(call.func, ast.Attribute):
+            http_methods = {"get", "post", "put", "delete", "patch", "head", "request", "options"}
+            if call.func.attr.lower() in http_methods:
+                try:
+                    receiver_name = ast.unparse(call.func.value)
+                except (AttributeError, ValueError):
+                    receiver_name = ""
+                is_chained_ctor = (
+                    isinstance(call.func.value, ast.Call)
+                    and _resolve_ast_name(call.func.value.func)
+                    in {
+                        "requests.Session", "httpx.Client", "httpx.AsyncClient",
+                        "aiohttp.ClientSession", "Client", "AsyncClient", "ClientSession",
+                    }
+                )
+                if receiver_name in http_clients or is_chained_ctor:
+                    idx = 1 if call.func.attr.lower() == "request" else 0
+                    url_args = [call.args[idx]] if idx < len(call.args) else []
+                    if not url_args:
+                        url_args = [kw.value for kw in call.keywords if kw.arg == "url"]
+                    return "ssrf", url_args
+        return "", []
+
+    # Step 1: Collect direct return-value summaries (parameter -> return and external source -> return).
+    # return_param_summaries[key] = dict[param_name, tuple[return_line, return_code, chain_tuple]]
+    return_param_summaries: dict[
+        tuple[Path, str],
+        dict[str, tuple[int, str, tuple[tuple[Path, str], ...]]],
+    ] = {}
+    return_source_summaries: dict[
+        tuple[Path, str],
+        tuple[Path, int, int, str, tuple[tuple[Path, str], ...]],
+    ] = {}
+
+    for key, function in function_nodes.items():
+        path, _ = key
+        parameter_origins = _function_parameter_origins(function)
+        parameter_sanitizers = _function_sanitized_values(function)
+        for stmt in ast.walk(function):
+            if not isinstance(stmt, ast.Return) or stmt.value is None:
+                continue
+            try:
+                ret_code = (
+                    ast.get_source_segment(sources[path][1], stmt)
+                    or ast.unparse(stmt)
+                )
+            except (AttributeError, ValueError):
+                ret_code = ""
+            if _project_sanitizer_sinks(stmt.value):
+                continue
+            if _is_external_input(stmt.value) and key not in return_source_summaries:
+                return_source_summaries[key] = (
+                    path,
+                    getattr(stmt.value, "lineno", stmt.lineno),
+                    stmt.lineno,
+                    ret_code,
+                    (key,),
+                )
+            for name in _expression_names(stmt.value):
+                if parameter_sanitizers.get(name):
+                    continue
+                for param in parameter_origins.get(name, set()):
+                    return_param_summaries.setdefault(key, {}).setdefault(
+                        param,
+                        (stmt.lineno, ret_code, (key,)),
+                    )
+
+    # Propagate return-value summaries across multi-hop calls (max_depth, cycle-safe).
+    for _ in range(max_depth):
+        ret_changed = False
+        for caller_key, function in function_nodes.items():
+            path, _ = caller_key
+            enclosing_class = function_enclosing_class.get(caller_key)
+            local_types = function_var_types.get(caller_key, {})
+            parameter_origins = _function_parameter_origins(function)
+            parameter_sanitizers = _function_sanitized_values(function)
+
+            # Propagate return-taint through local assignments inside caller_key.
+            for _inner in range(len(function.body) + 1):
+                inner_changed = False
+                for stmt in ast.walk(function):
+                    if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
+                        continue
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    for call in (c for c in ast.walk(stmt.value) if isinstance(c, ast.Call)):
+                        callee_key = resolve_project_call(path, call, enclosing_class, local_types)
+                        if callee_key is None or callee_key not in function_nodes:
+                            continue
+                        callee_fn = function_nodes[callee_key]
+                        for param, (_rl, _rc, chain) in return_param_summaries.get(callee_key, {}).items():
+                            if caller_key in chain or len(chain) >= max_depth:
+                                continue
+                            arg = _call_argument_for_parameter(call, callee_fn, param)
+                            if arg is None or _project_sanitizer_sinks(arg):
+                                continue
+                            arg_origins = set().union(*(
+                                parameter_origins.get(n, set())
+                                for n in _expression_names(arg)
+                                if not parameter_sanitizers.get(n)
+                            ))
+                            if arg_origins:
+                                for target in targets:
+                                    for name in _ast_assigned_names(target):
+                                        if not arg_origins.issubset(parameter_origins.get(name, set())):
+                                            parameter_origins.setdefault(name, set()).update(arg_origins)
+                                            inner_changed = True
+                if not inner_changed:
+                    break
+
+            for stmt in ast.walk(function):
+                if not isinstance(stmt, ast.Return) or stmt.value is None:
+                    continue
+                if _project_sanitizer_sinks(stmt.value):
+                    continue
+                try:
+                    ret_code = (
+                        ast.get_source_segment(sources[path][1], stmt)
+                        or ast.unparse(stmt)
+                    )
+                except (AttributeError, ValueError):
+                    ret_code = ""
+                for call in (c for c in ast.walk(stmt.value) if isinstance(c, ast.Call)):
+                    callee_key = resolve_project_call(path, call, enclosing_class, local_types)
+                    if callee_key is None or callee_key not in function_nodes:
+                        continue
+                    callee_fn = function_nodes[callee_key]
+                    if callee_key in return_source_summaries and caller_key not in return_source_summaries:
+                        src_path, src_line, _crl, _crc, chain = return_source_summaries[callee_key]
+                        if caller_key not in chain and len(chain) < max_depth:
+                            return_source_summaries[caller_key] = (
+                                src_path, src_line, stmt.lineno, ret_code, (caller_key, *chain),
+                            )
+                            ret_changed = True
+                    for param, (_rl, _rc, chain) in return_param_summaries.get(callee_key, {}).items():
+                        if caller_key in chain or len(chain) >= max_depth:
+                            continue
+                        arg = _call_argument_for_parameter(call, callee_fn, param)
+                        if arg is None or _project_sanitizer_sinks(arg):
+                            continue
+                        for n in _expression_names(arg):
+                            if parameter_sanitizers.get(n):
+                                continue
+                            for src_param in parameter_origins.get(n, set()):
+                                if src_param not in return_param_summaries.get(caller_key, {}):
+                                    return_param_summaries.setdefault(caller_key, {})[src_param] = (
+                                        stmt.lineno, ret_code, (caller_key, *chain),
+                                    )
+                                    ret_changed = True
+                for name in _expression_names(stmt.value):
+                    if parameter_sanitizers.get(name):
+                        continue
+                    for src_param in parameter_origins.get(name, set()):
+                        if src_param not in return_param_summaries.get(caller_key, {}):
+                            return_param_summaries.setdefault(caller_key, {})[src_param] = (
+                                stmt.lineno, ret_code, (caller_key,),
+                            )
+                            ret_changed = True
+        if not ret_changed:
+            break
+
+    def _enriched_parameter_origins(
+        key: tuple[Path, str],
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> dict[str, set[str]]:
+        path, _ = key
+        enclosing_class = function_enclosing_class.get(key)
+        local_types = function_var_types.get(key, {})
+        origins = _function_parameter_origins(function)
+        sanitized = _function_sanitized_values(function)
+        for _ in range(len(function.body) + 1):
+            changed = False
+            for stmt in ast.walk(function):
+                if not isinstance(stmt, (ast.Assign, ast.AnnAssign)) or stmt.value is None:
+                    continue
+                targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                propagated: set[str] = set()
+                for n in _expression_names(stmt.value):
+                    propagated.update(origins.get(n, set()))
+                for call in (c for c in ast.walk(stmt.value) if isinstance(c, ast.Call)):
+                    callee_key = resolve_project_call(path, call, enclosing_class, local_types)
+                    if callee_key is None or callee_key not in function_nodes:
+                        continue
+                    callee_fn = function_nodes[callee_key]
+                    for param in return_param_summaries.get(callee_key, {}):
+                        arg = _call_argument_for_parameter(call, callee_fn, param)
+                        if arg is None or _project_sanitizer_sinks(arg):
+                            continue
+                        for n in _expression_names(arg):
+                            if not sanitized.get(n):
+                                propagated.update(origins.get(n, set()))
+                if propagated:
+                    for target in targets:
+                        for name in _ast_assigned_names(target):
+                            if not propagated.issubset(origins.get(name, set())):
+                                origins.setdefault(name, set()).update(propagated)
+                                changed = True
+            if not changed:
+                break
+        return origins
+
+    # Step 2: Collect direct sink summaries for every function/method.
     summaries: dict[
         tuple[Path, str],
         list[tuple[str, str, Path, int, str, tuple[tuple[Path, str], ...]]],
     ] = {}
-    for path, (tree, _) in parsed.items():
-        for function in (
-            node for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        ):
-            params = {
-                argument.arg
-                for argument in [
-                    *function.args.posonlyargs,
-                    *function.args.args,
-                    *function.args.kwonlyargs,
-                ]
-            }
-            if function.args.vararg:
-                params.add(function.args.vararg.arg)
-            if function.args.kwarg:
-                params.add(function.args.kwarg.arg)
-            parameter_origins = {parameter: {parameter} for parameter in params}
-            parameter_sanitizers: dict[str, set[str]] = {}
-            for _ in range(len(function.body) + 1):
-                changed = False
-                for statement in ast.walk(function):
-                    if isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                        value = statement.value
-                        origins = set().union(*(
-                            parameter_origins.get(name, set())
-                            for name in _expression_names(value)
-                        ))
-                        if origins:
-                            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-                            for target in targets:
-                                for name in _ast_assigned_names(target):
-                                    if not origins.issubset(parameter_origins.get(name, set())):
-                                        parameter_origins.setdefault(name, set()).update(origins)
-                                        changed = True
-                            sanitized = _project_sanitizer_sinks(value)
-                            if isinstance(value, ast.Name):
-                                sanitized = parameter_sanitizers.get(value.id, set())
-                            for target in targets:
-                                for name in _ast_assigned_names(target):
-                                    if sanitized:
-                                        if parameter_sanitizers.get(name) != sanitized:
-                                            parameter_sanitizers[name] = set(sanitized)
-                                            changed = True
-                                    elif name in parameter_sanitizers:
-                                        del parameter_sanitizers[name]
-                                        changed = True
-                if not changed:
-                    break
-
-            sink_summaries = []
-            for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
-                try:
-                    name = ast.unparse(call.func)
-                    call_code = ast.get_source_segment(sources[path][1], call) or ast.unparse(call)
-                except (AttributeError, ValueError):
-                    continue
-                sink, args = _sink_arguments(call, name)
-                if not sink:
-                    continue
-                if sink == "path" and _function_has_path_boundary_check(function):
-                    continue
-                args = [
-                    argument
-                    for argument in args
-                    if not _project_sanitized_for_sink(argument, sink)
-                ]
-                used_names = set().union(*(_expression_names(arg) for arg in args))
-                used_params = set().union(*(
-                    parameter_origins.get(name, set())
-                    for name in used_names
-                    if sink not in parameter_sanitizers.get(name, set())
+    for key, function in function_nodes.items():
+        path, _ = key
+        parameter_origins = _enriched_parameter_origins(key, function)
+        parameter_sanitizers = _function_sanitized_values(function)
+        http_clients = _local_http_clients(path, function)
+        sink_summaries = []
+        for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
+            try:
+                name = ast.unparse(call.func)
+                call_code = ast.get_source_segment(sources[path][1], call) or ast.unparse(call)
+            except (AttributeError, ValueError):
+                continue
+            sink, args = _sink_for_call(call, name, http_clients)
+            if not sink:
+                continue
+            if sink == "path" and _function_has_path_boundary_check(function):
+                continue
+            args = [
+                argument
+                for argument in args
+                if not _project_sanitized_for_sink(argument, sink)
+            ]
+            used_names = set().union(*(_expression_names(arg) for arg in args))
+            used_params = set().union(*(
+                parameter_origins.get(name, set())
+                for name in used_names
+                if sink not in parameter_sanitizers.get(name, set())
+            ))
+            # Also check direct return-transparent calls nested inside sink args.
+            enclosing_class = function_enclosing_class.get(key)
+            local_types = function_var_types.get(key, {})
+            for arg in args:
+                for inner_call in (c for c in ast.walk(arg) if isinstance(c, ast.Call)):
+                    callee_key = resolve_project_call(path, inner_call, enclosing_class, local_types)
+                    if callee_key is None or callee_key not in function_nodes:
+                        continue
+                    callee_fn = function_nodes[callee_key]
+                    for param in return_param_summaries.get(callee_key, {}):
+                        inner_arg = _call_argument_for_parameter(inner_call, callee_fn, param)
+                        if inner_arg is None or _project_sanitized_for_sink(inner_arg, sink):
+                            continue
+                        for n in _expression_names(inner_arg):
+                            if sink not in parameter_sanitizers.get(n, set()):
+                                used_params.update(parameter_origins.get(n, set()))
+            for parameter in used_params:
+                sink_summaries.append((
+                    parameter,
+                    sink,
+                    path,
+                    call.lineno,
+                    call_code,
+                    (key,),
                 ))
-                for parameter in used_params:
-                    sink_summaries.append((
-                        parameter,
-                        sink,
-                        path,
-                        call.lineno,
-                        call_code,
-                        ((path, function.name),),
-                    ))
-            if sink_summaries:
-                summaries[(path, function.name)] = sink_summaries
+        if sink_summaries:
+            summaries[key] = sink_summaries
 
-    max_depth = max(8, len(function_nodes) + 1)
+    # Step 3: Multi-hop fixed-point sink summary propagation (max_depth, cycle-safe).
     for _ in range(max_depth):
         additions: dict[
             tuple[Path, str],
@@ -3495,10 +3946,12 @@ def _cross_file_python_findings(
         ] = {}
         for caller_key, function in function_nodes.items():
             path, _ = caller_key
-            parameter_origins = _function_parameter_origins(function)
+            enclosing_class = function_enclosing_class.get(caller_key)
+            local_types = function_var_types.get(caller_key, {})
+            parameter_origins = _enriched_parameter_origins(caller_key, function)
             parameter_sanitizers = _function_sanitized_values(function)
             for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
-                callee_key = resolve_project_call(path, call)
+                callee_key = resolve_project_call(path, call, enclosing_class, local_types)
                 if callee_key is None:
                     continue
                 callee_function = function_nodes.get(callee_key)
@@ -3515,6 +3968,8 @@ def _cross_file_python_findings(
                         callee_function,
                         parameter,
                     )
+                    if argument is None:
+                        continue
                     if _project_sanitized_for_sink(argument, sink) or any(
                         sink in parameter_sanitizers.get(name, set())
                         for name in _expression_names(argument)
@@ -3524,6 +3979,18 @@ def _cross_file_python_findings(
                         parameter_origins.get(name, set())
                         for name in _expression_names(argument)
                     ))
+                    for inner_call in (c for c in ast.walk(argument) if isinstance(c, ast.Call)):
+                        inner_key = resolve_project_call(path, inner_call, enclosing_class, local_types)
+                        if inner_key is None or inner_key not in function_nodes:
+                            continue
+                        inner_fn = function_nodes[inner_key]
+                        for ret_param in return_param_summaries.get(inner_key, {}):
+                            inner_arg = _call_argument_for_parameter(inner_call, inner_fn, ret_param)
+                            if inner_arg is None or _project_sanitized_for_sink(inner_arg, sink):
+                                continue
+                            for n in _expression_names(inner_arg):
+                                if sink not in parameter_sanitizers.get(n, set()):
+                                    source_params.update(parameter_origins.get(n, set()))
                     for source_parameter in source_params:
                         propagated = (
                             source_parameter,
@@ -3533,286 +4000,311 @@ def _cross_file_python_findings(
                             sink_code,
                             (caller_key, *chain),
                         )
-                        if propagated not in summaries.get(caller_key, []):
+                        if propagated not in summaries.get(caller_key, []) and propagated not in additions.get(caller_key, []):
                             additions.setdefault(caller_key, []).append(propagated)
         if not additions:
             break
         for key, items in additions.items():
             summaries.setdefault(key, []).extend(items)
 
+    # Step 4: Match sources in caller functions against multi-hop summaries.
     results = []
-    for caller_path, (tree, caller_relative) in parsed.items():
-        for function in (
-            node for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        ):
-            tainted_sources: dict[str, tuple[int, str]] = {}
-            source_sanitizers: dict[str, set[str]] = {}
-            route_parameters = _framework_route_parameters(function)
-            for argument in [
-                *function.args.posonlyargs,
-                *function.args.args,
-                *function.args.kwonlyargs,
-            ]:
-                if (
-                    argument.arg in route_parameters
-                    and not _is_framework_injected_parameter(argument)
-                ):
-                    tainted_sources[argument.arg] = (
-                        argument.lineno,
-                        f"route parameter {argument.arg}",
-                    )
-            for _ in range(len(function.body) + 1):
-                changed = False
-                for statement in ast.walk(function):
-                    if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                        continue
-                    value = statement.value
-                    source = next(
-                        (
-                            tainted_sources[name]
-                            for name in _expression_names(value)
-                            if name in tainted_sources
-                        ),
-                        None,
-                    )
-                    if source is None and _is_external_input(value):
-                        source = (
-                            getattr(value, "lineno", statement.lineno),
-                            ast.get_source_segment(sources[caller_path][1], value)
-                            or ast.unparse(value),
-                        )
-                    if source is None:
-                        continue
-                    sanitized_sinks = _project_sanitizer_sinks(value)
-                    if isinstance(value, ast.Name):
-                        sanitized_sinks = source_sanitizers.get(value.id, set())
-                    targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
-                    for target in targets:
-                        for name in _ast_assigned_names(target):
-                            if tainted_sources.get(name) != source:
-                                tainted_sources[name] = source
-                                changed = True
-                            if sanitized_sinks:
-                                if source_sanitizers.get(name) != sanitized_sinks:
-                                    source_sanitizers[name] = set(sanitized_sinks)
-                                    changed = True
-                            elif name in source_sanitizers:
-                                del source_sanitizers[name]
-                                changed = True
-                if not changed:
-                    break
+    for caller_key, function in function_nodes.items():
+        caller_path, caller_qualname = caller_key
+        _tree, caller_relative = parsed[caller_path]
+        enclosing_class = function_enclosing_class.get(caller_key)
+        local_types = function_var_types.get(caller_key, {})
 
-            for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
-                target_key = resolve_project_call(caller_path, call)
-                if target_key is None:
-                    continue
-                target_path, target_function = target_key
-                target_sinks = summaries.get(target_key, [])
-                if not target_sinks:
-                    continue
-                target_node = function_nodes[target_key]
-                try:
-                    call_code = ast.get_source_segment(sources[caller_path][1], call) or ast.unparse(call)
-                except (AttributeError, ValueError):
-                    call_code = ast.unparse(call)
-                for parameter, sink, sink_path, sink_line, sink_code, sink_chain in target_sinks:
-                    if sink == "path" and _function_has_path_boundary_check(function):
-                        continue
-                    argument = _call_argument_for_parameter(call, target_node, parameter)
-                    if _project_sanitized_for_sink(argument, sink) or (
-                        isinstance(argument, ast.Name)
-                        and sink in source_sanitizers.get(argument.id, set())
-                    ):
-                        continue
-                    source = next(
-                        (
-                            tainted_sources[name]
-                            for name in _expression_names(argument)
-                            if name in tainted_sources
-                        ),
-                        None,
-                    )
-                    if source is None and _is_external_input(argument):
-                        source = (
-                            getattr(argument, "lineno", call.lineno),
-                            ast.get_source_segment(sources[caller_path][1], argument)
-                            or ast.unparse(argument),
-                        )
-                    if source is None or caller_path == sink_path:
-                        continue
+        def _resolve_in_caller(p: Path, c: ast.Call) -> tuple[Path, str] | None:
+            return resolve_project_call(p, c, enclosing_class, local_types)
 
-                    sink_relative = parsed[sink_path][1]
-                    issue_names = {
-                        "sql": "SQL Injection Risk",
-                        "orm": "ORM Injection Risk",
-                        "command": "Command Injection Risk",
-                        "path": "Potential Path Traversal",
-                        "ssrf": "Potential SSRF",
-                        "ssti": "Potential SSTI",
-                        "xxe": "XXE Risk",
-                        "deserialization": "Insecure Deserialization Risk",
-                        "code": "Dangerous Code Execution Risk",
-                        "redirect": "Potential Open Redirect",
-                    }
-                    source_line, source_code = source
-                    function_chain = [
-                        (caller_path, function.name),
-                        *sink_chain,
-                    ]
-                    chain_files = [
-                        parsed[path][1]
-                        for path, _function_name in function_chain
-                    ]
-                    if not chain_files or chain_files[-1] != sink_relative:
-                        chain_files.append(sink_relative)
-                    caller_source_lines = sources[caller_path][1].splitlines()
-                    source_flow_code = (
-                        caller_source_lines[source_line - 1].strip()
-                        if 0 < source_line <= len(caller_source_lines)
-                        else source_code
+        tainted_sources: dict[str, tuple[int, str]] = {}
+        source_sanitizers: dict[str, set[str]] = {}
+        route_parameters = _framework_route_parameters(function)
+        for argument in [
+            *function.args.posonlyargs,
+            *function.args.args,
+            *function.args.kwonlyargs,
+        ]:
+            if (
+                argument.arg in route_parameters
+                and not _is_framework_injected_parameter(argument)
+            ):
+                tainted_sources[argument.arg] = (
+                    argument.lineno,
+                    f"route parameter {argument.arg}",
+                )
+        for _ in range(len(function.body) + 1):
+            changed = False
+            for statement in ast.walk(function):
+                if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                    continue
+                value = statement.value
+                source = next(
+                    (
+                        tainted_sources[name]
+                        for name in _expression_names(value)
+                        if name in tainted_sources
+                    ),
+                    None,
+                )
+                if source is None and _is_external_input(value):
+                    source = (
+                        getattr(value, "lineno", statement.lineno),
+                        ast.get_source_segment(sources[caller_path][1], value)
+                        or ast.unparse(value),
                     )
-                    sink_source_lines = sources[sink_path][1].splitlines()
-                    sink_flow_code = (
-                        sink_source_lines[sink_line - 1].strip()
-                        if 0 < sink_line <= len(sink_source_lines)
-                        else sink_code
-                    )
-                    call_flow_code = (
-                        caller_source_lines[call.lineno - 1].strip()
-                        if 0 < call.lineno <= len(caller_source_lines)
-                        else call_code
-                    )
-                    caller_helper_calls = _project_calls_reaching_expression(
-                        caller_path,
-                        function,
-                        call.args[0] if call.args else None,
-                        resolve_project_call,
-                    )
-                    caller_helper_steps = []
-                    caller_helper_targets = [
-                        (helper_call, target)
-                        for helper_call in caller_helper_calls
-                        if (
-                            target := resolve_project_call(
-                                caller_path, helper_call
+                if source is None and value is not None:
+                    for inner_call in (c for c in ast.walk(value) if isinstance(c, ast.Call)):
+                        inner_key = _resolve_in_caller(caller_path, inner_call)
+                        if inner_key in return_source_summaries:
+                            src_path, src_line, _rl, _rc, _rchain = return_source_summaries[inner_key]
+                            source = (
+                                inner_call.lineno,
+                                ast.get_source_segment(sources[caller_path][1], inner_call)
+                                or ast.unparse(inner_call),
                             )
-                        ) is not None
-                    ]
-                    for helper_call, helper_target in caller_helper_targets:
-                        helper_path, helper_name = helper_target
-                        helper_lines = sources[caller_path][1].splitlines()
-                        helper_code = (
-                            helper_lines[helper_call.lineno - 1].strip()
-                            if 0 < helper_call.lineno <= len(helper_lines)
-                            else ast.unparse(helper_call)
+                            break
+                if source is None:
+                    continue
+                sanitized_sinks = _project_sanitizer_sinks(value)
+                if isinstance(value, ast.Name):
+                    sanitized_sinks = source_sanitizers.get(value.id, set())
+                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                for target in targets:
+                    for name in _ast_assigned_names(target):
+                        if tainted_sources.get(name) != source:
+                            tainted_sources[name] = source
+                            changed = True
+                        if sanitized_sinks:
+                            if source_sanitizers.get(name) != sanitized_sinks:
+                                source_sanitizers[name] = set(sanitized_sinks)
+                                changed = True
+                        elif name in source_sanitizers:
+                            del source_sanitizers[name]
+                            changed = True
+            if not changed:
+                break
+
+        for call in (item for item in ast.walk(function) if isinstance(item, ast.Call)):
+            target_key = _resolve_in_caller(caller_path, call)
+            if target_key is None:
+                continue
+            target_path, target_function = target_key
+            target_sinks = summaries.get(target_key, [])
+            if not target_sinks:
+                continue
+            target_node = function_nodes[target_key]
+            try:
+                call_code = ast.get_source_segment(sources[caller_path][1], call) or ast.unparse(call)
+            except (AttributeError, ValueError):
+                call_code = ast.unparse(call)
+            for parameter, sink, sink_path, sink_line, sink_code, sink_chain in target_sinks:
+                if len(sink_chain) > max_depth:
+                    continue
+                if sink == "path" and _function_has_path_boundary_check(function):
+                    continue
+                argument = _call_argument_for_parameter(call, target_node, parameter)
+                if argument is None:
+                    continue
+                if _project_sanitized_for_sink(argument, sink) or (
+                    isinstance(argument, ast.Name)
+                    and sink in source_sanitizers.get(argument.id, set())
+                ):
+                    continue
+                source = next(
+                    (
+                        tainted_sources[name]
+                        for name in _expression_names(argument)
+                        if name in tainted_sources
+                    ),
+                    None,
+                )
+                if source is None and _is_external_input(argument):
+                    source = (
+                        getattr(argument, "lineno", call.lineno),
+                        ast.get_source_segment(sources[caller_path][1], argument)
+                        or ast.unparse(argument),
+                    )
+                if source is None or caller_path == sink_path:
+                    continue
+
+                sink_relative = parsed[sink_path][1]
+                issue_names = {
+                    "sql": "SQL Injection Risk",
+                    "orm": "ORM Injection Risk",
+                    "command": "Command Injection Risk",
+                    "path": "Potential Path Traversal",
+                    "ssrf": "Potential SSRF",
+                    "ssti": "Potential SSTI",
+                    "xxe": "XXE Risk",
+                    "deserialization": "Insecure Deserialization Risk",
+                    "code": "Dangerous Code Execution Risk",
+                    "redirect": "Potential Open Redirect",
+                }
+                source_line, source_code = source
+                function_chain = [
+                    (caller_path, caller_qualname),
+                    *sink_chain,
+                ]
+                chain_files: list[str] = []
+                for fpath, _function_name in function_chain:
+                    rel = parsed[fpath][1]
+                    if not chain_files or chain_files[-1] != rel:
+                        chain_files.append(rel)
+                if not chain_files or chain_files[-1] != sink_relative:
+                    chain_files.append(sink_relative)
+                caller_source_lines = sources[caller_path][1].splitlines()
+                source_flow_code = (
+                    caller_source_lines[source_line - 1].strip()
+                    if 0 < source_line <= len(caller_source_lines)
+                    else source_code
+                )
+                sink_source_lines = sources[sink_path][1].splitlines()
+                sink_flow_code = (
+                    sink_source_lines[sink_line - 1].strip()
+                    if 0 < sink_line <= len(sink_source_lines)
+                    else sink_code
+                )
+                call_flow_code = (
+                    caller_source_lines[call.lineno - 1].strip()
+                    if 0 < call.lineno <= len(caller_source_lines)
+                    else call_code
+                )
+                caller_helper_calls = _project_calls_reaching_expression(
+                    caller_path,
+                    function,
+                    argument,
+                    _resolve_in_caller,
+                )
+                caller_helper_steps = []
+                caller_helper_targets = [
+                    (helper_call, target)
+                    for helper_call in caller_helper_calls
+                    if (
+                        target := _resolve_in_caller(
+                            caller_path, helper_call
                         )
-                        caller_helper_steps.append({
-                            "file": caller_relative,
-                            "line": helper_call.lineno,
-                            "message": (
-                                f"Untrusted data is passed to helper "
-                                f"'{helper_name}' that builds the sink value."
-                            ),
-                            "code": helper_code,
-                        })
-                    intermediate_flow_steps = []
-                    for from_key, to_key in zip(sink_chain, sink_chain[1:]):
-                        from_function = function_nodes.get(from_key)
-                        if from_function is None:
-                            continue
-                        transfer_call = next(
-                            (
-                                item
-                                for item in ast.walk(from_function)
-                                if isinstance(item, ast.Call)
-                                and resolve_project_call(from_key[0], item) == to_key
-                            ),
-                            None,
-                        )
-                        if transfer_call is None:
-                            continue
-                        transfer_lines = sources[from_key[0]][1].splitlines()
-                        transfer_code = (
-                            transfer_lines[transfer_call.lineno - 1].strip()
-                            if 0 < transfer_call.lineno <= len(transfer_lines)
-                            else ast.unparse(transfer_call)
-                        )
-                        intermediate_flow_steps.append({
-                            "file": parsed[from_key[0]][1],
-                            "line": transfer_call.lineno,
-                            "message": (
-                                "Untrusted data is passed to another "
-                                "function that propagates it."
-                            ),
-                            "code": transfer_code,
-                        })
-                    chain_steps = [
-                        f"{parsed[path][1]}:{function_name}"
-                        for path, function_name in function_chain
-                    ]
-                    if caller_helper_calls:
-                        chain_steps[1:1] = [
-                            f"{parsed[helper_path][1]}:{helper_name}"
-                            for _helper_call, (helper_path, helper_name)
-                            in caller_helper_targets
-                        ]
-                    chain_steps.append(f"{sink_relative}:{sink_line} ({sink_code})")
-                    chain = " -> ".join(chain_steps)
-                    try:
-                        function_context = ast.get_source_segment(
-                            sources[caller_path][1], function
-                        ) or ast.unparse(function)
-                    except (AttributeError, ValueError):
-                        function_context = ast.unparse(function)
-                    results.append({
-                        "file": sink_relative,
-                        "abs_path": str(sink_path),
-                        "line": sink_line,
-                        "is_binary": False,
-                        "issue": (
-                            f"{issue_names.get(sink, f"Potential {sink.upper()} Risk")} (Cross-File Data Flow: "
-                            f"{' -> '.join(chain_files)})"
+                    ) is not None
+                ]
+                for helper_call, helper_target in caller_helper_targets:
+                    helper_path, helper_name = helper_target
+                    helper_lines = sources[caller_path][1].splitlines()
+                    helper_code = (
+                        helper_lines[helper_call.lineno - 1].strip()
+                        if 0 < helper_call.lineno <= len(helper_lines)
+                        else ast.unparse(helper_call)
+                    )
+                    caller_helper_steps.append({
+                        "file": caller_relative,
+                        "line": helper_call.lineno,
+                        "message": (
+                            f"Untrusted data is passed to helper "
+                            f"'{helper_name}' that builds the sink value."
                         ),
-                        "code": sink_flow_code[:500],
-                        "context": (
-                            "Cross-file data flow:\n"
-                            f"Source {caller_relative}:{source_line}: {source_code}\n"
-                            f"Call {caller_relative}:{call.lineno}: {call_code}\n"
-                            f"Function chain: {' -> '.join(chain_steps)}"
-                            f"\nTarget sink {sink_relative}:{sink_line}: {sink_code}"
-                        ),
-                        "code_flow": [
-                            {
-                                "file": caller_relative,
-                                "line": source_line,
-                                "message": "Untrusted data enters the program.",
-                                "code": source_flow_code,
-                            },
-                            *caller_helper_steps,
-                            {
-                                "file": caller_relative,
-                                "line": call.lineno,
-                                "message": (
-                                    "Untrusted data is passed to a function "
-                                    "that propagates it."
-                                ),
-                                "code": call_flow_code,
-                            },
-                            *intermediate_flow_steps,
-                            {
-                                "file": sink_relative,
-                                "line": sink_line,
-                                "message": (
-                                    "Untrusted data reaches a security-sensitive sink."
-                                ),
-                                "code": sink_flow_code,
-                            },
-                        ],
-                        "function_context": function_context[:1500],
-                        "call_chain": chain,
-                        "encoding": "utf-8",
+                        "code": helper_code,
                     })
+                intermediate_flow_steps = []
+                for from_key, to_key in zip(sink_chain, sink_chain[1:]):
+                    from_function = function_nodes.get(from_key)
+                    if from_function is None:
+                        continue
+                    from_cls = function_enclosing_class.get(from_key)
+                    from_vtypes = function_var_types.get(from_key, {})
+                    transfer_call = next(
+                        (
+                            item
+                            for item in ast.walk(from_function)
+                            if isinstance(item, ast.Call)
+                            and resolve_project_call(
+                                from_key[0], item, from_cls, from_vtypes
+                            ) == to_key
+                        ),
+                        None,
+                    )
+                    if transfer_call is None:
+                        continue
+                    transfer_lines = sources[from_key[0]][1].splitlines()
+                    transfer_code = (
+                        transfer_lines[transfer_call.lineno - 1].strip()
+                        if 0 < transfer_call.lineno <= len(transfer_lines)
+                        else ast.unparse(transfer_call)
+                    )
+                    intermediate_flow_steps.append({
+                        "file": parsed[from_key[0]][1],
+                        "line": transfer_call.lineno,
+                        "message": (
+                            f"Untrusted data is passed from '{from_key[1]}' "
+                            f"to '{to_key[1]}'."
+                        ),
+                        "code": transfer_code,
+                    })
+                chain_steps = [
+                    f"{parsed[fpath][1]}:{function_name}"
+                    for fpath, function_name in function_chain
+                ]
+                if caller_helper_calls:
+                    chain_steps[1:1] = [
+                        f"{parsed[helper_path][1]}:{helper_name}"
+                        for _helper_call, (helper_path, helper_name)
+                        in caller_helper_targets
+                    ]
+                chain_steps.append(f"{sink_relative}:{sink_line} ({sink_code})")
+                chain = " -> ".join(chain_steps)
+                try:
+                    function_context = ast.get_source_segment(
+                        sources[caller_path][1], function
+                    ) or ast.unparse(function)
+                except (AttributeError, ValueError):
+                    function_context = ast.unparse(function)
+                results.append({
+                    "file": sink_relative,
+                    "abs_path": str(sink_path),
+                    "line": sink_line,
+                    "is_binary": False,
+                    "issue": (
+                        f"{issue_names.get(sink, f'Potential {sink.upper()} Risk')} (Cross-File Data Flow: "
+                        f"{' -> '.join(chain_files)})"
+                    ),
+                    "code": sink_flow_code[:500],
+                    "context": (
+                        "Cross-file data flow:\n"
+                        f"Source {caller_relative}:{source_line}: {source_code}\n"
+                        f"Call {caller_relative}:{call.lineno}: {call_code}\n"
+                        f"Function chain: {' -> '.join(chain_steps)}"
+                        f"\nTarget sink {sink_relative}:{sink_line}: {sink_code}"
+                    ),
+                    "code_flow": [
+                        {
+                            "file": caller_relative,
+                            "line": source_line,
+                            "message": "Untrusted data enters the program.",
+                            "code": source_flow_code,
+                        },
+                        *caller_helper_steps,
+                        {
+                            "file": caller_relative,
+                            "line": call.lineno,
+                            "message": (
+                                "Untrusted data is passed to a function "
+                                "that propagates it."
+                            ),
+                            "code": call_flow_code,
+                        },
+                        *intermediate_flow_steps,
+                        {
+                            "file": sink_relative,
+                            "line": sink_line,
+                            "message": (
+                                "Untrusted data reaches a security-sensitive sink."
+                            ),
+                            "code": sink_flow_code,
+                        },
+                    ],
+                    "function_context": function_context[:1500],
+                    "call_chain": chain,
+                    "encoding": "utf-8",
+                })
     results.extend(_class_attribute_taint_findings(sources, parsed))
     return results
 

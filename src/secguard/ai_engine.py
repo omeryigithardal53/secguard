@@ -1142,6 +1142,27 @@ def _system_prompt(prompt: str) -> str:
     return f"{prompt.rstrip()}\n\n{language_instruction}"
 
 
+def _format_code_flow(code_flow: object, max_steps: int = 12) -> str:
+    if not isinstance(code_flow, list) or not code_flow:
+        return ""
+    formatted = []
+    for index, step in enumerate(code_flow[:max_steps], start=1):
+        if not isinstance(step, dict):
+            continue
+        file_name = str(step.get("file", "")).strip()
+        line = step.get("line", "")
+        message = str(step.get("message", "")).strip()
+        code = str(step.get("code", "")).strip()[:180]
+        location = f"{file_name}:{line}" if file_name and line else file_name or str(line)
+        parts = [f"{index}. {location}" if location else f"{index}."]
+        if message:
+            parts.append(message)
+        if code:
+            parts.append(f"`{code}`")
+        formatted.append(" - ".join(parts))
+    return "\n".join(formatted)
+
+
 def analyze_finding(
     finding: dict,
     local: bool = False,
@@ -1156,10 +1177,13 @@ def analyze_finding(
     context = finding.get("context", "")
     function_context = str(finding.get("function_context", ""))
     call_chain = str(finding.get("call_chain", ""))
+    code_flow_text = _format_code_flow(finding.get("code_flow"))
     if function_context:
         context = f"{context}\n\nSurrounding function:\n{function_context}"
     if call_chain:
         context = f"{context}\n\nCross-file call chain:\n{call_chain}"
+    if code_flow_text:
+        context = f"{context}\n\nCode flow steps:\n{code_flow_text}"
     full_source = _read_full_source(finding)
 
     source_excerpt = _read_source_excerpt(finding)
@@ -1270,23 +1294,31 @@ def _read_finding_code_window(
                 sections.append("Source: " + " | ".join(window))
             function_context = str(finding.get("function_context", ""))
             call_chain = str(finding.get("call_chain", ""))
+            code_flow_text = _format_code_flow(finding.get("code_flow"))
             if function_context:
                 sections.append(f"Function: {function_context[:500]}")
             if call_chain:
                 sections.append(f"Call chain: {call_chain[:500]}")
+            if code_flow_text:
+                sections.append(f"Code flow:\n{code_flow_text[:900]}")
             if sections:
                 return "\n".join(sections)[:3200]
         except OSError:
             pass
 
     context = str(finding.get("context", "")).splitlines()
+    code_flow_text = _format_code_flow(finding.get("code_flow"))
     if context:
         first_line = max(1, target_line - 12)
         window = "\n".join(
             f"{first_line + offset}: {line[:180]}"
             for offset, line in enumerate(context[:25])
         )
+        if code_flow_text:
+            window = f"{window}\nCode flow:\n{code_flow_text[:900]}"
         return window[:3200]
+    if code_flow_text:
+        return f"{str(finding.get('code', ''))[:300]}\nCode flow:\n{code_flow_text[:900]}"[:3200]
     return str(finding.get("code", ""))[:300]
 
 
