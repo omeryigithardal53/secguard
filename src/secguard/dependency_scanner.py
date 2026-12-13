@@ -314,7 +314,7 @@ def _cvss_roundup(value: float) -> float:
 
 
 def _cvss_vector_to_score(vector: str) -> float | None:
-    """Parse a CVSS v3.0, v3.1, or v4.0 vector string and return its base score."""
+    """Parse a CVSS v3.0, v3.1, or (if `cvss` is installed) v4.0 vector string."""
     if not isinstance(vector, str):
         return None
     cleaned = vector.strip()
@@ -322,6 +322,17 @@ def _cvss_vector_to_score(vector: str) -> float | None:
     if not match:
         return None
     version, body = match.groups()
+
+    if version == "4.0":
+        try:
+            from cvss import CVSS4  # type: ignore[import-not-found]
+        except ImportError:
+            return None
+        try:
+            return float(CVSS4(cleaned).base_score)
+        except Exception:
+            return None
+
     metrics: dict[str, str] = {}
     for part in body.split("/"):
         if ":" not in part:
@@ -333,83 +344,41 @@ def _cvss_vector_to_score(vector: str) -> float | None:
     ac_weights = {"L": 0.77, "H": 0.44}
     cia_weights = {"H": 0.56, "L": 0.22, "N": 0.0}
 
-    if version in {"3.0", "3.1"}:
-        required = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
-        if any(k not in metrics for k in required):
-            return None
-        scope = metrics["S"]
-        if scope not in {"U", "C"}:
-            return None
-        pr_weights = (
-            {"N": 0.85, "L": 0.62, "H": 0.27}
-            if scope == "U"
-            else {"N": 0.85, "L": 0.68, "H": 0.50}
-        )
-        ui_weights = {"N": 0.85, "R": 0.62}
-        try:
-            av = av_weights[metrics["AV"]]
-            ac = ac_weights[metrics["AC"]]
-            pr = pr_weights[metrics["PR"]]
-            ui = ui_weights[metrics["UI"]]
-            c = cia_weights[metrics["C"]]
-            i = cia_weights[metrics["I"]]
-            a = cia_weights[metrics["A"]]
-        except KeyError:
-            return None
-
-        iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
-        if scope == "U":
-            impact = 6.42 * iss
-        else:
-            impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
-        if impact <= 0:
-            return 0.0
-        exploitability = 8.22 * av * ac * pr * ui
-        raw = (
-            min(impact + exploitability, 10.0)
-            if scope == "U"
-            else min(1.08 * (impact + exploitability), 10.0)
-        )
-        return _cvss_roundup(raw)
-
-    # CVSS 4.0 base metrics: AV, AC, AT, PR, UI, VC, VI, VA, SC, SI, SA
-    required_v4 = ("AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA")
-    if any(k not in metrics for k in required_v4):
+    required = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
+    if any(k not in metrics for k in required):
         return None
-    at_weights = {"N": 1.0, "P": 0.75}
-    ui_v4_weights = {"N": 0.85, "P": 0.73, "A": 0.62}
-    subsequent_changed = any(metrics[k] != "N" for k in ("SC", "SI", "SA"))
+    scope = metrics["S"]
+    if scope not in {"U", "C"}:
+        return None
     pr_weights = (
-        {"N": 0.85, "L": 0.68, "H": 0.50}
-        if subsequent_changed
-        else {"N": 0.85, "L": 0.62, "H": 0.27}
+        {"N": 0.85, "L": 0.62, "H": 0.27}
+        if scope == "U"
+        else {"N": 0.85, "L": 0.68, "H": 0.50}
     )
+    ui_weights = {"N": 0.85, "R": 0.62}
     try:
         av = av_weights[metrics["AV"]]
         ac = ac_weights[metrics["AC"]]
-        at = at_weights[metrics["AT"]]
         pr = pr_weights[metrics["PR"]]
-        ui = ui_v4_weights[metrics["UI"]]
-        c = max(cia_weights[metrics["VC"]], cia_weights[metrics["SC"]])
-        i = max(cia_weights[metrics["VI"]], cia_weights[metrics["SI"]])
-        a = max(cia_weights[metrics["VA"]], cia_weights[metrics["SA"]])
+        ui = ui_weights[metrics["UI"]]
+        c = cia_weights[metrics["C"]]
+        i = cia_weights[metrics["I"]]
+        a = cia_weights[metrics["A"]]
     except KeyError:
         return None
 
-    if c == 0.0 and i == 0.0 and a == 0.0:
-        return 0.0
     iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
-    if subsequent_changed:
-        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
-    else:
+    if scope == "U":
         impact = 6.42 * iss
+    else:
+        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
     if impact <= 0:
         return 0.0
-    exploitability = 8.22 * av * ac * at * pr * ui
+    exploitability = 8.22 * av * ac * pr * ui
     raw = (
-        min(1.08 * (impact + exploitability), 10.0)
-        if subsequent_changed
-        else min(impact + exploitability, 10.0)
+        min(impact + exploitability, 10.0)
+        if scope == "U"
+        else min(1.08 * (impact + exploitability), 10.0)
     )
     return _cvss_roundup(raw)
 
@@ -475,7 +444,7 @@ def _severity(vulnerability: dict) -> str:
                     add_score(entry.get("score"))
 
     if not candidates:
-        return "LOW"
+        return "UNKNOWN"
     rank = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
     return max(candidates, key=rank.__getitem__)
 
