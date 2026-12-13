@@ -1,5 +1,4 @@
 import json
-import math
 import re
 import sys
 from pathlib import Path
@@ -306,86 +305,8 @@ def _fixed_version(vulnerability: dict, package: dict) -> str | None:
     return None
 
 
-def _cvss_roundup(value: float) -> float:
-    int_input = round(value * 100000)
-    if (int_input % 10000) == 0:
-        return int_input / 100000.0
-    return (math.floor(int_input / 10000) + 1) / 10.0
-
-
-def _cvss_vector_to_score(vector: str) -> float | None:
-    """Parse a CVSS v3.0, v3.1, or (if `cvss` is installed) v4.0 vector string."""
-    if not isinstance(vector, str):
-        return None
-    cleaned = vector.strip()
-    match = re.match(r"^CVSS:(3\.0|3\.1|4\.0)/(.+)$", cleaned)
-    if not match:
-        return None
-    version, body = match.groups()
-
-    if version == "4.0":
-        try:
-            from cvss import CVSS4  # type: ignore[import-not-found]
-        except ImportError:
-            return None
-        try:
-            return float(CVSS4(cleaned).base_score)
-        except Exception:
-            return None
-
-    metrics: dict[str, str] = {}
-    for part in body.split("/"):
-        if ":" not in part:
-            continue
-        key, val = part.split(":", 1)
-        metrics[key.strip().upper()] = val.strip().upper()
-
-    av_weights = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
-    ac_weights = {"L": 0.77, "H": 0.44}
-    cia_weights = {"H": 0.56, "L": 0.22, "N": 0.0}
-
-    required = ("AV", "AC", "PR", "UI", "S", "C", "I", "A")
-    if any(k not in metrics for k in required):
-        return None
-    scope = metrics["S"]
-    if scope not in {"U", "C"}:
-        return None
-    pr_weights = (
-        {"N": 0.85, "L": 0.62, "H": 0.27}
-        if scope == "U"
-        else {"N": 0.85, "L": 0.68, "H": 0.50}
-    )
-    ui_weights = {"N": 0.85, "R": 0.62}
-    try:
-        av = av_weights[metrics["AV"]]
-        ac = ac_weights[metrics["AC"]]
-        pr = pr_weights[metrics["PR"]]
-        ui = ui_weights[metrics["UI"]]
-        c = cia_weights[metrics["C"]]
-        i = cia_weights[metrics["I"]]
-        a = cia_weights[metrics["A"]]
-    except KeyError:
-        return None
-
-    iss = 1.0 - ((1.0 - c) * (1.0 - i) * (1.0 - a))
-    if scope == "U":
-        impact = 6.42 * iss
-    else:
-        impact = 7.52 * (iss - 0.029) - 3.25 * ((iss - 0.02) ** 15)
-    if impact <= 0:
-        return 0.0
-    exploitability = 8.22 * av * ac * pr * ui
-    raw = (
-        min(impact + exploitability, 10.0)
-        if scope == "U"
-        else min(1.08 * (impact + exploitability), 10.0)
-    )
-    return _cvss_roundup(raw)
-
-
 def _severity(vulnerability: dict) -> str:
     database_specific = vulnerability.get("database_specific") or {}
-    ecosystem_specific = vulnerability.get("ecosystem_specific") or {}
     candidates = []
 
     def add_name(value):
@@ -398,10 +319,6 @@ def _severity(vulnerability: dict) -> str:
             candidates.append(normalized)
 
     def add_score(value):
-        if isinstance(value, str):
-            parsed_score = _cvss_vector_to_score(value)
-            if parsed_score is not None:
-                value = parsed_score
         try:
             score = float(value)
         except (TypeError, ValueError, OverflowError):
@@ -417,28 +334,16 @@ def _severity(vulnerability: dict) -> str:
 
     if isinstance(database_specific, dict):
         add_name(database_specific.get("severity"))
-    if isinstance(ecosystem_specific, dict):
-        add_name(ecosystem_specific.get("severity"))
-    affected_packages = vulnerability.get("affected")
-    if isinstance(affected_packages, list):
-        for affected in affected_packages:
-            if not isinstance(affected, dict):
-                continue
-            affected_eco = affected.get("ecosystem_specific")
-            if isinstance(affected_eco, dict):
-                add_name(affected_eco.get("severity"))
     for key in ("severity", "severities"):
         entries = vulnerability.get(key)
         if isinstance(entries, str):
             add_name(entries)
-            add_score(entries)
         elif isinstance(entries, dict):
             entries = list(entries.values())
         if isinstance(entries, list):
             for entry in entries:
                 if isinstance(entry, str):
                     add_name(entry)
-                    add_score(entry)
                 elif isinstance(entry, dict):
                     add_name(entry.get("severity") or entry.get("level"))
                     add_score(entry.get("score"))
