@@ -23,11 +23,17 @@ LOCAL_TAGS_URL = "http://localhost:11434/api/tags"
 DEFAULT_LOCAL_MODEL = "qwen2.5-coder:3b"
 PATCH_VALIDATION_FAILED = "Patch validation failed:"
 MIN_CLOUD_REQUEST_INTERVAL = 0.15
+RATE_LIMIT_BACKOFF_SECONDS = (2.0, 4.0, 8.0)
+MAX_RATE_LIMIT_RETRIES = 3
 rate_limit_until = 0.0
 _rate_limit_lock = threading.Lock()
 _rate_limit_notice_until = 0.0
 _last_cloud_request_at = 0.0
 _cloud_pacing_lock = threading.Lock()
+
+
+class AIUnavailableError(RuntimeError):
+    """Raised when cloud AI fails and local Ollama fallback is unavailable."""
 
 SYSTEM_PROMPT = """
 Act as an application security expert and evaluate only the specified candidate and executable code.
@@ -980,7 +986,7 @@ def _local_config() -> dict:
 def _ollama_is_available() -> bool:
     try:
         response = httpx.get(LOCAL_TAGS_URL, timeout=1.0)
-    except httpx.HTTPError:
+    except (httpx.HTTPError, OSError):
         return False
     return response.status_code == 200
 
@@ -1008,13 +1014,15 @@ def _local_request_error(
 def _cloud_failure_with_local_option(
     error: Exception,
     local_error: Exception | None = None,
-) -> RuntimeError:
+) -> AIUnavailableError:
     status_code = getattr(error, "status_code", None)
     detail = f" (HTTP {status_code})" if status_code is not None else ""
     message = f"Cloud AI request failed{detail}."
     if local_error:
         message = f"{message} {local_error}"
-    return RuntimeError(message)
+    else:
+        message = f"{message} Local Ollama at {LOCAL_TAGS_URL} is unavailable."
+    return AIUnavailableError(message)
 
 
 def _completion_requester(cfg: dict, local: bool):
@@ -1030,9 +1038,10 @@ def _completion_requester(cfg: dict, local: bool):
         *,
         max_tokens: int | None = None,
     ) -> str:
-        short_rate_retry_used = False
+        rate_limit_retries = 0
         model_switches = 0
-        for attempt in range(5):
+        max_attempts = MAX_RATE_LIMIT_RETRIES + 5
+        for _attempt in range(max_attempts):
             try:
                 if not state["using_local"]:
                     _wait_for_shared_rate_limit()
@@ -1056,15 +1065,36 @@ def _completion_requester(cfg: dict, local: bool):
                 if (
                     status_code == 429
                     and retry_after is not None
-                    and retry_after <= 3
-                    and not short_rate_retry_used
+                    and retry_after > RATE_LIMIT_BACKOFF_SECONDS[-1]
+                    and model_switches < 3
+                    and _uses_groq(cfg)
                 ):
-                    short_rate_retry_used = True
-                    wait_seconds, scheduled = _schedule_shared_rate_limit(retry_after)
+                    next_model = _next_live_groq_model(cfg, state["tried_models"])
+                    if next_model:
+                        previous_model = state["model"]
+                        state["model"] = next_model
+                        state["tried_models"].add(next_model)
+                        model_switches += 1
+                        if _claim_rate_limit_notice():
+                            print(
+                                f"Groq request returned HTTP {status_code}; "
+                                f"switching model from {previous_model} to "
+                                f"{next_model}."
+                            )
+                        continue
+                if status_code == 429 and rate_limit_retries < MAX_RATE_LIMIT_RETRIES:
+                    delay = (
+                        retry_after
+                        if retry_after is not None
+                        else RATE_LIMIT_BACKOFF_SECONDS[rate_limit_retries]
+                    )
+                    rate_limit_retries += 1
+                    wait_seconds, scheduled = _schedule_shared_rate_limit(delay)
                     if scheduled and _claim_rate_limit_notice():
                         print(
-                            f"Cloud API rate limited; retrying in "
-                            f"{wait_seconds:g} seconds."
+                            f"Cloud API rate limited (HTTP 429); retry "
+                            f"{rate_limit_retries}/{MAX_RATE_LIMIT_RETRIES} in "
+                            f"{wait_seconds:g}s."
                         )
                     _wait_for_shared_rate_limit()
                     continue
@@ -1129,7 +1159,7 @@ def _completion_requester(cfg: dict, local: bool):
                     if parsed_error:
                         raise parsed_error from local_error
                     raise
-        raise RuntimeError("AI analysis failed after 5 attempts.")
+        raise RuntimeError(f"AI analysis failed after {max_attempts} attempts.")
 
     return request_completion, state
 

@@ -34,7 +34,11 @@ from secguard.rules_loader import (
     discover_default_rule_paths,
     load_custom_rules,
 )
-from secguard.ai_engine import analyze_finding, analyze_findings
+from secguard.ai_engine import (
+    AIUnavailableError,
+    analyze_finding,
+    analyze_findings,
+)
 from secguard.cache import ScanCache
 from secguard.reporter import (
     render_json_report,
@@ -976,6 +980,37 @@ def scan(
                 for item, verdict in zip(code_candidates, batch_verdicts)
             }
             ai_elapsed = time.perf_counter() - ai_started
+        except AIUnavailableError as e:
+            destination = console if show_progress else diagnostic_console
+            destination.print(
+                f"[bold yellow]Warning:[/bold yellow] {e} "
+                "Skipping AI triage and returning static scan results."
+            )
+            if show_progress:
+                for item in code_candidates:
+                    if is_baseline_finding(item):
+                        continue
+                    destination.print(
+                        "[yellow][Preliminary finding][/yellow] "
+                        f"{item['file']}:{item['line']} - {item['issue']}"
+                    )
+                for item in dependency_findings:
+                    if not is_baseline_finding(item):
+                        display_dependency_finding(item, destination)
+            if output is not None or report_format in {"json", "sarif", "md", "html", "text"}:
+                report_findings = [
+                    *dependency_findings,
+                    *history_findings,
+                    *(
+                        {**item, "ai_verified": False}
+                        for item in candidates
+                        if not item.get("is_dependency") and not item.get("is_history")
+                    ),
+                ]
+                emit_report(report_findings)
+            _fail_if_required(candidates, fail_on)
+            print_timing_summary()
+            return
         except Exception as e:
             console.print(f"[bold red]AI connection error:[/bold red] {e}")
             raise typer.Exit(code=1)
